@@ -47,7 +47,13 @@ export function getProductSearchPriority(
  * Verifica si un producto coincide con la búsqueda
  */
 export function coincideBusquedaProducto(
-  producto: { nombre: string; id_producto?: number; proveedor?: string; codigo_barras?: string },
+  producto: {
+    nombre: string;
+    id_producto?: number;
+    proveedor?: string;
+    codigo_barras?: string;
+    proveedores?: Array<{ proveedor: string; nota?: string | null }>;
+  },
   query: string
 ): boolean {
   const qNorm = normalizarTexto(query);
@@ -57,12 +63,19 @@ export function coincideBusquedaProducto(
   const idStr = producto.id_producto !== undefined ? producto.id_producto.toString() : "";
   const codNorm = normalizarTexto(producto.codigo_barras || "");
   const provNorm = normalizarTexto(producto.proveedor || "");
+  const matchProveedoresAlt = Array.isArray(producto.proveedores)
+    ? producto.proveedores.some((pp) => {
+        const ppNorm = normalizarTexto(pp?.proveedor || "");
+        return ppNorm !== "" && ppNorm.includes(qNorm);
+      })
+    : false;
 
   return (
     nombreNorm.includes(qNorm) ||
     idStr === qNorm ||
     (codNorm !== "" && codNorm.includes(qNorm)) ||
-    (provNorm !== "" && provNorm.includes(qNorm))
+    (provNorm !== "" && provNorm.includes(qNorm)) ||
+    matchProveedoresAlt
   );
 }
 

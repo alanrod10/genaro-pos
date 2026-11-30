@@ -193,12 +193,21 @@ export const App: React.FC = () => {
         // Solicitar todos los productos (activos e inactivos) para administración
         const res = await api.obtenerCatalogo(true);
         if (res.status === 200 && res.data) {
+          // Guardar en caché local para uso offline antes de commitear estado en lote único
+          let cacheDate: string | undefined = undefined;
+          try {
+            await guardarCatalogoCache(res.data.productos);
+            const meta = await obtenerCatalogoCache();
+            cacheDate = meta.actualizado_en;
+          } catch {
+            cacheDate = undefined;
+          }
+          if (!isMountedRef.current) return;
           setProductos(res.data.productos);
           setIsCatalogCached(false);
-          // Guardar en caché local para uso offline
-          await guardarCatalogoCache(res.data.productos);
-          const meta = await obtenerCatalogoCache();
-          setCatalogCacheDate(meta.actualizado_en);
+          if (cacheDate !== undefined) {
+            setCatalogCacheDate(cacheDate);
+          }
           return;
         }
       } catch {

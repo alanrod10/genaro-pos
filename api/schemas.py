@@ -1,6 +1,6 @@
 """Modelos Pydantic para la API local de GenaroPOS."""
 from decimal import Decimal
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 from pydantic import (
     AliasChoices,
     BaseModel,
@@ -21,6 +21,50 @@ class HealthResponse(BaseModel):
     db_connectivity: str
 
 
+class ProductoProveedorOut(BaseModel):
+    """Cotización de un preventista/proveedor asociada a un producto."""
+
+    id: int
+    proveedor: str
+    costo: Union[int, float]
+    nota: Optional[str] = None
+    fecha_actualizacion_costo: Optional[str] = None
+
+
+class ProductoProveedorCreateIn(BaseModel):
+    """Payload para agregar o actualizar (upsert) un preventista de un producto."""
+
+    proveedor: str = Field(..., min_length=1)
+    costo: float = Field(..., ge=0)
+    nota: Optional[str] = None
+
+    @field_validator("proveedor")
+    @classmethod
+    def validar_proveedor(cls, v: str) -> str:
+        s = v.strip()
+        if not s:
+            raise ValueError("El nombre del preventista/proveedor es obligatorio.")
+        return s
+
+
+class ProductoProveedorUpdateIn(BaseModel):
+    """Payload para editar una cotización de preventista existente."""
+
+    proveedor: Optional[str] = None
+    costo: Optional[float] = Field(default=None, ge=0)
+    nota: Optional[str] = None
+
+    @field_validator("proveedor")
+    @classmethod
+    def validar_proveedor_opt(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None:
+            s = v.strip()
+            if not s:
+                raise ValueError("El nombre del preventista/proveedor no puede estar vacío.")
+            return s
+        return v
+
+
 class ProductoCatalogo(BaseModel):
     """Producto activo del catálogo con precio único canónico."""
 
@@ -29,7 +73,7 @@ class ProductoCatalogo(BaseModel):
     categoria: str
     proveedor: str
     unidad: str
-    costo: int
+    costo: Union[int, float]
     margen_porcentaje: float
     precio_venta: int = Field(
         ...,
@@ -45,24 +89,45 @@ class ProductoCatalogo(BaseModel):
     )
     activo: bool = Field(default=True, description="Estado lógico de activación")
     fecha_act: str
+    fecha_costo_actualizado: Optional[str] = None
+    fecha_precio_actualizado: Optional[str] = None
+    proveedores: List[ProductoProveedorOut] = Field(default_factory=list)
 
     @classmethod
     def from_adapter_dict(cls, data: Dict[str, Any]) -> "ProductoCatalogo":
         # La fuente canónica única del precio de venta es PRECIO_DIA
         p_canonico = int(data.get("PRECIO_DIA", data.get("precio_dia", 0)))
+        raw_costo = data.get("COSTO", data.get("costo", 0))
+        costo_num = float(raw_costo) if raw_costo is not None else 0.0
+        costo_val: Union[int, float] = int(costo_num) if costo_num.is_integer() else round(costo_num, 2)
+
+        raw_provs = data.get("proveedores") or []
+        provs_out = [
+            ProductoProveedorOut(**p) if isinstance(p, dict) else p
+            for p in raw_provs
+        ]
+
+        raw_fc = data.get("fecha_costo_actualizado")
+        raw_fp = data.get("fecha_precio_actualizado")
+        fc = str(raw_fc).strip() if raw_fc is not None and str(raw_fc).strip() else None
+        fp = str(raw_fp).strip() if raw_fp is not None and str(raw_fp).strip() else None
+
         return cls(
             id_producto=int(data.get("ID_PRODUCTO", data.get("id_producto", 0))),
             nombre=str(data.get("NOMBRE", data.get("nombre", ""))).strip(),
             categoria=str(data.get("CATEGORIA", data.get("categoria", "Otro"))).strip(),
             proveedor=str(data.get("PROVEEDOR", data.get("proveedor", "General"))).strip(),
             unidad=str(data.get("UNIDAD", data.get("unidad", "Unidad"))).strip(),
-            costo=int(data.get("COSTO", data.get("costo", 0))),
+            costo=costo_val,
             margen_porcentaje=float(data.get("MARGEN_%", data.get("margen_porcentaje", 0.0))),
             precio_venta=p_canonico,
             precio_dia=p_canonico,
             precio_noche=p_canonico,
             activo=bool(data.get("ACTIVO", data.get("activo", True))),
             fecha_act=str(data.get("FECHA_ACT", data.get("fecha_act", ""))).strip(),
+            fecha_costo_actualizado=fc,
+            fecha_precio_actualizado=fp,
+            proveedores=provs_out,
         )
 
 
@@ -93,8 +158,9 @@ class ProductoUpdateIn(BaseModel):
     categoria: Optional[str] = None
     proveedor: Optional[str] = None
     unidad: Optional[str] = None
-    costo: Optional[int] = Field(default=None, ge=0)
+    costo: Optional[Union[int, float]] = Field(default=None, ge=0)
     precio_venta: Optional[int] = Field(default=None, gt=0)
+    activo: Optional[bool] = None
 
     @field_validator("nombre")
     @classmethod

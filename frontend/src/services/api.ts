@@ -3,6 +3,9 @@ import {
   Producto,
   ProductoDeleteResponse,
   ProductoInput,
+  ProductoProveedor,
+  ProductoProveedorInput,
+  ProductoProveedorUpdateInput,
 } from "../types/catalog";
 import {
   TicketDetalle,
@@ -35,6 +38,9 @@ import {
   HistoricalCompare,
 } from "../types/historical";
 import {
+  agregarProveedorProductoDemo,
+  actualizarProveedorProductoDemo,
+  eliminarProveedorProductoDemo,
   cambiarEstadoProductoDemo,
   crearProductoDemo,
   editarProductoDemo,
@@ -107,6 +113,19 @@ export interface IApiClient {
   editarProducto(id: number, cambios: Partial<ProductoInput>): Promise<ApiResponse<Producto>>;
   cambiarEstadoProducto(id: number, activo: boolean): Promise<ApiResponse<Producto>>;
   eliminarProducto(id: number): Promise<ApiResponse<ProductoDeleteResponse>>;
+  agregarProveedorProducto(
+    idProducto: number,
+    datos: ProductoProveedorInput
+  ): Promise<ApiResponse<Producto>>;
+  actualizarProveedorProducto(
+    idProducto: number,
+    supplierId: number,
+    cambios: ProductoProveedorUpdateInput
+  ): Promise<ApiResponse<Producto>>;
+  eliminarProveedorProducto(
+    idProducto: number,
+    supplierId: number
+  ): Promise<ApiResponse<Producto>>;
   registrarVenta(payload: VentaPayload): Promise<ApiResponse<VentaResponse>>;
   // Servicios y Cargas
   obtenerCargas(
@@ -472,6 +491,46 @@ export class MockApiClient implements IApiClient {
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Error al eliminar producto";
       return { status: 404, error: msg };
+    }
+  }
+
+  async agregarProveedorProducto(
+    idProducto: number,
+    datos: ProductoProveedorInput
+  ): Promise<ApiResponse<Producto>> {
+    try {
+      const actualizado = await agregarProveedorProductoDemo(idProducto, datos);
+      return { status: 200, data: actualizado };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Error al agregar preventista";
+      return { status: 400, error: msg };
+    }
+  }
+
+  async actualizarProveedorProducto(
+    idProducto: number,
+    supplierId: number,
+    cambios: ProductoProveedorUpdateInput
+  ): Promise<ApiResponse<Producto>> {
+    try {
+      const actualizado = await actualizarProveedorProductoDemo(idProducto, supplierId, cambios);
+      return { status: 200, data: actualizado };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Error al actualizar preventista";
+      return { status: 400, error: msg };
+    }
+  }
+
+  async eliminarProveedorProducto(
+    idProducto: number,
+    supplierId: number
+  ): Promise<ApiResponse<Producto>> {
+    try {
+      const actualizado = await eliminarProveedorProductoDemo(idProducto, supplierId);
+      return { status: 200, data: actualizado };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Error al eliminar preventista";
+      return { status: 400, error: msg };
     }
   }
 
@@ -1664,10 +1723,53 @@ export class RealApiClient implements IApiClient {
     }
   }
 
+  private normalizarProductoApi(raw: any): Producto {
+    const proveedores: ProductoProveedor[] = Array.isArray(raw?.proveedores)
+      ? raw.proveedores.map((pp: any) => ({
+          id: Number(pp.id),
+          producto_id: pp.producto_id !== undefined ? Number(pp.producto_id) : undefined,
+          proveedor: String(pp.proveedor || "").trim(),
+          costo: Number(pp.costo ?? 0),
+          nota: pp.nota !== undefined && pp.nota !== null && String(pp.nota).trim() ? String(pp.nota).trim() : null,
+          fecha_actualizacion_costo:
+            pp.fecha_actualizacion_costo !== undefined &&
+            pp.fecha_actualizacion_costo !== null &&
+            String(pp.fecha_actualizacion_costo).trim()
+              ? String(pp.fecha_actualizacion_costo).trim()
+              : null,
+        }))
+      : [];
+
+    return {
+      ...raw,
+      id_producto: Number(raw.id_producto ?? raw.id),
+      costo: Number(raw.costo ?? raw.costo_unitario ?? 0),
+      precio_venta: Number(raw.precio_venta ?? raw.precio_dia ?? raw.precio ?? 0),
+      activo: raw.activo !== 0 && raw.activo !== false,
+      fecha_costo_actualizado:
+        raw.fecha_costo_actualizado !== undefined &&
+        raw.fecha_costo_actualizado !== null &&
+        String(raw.fecha_costo_actualizado).trim()
+          ? String(raw.fecha_costo_actualizado).trim()
+          : null,
+      fecha_precio_actualizado:
+        raw.fecha_precio_actualizado !== undefined &&
+        raw.fecha_precio_actualizado !== null &&
+        String(raw.fecha_precio_actualizado).trim()
+          ? String(raw.fecha_precio_actualizado).trim()
+          : null,
+      proveedores,
+    };
+  }
+
+  private getCleanBaseUrl(): string {
+    return this.baseUrl ? this.baseUrl.replace(/\/+$/, "") : "";
+  }
+
   async obtenerCatalogo(includeInactive: boolean = false): Promise<ApiResponse<CatalogoResponse>> {
     try {
       const q = includeInactive ? "?include_inactive=true" : "";
-      const resp = await this.fetchWithAuth(`${this.baseUrl}/api/catalog${q}`, {
+      const resp = await this.fetchWithAuth(`${this.getCleanBaseUrl()}/api/catalog${q}`, {
         method: "GET",
         headers: { Accept: "application/json" },
       });
@@ -1680,13 +1782,7 @@ export class RealApiClient implements IApiClient {
       }
       const data: CatalogoResponse = await resp.json();
       if (Array.isArray(data.productos)) {
-        data.productos = data.productos.map((p: any) => ({
-          ...p,
-          id_producto: Number(p.id_producto ?? p.id),
-          costo: Number(p.costo ?? p.costo_unitario ?? 0),
-          precio_venta: Number(p.precio_venta ?? p.precio_dia ?? p.precio ?? 0),
-          activo: p.activo !== 0 && p.activo !== false,
-        }));
+        data.productos = data.productos.map((p: any) => this.normalizarProductoApi(p));
       }
       return { status: 200, data };
     } catch (err: unknown) {
@@ -1697,7 +1793,7 @@ export class RealApiClient implements IApiClient {
 
   async crearProducto(datos: ProductoInput): Promise<ApiResponse<Producto>> {
     try {
-      const resp = await this.fetchWithAuth(`${this.baseUrl}/api/catalog`, {
+      const resp = await this.fetchWithAuth(`${this.getCleanBaseUrl()}/api/catalog`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -1713,14 +1809,7 @@ export class RealApiClient implements IApiClient {
         };
       }
       const raw: any = await resp.json();
-      const data: Producto = {
-        ...raw,
-        id_producto: Number(raw.id_producto ?? raw.id),
-        costo: Number(raw.costo ?? raw.costo_unitario ?? 0),
-        precio_venta: Number(raw.precio_venta ?? raw.precio_dia ?? raw.precio ?? 0),
-        activo: raw.activo !== 0 && raw.activo !== false,
-      };
-      return { status: resp.status, data };
+      return { status: resp.status, data: this.normalizarProductoApi(raw) };
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "Error de red";
       return { status: 0, error: `Error de conexión: ${message}` };
@@ -1729,7 +1818,7 @@ export class RealApiClient implements IApiClient {
 
   async editarProducto(id: number, cambios: Partial<ProductoInput>): Promise<ApiResponse<Producto>> {
     try {
-      const resp = await this.fetchWithAuth(`${this.baseUrl}/api/catalog/${id}`, {
+      const resp = await this.fetchWithAuth(`${this.getCleanBaseUrl()}/api/catalog/${id}`, {
         method: "PATCH",
         headers: {
           "Content-Type": "application/json",
@@ -1745,14 +1834,7 @@ export class RealApiClient implements IApiClient {
         };
       }
       const raw: any = await resp.json();
-      const data: Producto = {
-        ...raw,
-        id_producto: Number(raw.id_producto ?? raw.id),
-        costo: Number(raw.costo ?? raw.costo_unitario ?? 0),
-        precio_venta: Number(raw.precio_venta ?? raw.precio_dia ?? raw.precio ?? 0),
-        activo: raw.activo !== 0 && raw.activo !== false,
-      };
-      return { status: resp.status, data };
+      return { status: resp.status, data: this.normalizarProductoApi(raw) };
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "Error de red";
       return { status: 0, error: `Error de conexión: ${message}` };
@@ -1761,7 +1843,7 @@ export class RealApiClient implements IApiClient {
 
   async cambiarEstadoProducto(id: number, activo: boolean): Promise<ApiResponse<Producto>> {
     try {
-      const resp = await this.fetchWithAuth(`${this.baseUrl}/api/catalog/${id}/status`, {
+      const resp = await this.fetchWithAuth(`${this.getCleanBaseUrl()}/api/catalog/${id}/status`, {
         method: "PATCH",
         headers: {
           "Content-Type": "application/json",
@@ -1777,12 +1859,7 @@ export class RealApiClient implements IApiClient {
         };
       }
       const raw: any = await resp.json();
-      const data: Producto = {
-        ...raw,
-        id_producto: Number(raw.id_producto ?? raw.id),
-        activo: raw.activo !== 0 && raw.activo !== false,
-      };
-      return { status: resp.status, data };
+      return { status: resp.status, data: this.normalizarProductoApi(raw) };
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "Error de red";
       return { status: 0, error: `Error de conexión: ${message}` };
@@ -1791,7 +1868,7 @@ export class RealApiClient implements IApiClient {
 
   async eliminarProducto(id: number): Promise<ApiResponse<ProductoDeleteResponse>> {
     try {
-      const cleanBase = this.baseUrl ? this.baseUrl.replace(/\/+$/, "") : "";
+      const cleanBase = this.getCleanBaseUrl();
       const resp = await this.fetchWithAuth(`${cleanBase}/api/catalog/${id}`, {
         method: "DELETE",
         headers: {
@@ -1807,6 +1884,98 @@ export class RealApiClient implements IApiClient {
       }
       const data: ProductoDeleteResponse = await resp.json();
       return { status: resp.status, data };
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Error de red";
+      return { status: 0, error: `Error de conexión: ${message}` };
+    }
+  }
+
+  async agregarProveedorProducto(
+    idProducto: number,
+    datos: ProductoProveedorInput
+  ): Promise<ApiResponse<Producto>> {
+    try {
+      const cleanBase = this.getCleanBaseUrl();
+      const resp = await this.fetchWithAuth(`${cleanBase}/api/catalog/${idProducto}/suppliers`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify(datos),
+      });
+      if (!resp.ok) {
+        const errorData = await resp.json().catch(() => ({}));
+        return {
+          status: resp.status,
+          error: errorData.detail || `Error HTTP ${resp.status} al agregar preventista.`,
+        };
+      }
+      const raw: any = await resp.json();
+      return { status: resp.status, data: this.normalizarProductoApi(raw) };
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Error de red";
+      return { status: 0, error: `Error de conexión: ${message}` };
+    }
+  }
+
+  async actualizarProveedorProducto(
+    idProducto: number,
+    supplierId: number,
+    cambios: ProductoProveedorUpdateInput
+  ): Promise<ApiResponse<Producto>> {
+    try {
+      const cleanBase = this.getCleanBaseUrl();
+      const resp = await this.fetchWithAuth(
+        `${cleanBase}/api/catalog/${idProducto}/suppliers/${supplierId}`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json",
+          },
+          body: JSON.stringify(cambios),
+        }
+      );
+      if (!resp.ok) {
+        const errorData = await resp.json().catch(() => ({}));
+        return {
+          status: resp.status,
+          error: errorData.detail || `Error HTTP ${resp.status} al actualizar preventista.`,
+        };
+      }
+      const raw: any = await resp.json();
+      return { status: resp.status, data: this.normalizarProductoApi(raw) };
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Error de red";
+      return { status: 0, error: `Error de conexión: ${message}` };
+    }
+  }
+
+  async eliminarProveedorProducto(
+    idProducto: number,
+    supplierId: number
+  ): Promise<ApiResponse<Producto>> {
+    try {
+      const cleanBase = this.getCleanBaseUrl();
+      const resp = await this.fetchWithAuth(
+        `${cleanBase}/api/catalog/${idProducto}/suppliers/${supplierId}`,
+        {
+          method: "DELETE",
+          headers: {
+            Accept: "application/json",
+          },
+        }
+      );
+      if (!resp.ok) {
+        const errorData = await resp.json().catch(() => ({}));
+        return {
+          status: resp.status,
+          error: errorData.detail || `Error HTTP ${resp.status} al eliminar preventista.`,
+        };
+      }
+      const raw: any = await resp.json();
+      return { status: resp.status, data: this.normalizarProductoApi(raw) };
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "Error de red";
       return { status: 0, error: `Error de conexión: ${message}` };

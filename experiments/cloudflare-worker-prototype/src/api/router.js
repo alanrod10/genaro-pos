@@ -16,10 +16,15 @@ import {
 } from "../db/historical.js";
 import {
   listarProductos,
+  obtenerProductoDetalle,
   crearProducto,
   actualizarProducto,
   cambiarEstadoProducto,
   eliminarProductoInteligente,
+  listarProveedoresProducto,
+  upsertProveedorProducto,
+  actualizarProveedorProductoWorker,
+  eliminarProveedorProductoWorker,
   registrarVentaIdempotente,
   listarVentas,
   obtenerDetalleVenta,
@@ -405,6 +410,44 @@ export async function handleRequest(request, env, dbClient, scramServer) {
       return jsonResponse(res, 201);
     }
 
+    // 06b. PATCH / DELETE /api/catalog/:id/suppliers/:supplier_id (Admin)
+    const matchCatalogSupplierItem = path.match(/^\/api\/catalog\/([^/]+)\/suppliers\/([^/]+)\/?$/);
+    if (method === "PATCH" && matchCatalogSupplierItem) {
+      const authErr = requireRole(["admin"], "editar preventistas de un producto");
+      if (authErr) return authErr;
+      const id = matchCatalogSupplierItem[1];
+      const supplierId = matchCatalogSupplierItem[2];
+      const body = await request.json();
+      const res = await actualizarProveedorProductoWorker(dbClient, id, supplierId, body, currentUser);
+      return jsonResponse(res);
+    }
+    if (method === "DELETE" && matchCatalogSupplierItem) {
+      const authErr = requireRole(["admin"], "eliminar preventistas de un producto");
+      if (authErr) return authErr;
+      const id = matchCatalogSupplierItem[1];
+      const supplierId = matchCatalogSupplierItem[2];
+      const res = await eliminarProveedorProductoWorker(dbClient, id, supplierId, currentUser);
+      return jsonResponse(res);
+    }
+
+    // 06a. GET / POST /api/catalog/:id/suppliers (Admin)
+    const matchCatalogSuppliers = path.match(/^\/api\/catalog\/([^/]+)\/suppliers\/?$/);
+    if (method === "GET" && matchCatalogSuppliers) {
+      const authErr = requireRole(["admin"], "consultar preventistas de un producto");
+      if (authErr) return authErr;
+      const id = matchCatalogSuppliers[1];
+      const res = await listarProveedoresProducto(dbClient, id);
+      return jsonResponse(res);
+    }
+    if (method === "POST" && matchCatalogSuppliers) {
+      const authErr = requireRole(["admin"], "agregar o actualizar preventistas de un producto");
+      if (authErr) return authErr;
+      const id = matchCatalogSuppliers[1];
+      const body = await request.json();
+      const res = await upsertProveedorProducto(dbClient, id, body, currentUser);
+      return jsonResponse(res);
+    }
+
     // 08. PATCH /api/catalog/:id/status
     const matchCatalogStatus = path.match(/^\/api\/catalog\/([^/]+)\/status\/?$/);
     if (method === "PATCH" && matchCatalogStatus) {
@@ -413,6 +456,15 @@ export async function handleRequest(request, env, dbClient, scramServer) {
       const id = matchCatalogStatus[1];
       const body = await request.json();
       const res = await cambiarEstadoProducto(dbClient, id, body.activo, currentUser);
+      return jsonResponse(res);
+    }
+
+    // 05b. GET /api/catalog/:id
+    const matchCatalogGetOne = path.match(/^\/api\/catalog\/([^/]+)\/?$/);
+    if (method === "GET" && matchCatalogGetOne) {
+      const id = matchCatalogGetOne[1];
+      const res = await obtenerProductoDetalle(dbClient, id);
+      if (!res) return errorResponse(`No se encontró el producto con ID ${id}.`, 404);
       return jsonResponse(res);
     }
 

@@ -10,10 +10,11 @@ from typing import Any, Dict, List, Optional, Set
 
 logger = logging.getLogger(__name__)
 
-MIGRACIONES_REQUERIDAS: List[int] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+MIGRACIONES_REQUERIDAS: List[int] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
 
 TABLAS_REQUERIDAS: List[str] = [
     "productos",
+    "producto_proveedores",
     "tickets",
     "ticket_items",
     "cargas_servicios",
@@ -108,6 +109,31 @@ ESTRUCTURAS_POR_MIGRACION: Dict[int, Dict[str, Any]] = {
         "columnas": {},
         "indices": {},
     },
+    15: {
+        "tablas": ["producto_proveedores"],
+        "columnas": {
+            "productos": ["fecha_costo_actualizado", "fecha_precio_actualizado"],
+            "producto_proveedores": [
+                "id",
+                "producto_id",
+                "proveedor",
+                "costo",
+                "nota",
+                "fecha_actualizacion_costo",
+                "created_at",
+            ],
+        },
+        "indices": {
+            "producto_proveedores": [
+                {
+                    "nombre": "idx_producto_proveedores_producto",
+                    "columnas": ["producto_id"],
+                    "unique": False,
+                    "partial": False,
+                }
+            ],
+        },
+    },
 }
 
 FOREIGN_KEYS_REQUERIDAS = [
@@ -116,6 +142,7 @@ FOREIGN_KEYS_REQUERIDAS = [
     {"tabla": "gastos_auditoria", "from": "gasto_id", "to_tabla": "gastos_retiros", "to_col": "id"},
     {"tabla": "ventas_auditoria", "from": "ticket_id", "to_tabla": "tickets", "to_col": "id"},
     {"tabla": "productos_auditoria", "from": "producto_id", "to_tabla": "productos", "to_col": "id"},
+    {"tabla": "producto_proveedores", "from": "producto_id", "to_tabla": "productos", "to_col": "id"},
     {"tabla": "pedido_items", "from": "pedido_id", "to_tabla": "pedidos_proveedor", "to_col": "id"},
     {"tabla": "tesoreria_prepay_coordinacion", "from": "jornada_id", "to_tabla": "tesoreria_jornadas", "to_col": "id"},
 ]
@@ -525,6 +552,18 @@ def comprobar_preparacion_esquema(conn: Optional[Any] = None) -> Dict[str, Any]:
                 "La tabla 'tesoreria_prepay_coordinacion' existe físicamente pero la versión 14 no está registrada en _schema_migrations."
             )
 
+        if "producto_proveedores" in tablas_existentes and 15 not in versiones_set:
+            inconsistencias.append(
+                "La tabla 'producto_proveedores' existe físicamente pero la versión 15 no está registrada en _schema_migrations."
+            )
+
+        if "productos" in tablas_existentes and 15 not in versiones_set:
+            cols_prod = _obtener_cols("productos")
+            if "fecha_costo_actualizado" in cols_prod or "fecha_precio_actualizado" in cols_prod:
+                inconsistencias.append(
+                    "Las columnas de trazabilidad de fechas existen en 'productos' pero la versión 15 no está registrada en _schema_migrations."
+                )
+
         # Clasificación del estado global
         if inconsistencias:
             status = "ESQUEMA_INCONSISTENTE"
@@ -550,7 +589,7 @@ def comprobar_preparacion_esquema(conn: Optional[Any] = None) -> Dict[str, Any]:
             listo = True
             mensaje = (
                 "El esquema de base de datos está 100% preparado y verificado "
-                "con las migraciones 001–014 (incluyendo 001–010 y 011–014)."
+                "con las migraciones 001–015 (incluyendo 001–010 y 011–015)."
             )
 
         return {

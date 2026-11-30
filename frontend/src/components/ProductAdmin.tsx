@@ -3,6 +3,7 @@ import {
   CATEGORIAS_CANONICAS,
   Producto,
   ProductoInput,
+  ProductoProveedor,
 } from "../types/catalog";
 import { getApiClient } from "../services/api";
 import {
@@ -10,6 +11,83 @@ import {
   ordenarProductosPorBusqueda,
   renderHighlightedText,
 } from "../utils/search";
+
+export interface InfoAntiguedadFecha {
+  tieneRegistro: boolean;
+  etiqueta: string;
+  fechaHoraExacta: string;
+  dias: number | null;
+  supera60Dias: boolean;
+}
+
+const MS_PER_DAY = 86_400_000;
+
+export function parsearFechaUtc(fechaStr?: string | null): Date | null {
+  if (!fechaStr || !String(fechaStr).trim()) return null;
+  const s = String(fechaStr).trim();
+  let normalized = s;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+    normalized = `${s}T00:00:00Z`;
+  } else if (/^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(s)) {
+    normalized = `${s.replace(/\s+/, "T")}Z`;
+  }
+  const dt = new Date(normalized);
+  return Number.isNaN(dt.getTime()) ? null : dt;
+}
+
+export function evaluarAntiguedadFecha(
+  fechaStr?: string | null,
+  nowMs: number = Date.now()
+): InfoAntiguedadFecha {
+  const dt = parsearFechaUtc(fechaStr);
+  if (!dt) {
+    return {
+      tieneRegistro: false,
+      etiqueta: "Sin registro",
+      fechaHoraExacta: "Sin registro histórico",
+      dias: null,
+      supera60Dias: false,
+    };
+  }
+
+  const dias = Math.floor((nowMs - dt.getTime()) / MS_PER_DAY);
+  const supera60Dias = dias > 60;
+
+  // Formateo en hora de Argentina (UTC-3) consistente con GenaroPOS
+  const arMs = dt.getTime() - 3 * 60 * 60 * 1000;
+  const arDt = new Date(arMs);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const dd = pad(arDt.getUTCDate());
+  const mm = pad(arDt.getUTCMonth() + 1);
+  const yyyy = arDt.getUTCFullYear();
+  const yy = String(yyyy).slice(-2);
+  const hh = pad(arDt.getUTCHours());
+  const min = pad(arDt.getUTCMinutes());
+
+  return {
+    tieneRegistro: true,
+    etiqueta: `${dd}/${mm}/${yy}`,
+    fechaHoraExacta: `${dd}/${mm}/${yyyy} ${hh}:${min}`,
+    dias,
+    supera60Dias,
+  };
+}
+
+function ordenarProveedoresProducto(lista?: ProductoProveedor[]): ProductoProveedor[] {
+  if (!Array.isArray(lista)) return [];
+  const normTs = (ts?: string | null) =>
+    ts ? String(ts).trim().replace("T", " ").replace(/Z$/i, "") : "";
+  return [...lista].sort((a, b) => {
+    const ca = Number(a.costo || 0);
+    const cb = Number(b.costo || 0);
+    if (Math.abs(ca - cb) > 1e-6) return ca - cb;
+    const ta = normTs(a.fecha_actualizacion_costo);
+    const tb = normTs(b.fecha_actualizacion_costo);
+    if (Boolean(ta) !== Boolean(tb)) return ta ? -1 : 1;
+    if (ta !== tb) return ta > tb ? -1 : 1;
+    return Number(a.id || 0) - Number(b.id || 0);
+  });
+}
 
 export function normalizarCategoriaCanonica(categoria?: string): string {
   const raw = (categoria || "").trim();
@@ -72,6 +150,7 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
   const [isModalOpen, setIsModalOpen] = useState<boolean>(false);
   const [editingProduct, setEditingProduct] = useState<Producto | null>(null);
   const [isDuplicating, setIsDuplicating] = useState<boolean>(false);
+  const [focusSuppliersOnOpen, setFocusSuppliersOnOpen] = useState<boolean>(false);
 
   // Campos del formulario
   const [formNombre, setFormNombre] = useState<string>("");
@@ -84,23 +163,89 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
   const [formError, setFormError] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState<boolean>(false);
   const savingRef = useRef<boolean>(false);
+  const mountedRef = useRef<boolean>(true);
   const inputNombreRef = useRef<HTMLInputElement | null>(null);
+  const comparadorSectionRef = useRef<HTMLDivElement | null>(null);
+  const inputNewSupplierRef = useRef<HTMLInputElement | null>(null);
 
-  // Focalizar y seleccionar automáticamente el campo Nombre al abrir el modal
+  // Estado del Comparador de Preventistas dentro del modal
+  const [newSupProveedor, setNewSupProveedor] = useState<string>("");
+  const [newSupCosto, setNewSupCosto] = useState<string>("");
+  const [newSupNota, setNewSupNota] = useState<string>("");
+  const [editingSupId, setEditingSupId] = useState<number | null>(null);
+  const [editSupCosto, setEditSupCosto] = useState<string>("");
+  const [editSupNota, setEditSupNota] = useState<string>("");
+  const [supplierError, setSupplierError] = useState<string | null>(null);
+  const [isSupplierBusy, setIsSupplierBusy] = useState<boolean>(false);
+
   useEffect(() => {
-    if (isModalOpen && inputNombreRef.current) {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // Focalizar campo Nombre o sección de preventistas al abrir el modal
+  useEffect(() => {
+    if (!isModalOpen) return;
+    if (focusSuppliersOnOpen && comparadorSectionRef.current) {
+      comparadorSectionRef.current.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+      inputNewSupplierRef.current?.focus();
+    } else if (inputNombreRef.current) {
       inputNombreRef.current.focus();
       if (isDuplicating || inputNombreRef.current.value) {
         inputNombreRef.current.select();
       }
     }
-  }, [isModalOpen, isDuplicating]);
+  }, [isModalOpen, isDuplicating, focusSuppliersOnOpen]);
 
   // Categorías presentes en los productos
   const categoriasUnicas = useMemo(() => {
     const setCat = new Set(productos.map((p) => p.categoria || "Otro"));
     return ["TODAS", ...Array.from(setCat).sort()];
   }, [productos]);
+
+  // Proveedores existentes en todo el catálogo (principales + alternativos) para datalist
+  const proveedoresExistentes = useMemo(() => {
+    const mapNorm = new Map<string, string>();
+    const defaults = ["Distribuidora Central", "Dulces del Norte", "Local", "General"];
+    for (const d of defaults) {
+      mapNorm.set(d.toLowerCase(), d);
+    }
+    for (const p of productos) {
+      if (p.proveedor && p.proveedor.trim()) {
+        mapNorm.set(p.proveedor.trim().toLowerCase(), p.proveedor.trim());
+      }
+      if (Array.isArray(p.proveedores)) {
+        for (const s of p.proveedores) {
+          if (s.proveedor && s.proveedor.trim()) {
+            mapNorm.set(s.proveedor.trim().toLowerCase(), s.proveedor.trim());
+          }
+        }
+      }
+    }
+    return Array.from(mapNorm.values()).sort((a, b) => a.localeCompare(b, "es"));
+  }, [productos]);
+
+  // Cotizaciones ordenadas del producto actualmente en edición
+  const editingSuppliersSorted = useMemo(() => {
+    return ordenarProveedoresProducto(editingProduct?.proveedores);
+  }, [editingProduct]);
+
+  const cheapestActiveSupplierId = useMemo(() => {
+    const firstPositive = editingSuppliersSorted.find((s) => Number(s.costo) > 0);
+    return firstPositive ? firstPositive.id : null;
+  }, [editingSuppliersSorted]);
+
+  const resetComparatorInputs = () => {
+    setNewSupProveedor("");
+    setNewSupCosto("");
+    setNewSupNota("");
+    setEditingSupId(null);
+    setEditSupCosto("");
+    setEditSupNota("");
+    setSupplierError(null);
+  };
 
   // Filtrado de productos
   const productosFiltrados = useMemo(() => {
@@ -113,7 +258,7 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
       // Filtro de categoría
       if (categoriaFiltro !== "TODAS" && p.categoria !== categoriaFiltro) return false;
 
-      // Filtro de búsqueda unificado
+      // Filtro de búsqueda unificado (incluye proveedores alternativos)
       if (q) {
         return coincideBusquedaProducto(p, q);
       }
@@ -127,6 +272,7 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
   const handleOpenCreate = () => {
     setEditingProduct(null);
     setIsDuplicating(false);
+    setFocusSuppliersOnOpen(false);
     setFormNombre("");
     setFormCategoria("Golosinas y Chocolates");
     setFormProveedor("General");
@@ -135,6 +281,7 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
     setFormPrecio(0);
     setFormActivo(true);
     setFormError(null);
+    resetComparatorInputs();
     setIsModalOpen(true);
   };
 
@@ -142,6 +289,7 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
   const handleOpenDuplicate = (prod: Producto) => {
     setEditingProduct(null);
     setIsDuplicating(true);
+    setFocusSuppliersOnOpen(false);
     setFormNombre(`${prod.nombre} (Copia)`);
     setFormCategoria(normalizarCategoriaCanonica(prod.categoria));
     setFormProveedor(prod.proveedor || "General");
@@ -150,13 +298,15 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
     setFormPrecio(prod.precio_venta ?? prod.precio_dia ?? 0);
     setFormActivo(prod.activo !== false);
     setFormError(null);
+    resetComparatorInputs();
     setIsModalOpen(true);
   };
 
-  // Abrir modal para editar producto
-  const handleOpenEdit = (prod: Producto) => {
+  // Abrir modal para editar producto (opcionalmente directo en Comparador de Preventistas)
+  const handleOpenEdit = (prod: Producto, focusSuppliers: boolean = false) => {
     setEditingProduct(prod);
     setIsDuplicating(false);
+    setFocusSuppliersOnOpen(focusSuppliers);
     setFormNombre(prod.nombre);
     setFormCategoria(normalizarCategoriaCanonica(prod.categoria));
     setFormProveedor(prod.proveedor);
@@ -165,10 +315,11 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
     setFormPrecio(prod.precio_venta ?? prod.precio_dia ?? 0);
     setFormActivo(prod.activo !== false);
     setFormError(null);
+    resetComparatorInputs();
     setIsModalOpen(true);
   };
 
-  // Guardar formulario
+  // Guardar formulario principal
   const handleSave = async (e?: React.FormEvent | React.MouseEvent) => {
     if (e) e.preventDefault();
     if (isSaving || savingRef.current) return;
@@ -209,31 +360,147 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
         // Modificación puntual por ID
         const res = await api.editarProducto(editingProduct.id_producto, payload);
         if (res.status === 200 && res.data) {
-          onAddToast(`Producto "${res.data.nombre}" actualizado correctamente.`, "success");
-          setIsSaving(false);
-          setIsModalOpen(false);
           await onRefresh();
+          if (!mountedRef.current) return;
+          onAddToast(`Producto "${res.data.nombre}" actualizado correctamente.`, "success");
+          setIsModalOpen(false);
         } else {
-          setFormError(res.error || "Error al actualizar el producto.");
+          if (mountedRef.current) setFormError(res.error || "Error al actualizar el producto.");
         }
       } else {
         // Alta de producto nuevo
         const res = await api.crearProducto(payload);
         if (res.status === 201 && res.data) {
-          onAddToast(`Producto "${res.data.nombre}" añadido al catálogo.`, "success");
-          setIsSaving(false);
-          setIsModalOpen(false);
           await onRefresh();
+          if (!mountedRef.current) return;
+          onAddToast(`Producto "${res.data.nombre}" añadido al catálogo.`, "success");
+          setIsModalOpen(false);
         } else {
-          setFormError(res.error || "Error al crear el producto.");
+          if (mountedRef.current) setFormError(res.error || "Error al crear el producto.");
         }
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Error inesperado al guardar.";
-      if (typeof window !== "undefined") setFormError(msg);
+      if (mountedRef.current) setFormError(msg);
     } finally {
       savingRef.current = false;
-      if (typeof window !== "undefined") setIsSaving(false);
+      if (mountedRef.current) setIsSaving(false);
+    }
+  };
+
+  // Agregar nueva cotización en el Comparador de Preventistas sin cerrar el modal
+  const handleAddSupplier = async () => {
+    if (!editingProduct || isSupplierBusy) return;
+    setSupplierError(null);
+
+    const prov = newSupProveedor.trim();
+    if (!prov) {
+      setSupplierError("Ingresá el nombre del preventista.");
+      return;
+    }
+    const costoNum = Number(newSupCosto);
+    if (newSupCosto.trim() === "" || Number.isNaN(costoNum) || costoNum < 0) {
+      setSupplierError("Ingresá un costo válido mayor o igual a 0.");
+      return;
+    }
+
+    setIsSupplierBusy(true);
+    const api = getApiClient();
+    try {
+      const res = await api.agregarProveedorProducto(editingProduct.id_producto, {
+        proveedor: prov,
+        costo: costoNum,
+        nota: newSupNota.trim() || null,
+      });
+      if ((res.status === 200 || res.status === 201) && res.data) {
+        await onRefresh();
+        if (!mountedRef.current) return;
+        setEditingProduct(res.data);
+        setFormProveedor(res.data.proveedor);
+        setFormCosto(res.data.costo);
+        setNewSupProveedor("");
+        setNewSupCosto("");
+        setNewSupNota("");
+        onAddToast(`Cotización de "${prov}" guardada.`, "success");
+      } else {
+        if (mountedRef.current) setSupplierError(res.error || "No se pudo agregar la cotización.");
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Error al guardar preventista.";
+      if (mountedRef.current) setSupplierError(msg);
+    } finally {
+      if (mountedRef.current) setIsSupplierBusy(false);
+    }
+  };
+
+  const handleStartEditSupplier = (sup: ProductoProveedor) => {
+    setSupplierError(null);
+    setEditingSupId(sup.id);
+    setEditSupCosto(String(sup.costo));
+    setEditSupNota(sup.nota || "");
+  };
+
+  const handleSaveInlineSupplier = async (sup: ProductoProveedor) => {
+    if (!editingProduct || isSupplierBusy) return;
+    setSupplierError(null);
+
+    const costoNum = Number(editSupCosto);
+    if (editSupCosto.trim() === "" || Number.isNaN(costoNum) || costoNum < 0) {
+      setSupplierError("El costo debe ser un número mayor o igual a 0.");
+      return;
+    }
+
+    setIsSupplierBusy(true);
+    const api = getApiClient();
+    try {
+      const res = await api.actualizarProveedorProducto(editingProduct.id_producto, sup.id, {
+        costo: costoNum,
+        nota: editSupNota.trim() || null,
+      });
+      if (res.status === 200 && res.data) {
+        await onRefresh();
+        if (!mountedRef.current) return;
+        setEditingProduct(res.data);
+        setFormProveedor(res.data.proveedor);
+        setFormCosto(res.data.costo);
+        setEditingSupId(null);
+        onAddToast(`Preventista "${sup.proveedor}" actualizado.`, "success");
+      } else {
+        if (mountedRef.current) setSupplierError(res.error || "No se pudo actualizar la cotización.");
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Error al editar preventista.";
+      if (mountedRef.current) setSupplierError(msg);
+    } finally {
+      if (mountedRef.current) setIsSupplierBusy(false);
+    }
+  };
+
+  const handleDeleteSupplier = async (sup: ProductoProveedor) => {
+    if (!editingProduct || isSupplierBusy) return;
+    setSupplierError(null);
+    setIsSupplierBusy(true);
+    const api = getApiClient();
+    try {
+      const res = await api.eliminarProveedorProducto(editingProduct.id_producto, sup.id);
+      if (res.status === 200 && res.data) {
+        await onRefresh();
+        if (!mountedRef.current) return;
+        setEditingProduct(res.data);
+        setFormProveedor(res.data.proveedor);
+        setFormCosto(res.data.costo);
+        if (editingSupId === sup.id) {
+          setEditingSupId(null);
+        }
+        onAddToast(`Cotización de "${sup.proveedor}" eliminada.`, "info");
+      } else {
+        if (mountedRef.current) setSupplierError(res.error || "No se pudo eliminar la cotización.");
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Error al eliminar preventista.";
+      if (mountedRef.current) setSupplierError(msg);
+    } finally {
+      if (mountedRef.current) setIsSupplierBusy(false);
     }
   };
 
@@ -244,11 +511,12 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
     try {
       const res = await api.cambiarEstadoProducto(prod.id_producto, nuevoEstado);
       if (res.status === 200 && res.data) {
+        await onRefresh();
+        if (!mountedRef.current) return;
         onAddToast(
           `Producto "${prod.nombre}" ${nuevoEstado ? "activado" : "desactivado"}.`,
           "info"
         );
-        await onRefresh();
       } else {
         onAddToast(res.error || "Error al cambiar estado.", "error");
       }
@@ -273,6 +541,8 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
     try {
       const res = await api.eliminarProducto(prod.id_producto);
       if (res.status === 200 && res.data) {
+        await onRefresh();
+        if (!mountedRef.current) return;
         onAddToast(
           res.data.mensaje ||
             (res.data.eliminado_fisico
@@ -280,7 +550,6 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
               : `Producto "${prod.nombre}" desactivado lógicamente (posee ventas).`),
           res.data.eliminado_fisico ? "success" : "info"
         );
-        await onRefresh();
       } else {
         onAddToast(res.error || "Error al eliminar el producto.", "error");
       }
@@ -288,6 +557,45 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
       const msg = err instanceof Error ? err.message : "Error al eliminar el producto.";
       onAddToast(msg, "error");
     }
+  };
+
+  // Renderizado compacto de etiqueta de fecha de costo/precio con alerta > 60 días
+  const renderEtiquetaFecha = (
+    fechaStr: string | null | undefined,
+    testId: string
+  ) => {
+    const info = evaluarAntiguedadFecha(fechaStr);
+    if (!info.tieneRegistro) {
+      return (
+        <div
+          className="mt-0.5 text-[11px] font-normal text-stone-400 dark:text-stone-500"
+          title="Sin registro histórico"
+          data-testid={testId}
+        >
+          Sin registro
+        </div>
+      );
+    }
+    if (info.supera60Dias) {
+      return (
+        <div
+          className="mt-0.5 text-[11px] font-medium text-amber-600 dark:text-amber-400"
+          title={`Más de 60 días sin actualizar (${info.fechaHoraExacta})`}
+          data-testid={testId}
+        >
+          ⚠ {info.etiqueta}
+        </div>
+      );
+    }
+    return (
+      <div
+        className="mt-0.5 text-[11px] font-normal text-stone-500 dark:text-stone-400"
+        title={`Última actualización: ${info.fechaHoraExacta}`}
+        data-testid={testId}
+      >
+        {info.etiqueta}
+      </div>
+    );
   };
 
   // Margen estimado proyectado en modal
@@ -433,11 +741,30 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
                       </strong>
                     </td>
                     <td><span className="badge-cat">{prod.categoria}</span></td>
-                    <td className="td-muted">{prod.proveedor}</td>
+                    <td className="td-muted">
+                      <div className="inline-flex items-center gap-1.5 flex-wrap">
+                        <span>{prod.proveedor}</span>
+                        {(prod.proveedores?.length ?? 0) > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenEdit(prod, true)}
+                            className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/35 hover:bg-amber-500/25 cursor-pointer transition-colors"
+                            title={`Ver y comparar ${prod.proveedores!.length} preventistas`}
+                            data-testid={`badge-extra-suppliers-${prod.id_producto}`}
+                          >
+                            +{prod.proveedores!.length - 1}
+                          </button>
+                        )}
+                      </div>
+                    </td>
                     <td>{prod.unidad}</td>
-                    <td className="td-number">${prod.costo.toLocaleString("es-AR")}</td>
+                    <td className="td-number">
+                      <div>${prod.costo.toLocaleString("es-AR")}</div>
+                      {renderEtiquetaFecha(prod.fecha_costo_actualizado, `costo-date-${prod.id_producto}`)}
+                    </td>
                     <td className="td-number td-price">
-                      ${precio.toLocaleString("es-AR")}
+                      <div>${precio.toLocaleString("es-AR")}</div>
+                      {renderEtiquetaFecha(prod.fecha_precio_actualizado, `precio-date-${prod.id_producto}`)}
                     </td>
                     <td className="td-number">
                       <span className={`badge-margin ${margenPct >= 30 ? "margin-high" : "margin-low"}`}>
@@ -541,17 +868,32 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
                 <div className="card-meta-row">
                   <span className="badge-cat">{prod.categoria}</span>
                   <span className="card-unit">{prod.unidad}</span>
-                  <span className="card-prov">{prod.proveedor}</span>
+                  <span className="card-prov inline-flex items-center gap-1">
+                    {prod.proveedor}
+                    {(prod.proveedores?.length ?? 0) > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => handleOpenEdit(prod, true)}
+                        className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/35 cursor-pointer"
+                        title={`Ver y comparar ${prod.proveedores!.length} preventistas`}
+                        data-testid={`card-badge-extra-suppliers-${prod.id_producto}`}
+                      >
+                        +{prod.proveedores!.length - 1}
+                      </button>
+                    )}
+                  </span>
                 </div>
 
                 <div className="card-financial-row">
                   <div className="financial-box">
                     <span className="box-label">Costo</span>
                     <span className="box-val">${prod.costo.toLocaleString("es-AR")}</span>
+                    {renderEtiquetaFecha(prod.fecha_costo_actualizado, `card-costo-date-${prod.id_producto}`)}
                   </div>
                   <div className="financial-box highlight-price">
                     <span className="box-label">Precio Venta</span>
                     <span className="box-val">${precio.toLocaleString("es-AR")}</span>
+                    {renderEtiquetaFecha(prod.fecha_precio_actualizado, `card-precio-date-${prod.id_producto}`)}
                   </div>
                   <div className="financial-box">
                     <span className="box-label">Margen</span>
@@ -604,7 +946,7 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
       {/* Modal de Creación / Edición */}
       {isModalOpen && (
         <div className="modal-backdrop" data-testid="product-modal">
-          <div className="modal-card admin-form-card">
+          <div className={`modal-card admin-form-card ${editingProduct ? "!max-w-[780px] w-full" : ""}`}>
             <div className="modal-header">
               <h3 className="modal-title">
                 {editingProduct ? `Editar Producto #${editingProduct.id_producto}` : "Alta de Producto"}
@@ -613,7 +955,7 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
                 type="button"
                 className="btn-modal-close"
                 onClick={() => setIsModalOpen(false)}
-                disabled={isSaving}
+                disabled={isSaving || isSupplierBusy}
                 data-testid="btn-close-modal"
               >
                 ✕
@@ -638,7 +980,7 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
                     id="prod-nombre"
                     type="text"
                     required
-                    autoFocus
+                    autoFocus={!focusSuppliersOnOpen}
                     className="form-input"
                     placeholder="Ej: Gaseosa Coca Cola Original 500ml"
                     value={formNombre}
@@ -681,10 +1023,9 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
                       data-testid="input-prod-proveedor"
                     />
                     <datalist id="proveedores-list">
-                      <option value="Distribuidora Central" />
-                      <option value="Dulces del Norte" />
-                      <option value="Local" />
-                      <option value="General" />
+                      {proveedoresExistentes.map((prov) => (
+                        <option key={prov} value={prov} />
+                      ))}
                     </datalist>
                   </div>
                 </div>
@@ -742,6 +1083,16 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
                   </div>
                 </div>
 
+                {/* Aviso de sincronización automática cuando hay 2 o más preventistas */}
+                {editingProduct && editingSuppliersSorted.length >= 2 && (
+                  <div
+                    className="text-xs px-3 py-2 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300"
+                    data-testid="multi-supplier-sync-notice"
+                  >
+                    🔄 <strong>Sincronización automática:</strong> El Proveedor y el Costo principal se sincronizan automáticamente con el preventista más barato activo.
+                  </div>
+                )}
+
                 {/* Margen Proyectado en Tiempo Real */}
                 <div className="margin-preview-banner" data-testid="margin-preview-banner">
                   <span>Margen Proyectado:</span>
@@ -752,6 +1103,279 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
                     Ganancia bruta: ${(formPrecio - formCosto).toLocaleString("es-AR")}
                   </span>
                 </div>
+
+                {/* Bloque Comparador de Preventistas (solo en edición de producto existente) */}
+                {editingProduct && (
+                  <div
+                    ref={comparadorSectionRef}
+                    className="mt-2 p-3.5 rounded-xl border border-[#E5D9CF] dark:border-[#3A3F48] bg-[#FAF7F2]/70 dark:bg-[#1D2026]/80 space-y-3"
+                    data-testid="supplier-comparator-section"
+                  >
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div>
+                        <h4 className="text-sm font-bold text-[#292522] dark:text-[#F4F0EA]">
+                          🏷️ Comparador de Preventistas
+                        </h4>
+                        <p className="text-[11px] text-stone-500 dark:text-stone-400">
+                          Ordenado de menor a mayor costo. El más barato (&gt; $0) se activa automáticamente.
+                        </p>
+                      </div>
+                      <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-stone-200/80 dark:bg-stone-700/70 text-stone-700 dark:text-stone-200">
+                        {editingSuppliersSorted.length} {editingSuppliersSorted.length === 1 ? "cotización" : "cotizaciones"}
+                      </span>
+                    </div>
+
+                    {supplierError && (
+                      <div className="alert-box-error text-xs py-1.5 px-2.5" data-testid="supplier-error-banner">
+                        ⚠️ {supplierError}
+                      </div>
+                    )}
+
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-xs border-collapse" data-testid="supplier-comparator-table">
+                        <thead>
+                          <tr className="border-b border-[#E5D9CF] dark:border-[#3A3F48] text-[11px] uppercase tracking-wide text-stone-500 dark:text-stone-400">
+                            <th className="py-1.5 pr-2">Preventista</th>
+                            <th className="py-1.5 px-2 text-right">Costo</th>
+                            <th className="py-1.5 px-2 text-right">Margen</th>
+                            <th className="py-1.5 px-2">Nota</th>
+                            <th className="py-1.5 px-2">Últ. act.</th>
+                            <th className="py-1.5 pl-2 text-right">Acciones</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {editingSuppliersSorted.length === 0 ? (
+                            <tr>
+                              <td colSpan={6} className="py-3 text-center text-stone-500 dark:text-stone-400">
+                                Sin cotizaciones cargadas. Agregá un preventista abajo.
+                              </td>
+                            </tr>
+                          ) : (
+                            editingSuppliersSorted.map((sup) => {
+                              const isCheapest = sup.id === cheapestActiveSupplierId;
+                              const isEditingRow = editingSupId === sup.id;
+                              const costoEval = isEditingRow ? Number(editSupCosto) || 0 : Number(sup.costo || 0);
+                              const margenLive =
+                                costoEval > 0 && formPrecio > 0
+                                  ? Math.round(((formPrecio - costoEval) / costoEval) * 10000) / 100
+                                  : 0;
+                              const infoFechaSup = evaluarAntiguedadFecha(sup.fecha_actualizacion_costo);
+
+                              return (
+                                <tr
+                                  key={sup.id}
+                                  className={`border-b border-[#E5D9CF]/60 dark:border-[#3A3F48]/60 ${
+                                    isCheapest ? "bg-emerald-500/10" : ""
+                                  }`}
+                                  data-testid={`supplier-row-${sup.id}`}
+                                >
+                                  <td className="py-2 pr-2 font-semibold text-[#292522] dark:text-[#F4F0EA]">
+                                    <div className="flex items-center gap-1.5 flex-wrap">
+                                      <span>{sup.proveedor}</span>
+                                      {isCheapest && (
+                                        <span
+                                          className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-600 text-white dark:bg-emerald-500 dark:text-stone-950"
+                                          data-testid={`badge-cheapest-${sup.id}`}
+                                        >
+                                          Más barato (Activo)
+                                        </span>
+                                      )}
+                                    </div>
+                                  </td>
+                                  <td className="py-2 px-2 text-right font-mono font-semibold whitespace-nowrap">
+                                    {isEditingRow ? (
+                                      <input
+                                        type="number"
+                                        min="0"
+                                        step="1"
+                                        className="form-input !py-1 !px-2 !h-7 w-24 text-right text-xs"
+                                        value={editSupCosto}
+                                        onChange={(e) => setEditSupCosto(e.target.value)}
+                                        onKeyDown={(e) => {
+                                          if (e.key === "Enter") {
+                                            e.preventDefault();
+                                            handleSaveInlineSupplier(sup);
+                                          }
+                                        }}
+                                        data-testid={`input-edit-supplier-costo-${sup.id}`}
+                                      />
+                                    ) : (
+                                      `$${Number(sup.costo || 0).toLocaleString("es-AR")}`
+                                    )}
+                                  </td>
+                                  <td
+                                    className="py-2 px-2 text-right font-mono font-bold whitespace-nowrap"
+                                    data-testid={`supplier-margin-${sup.id}`}
+                                  >
+                                    <span className={margenLive >= 30 ? "text-emerald-600 dark:text-emerald-400" : "text-amber-600 dark:text-amber-400"}>
+                                      {margenLive > 0 ? `+${margenLive}%` : `${margenLive}%`}
+                                    </span>
+                                  </td>
+                                  <td className="py-2 px-2 text-stone-600 dark:text-stone-300">
+                                    {isEditingRow ? (
+                                      <input
+                                        type="text"
+                                        className="form-input !py-1 !px-2 !h-7 w-full min-w-[110px] text-xs"
+                                        placeholder="Nota opcional"
+                                        value={editSupNota}
+                                        onChange={(e) => setEditSupNota(e.target.value)}
+                                        onKeyDown={(e) => {
+                                          if (e.key === "Enter") {
+                                            e.preventDefault();
+                                            handleSaveInlineSupplier(sup);
+                                          }
+                                        }}
+                                        data-testid={`input-edit-supplier-nota-${sup.id}`}
+                                      />
+                                    ) : (
+                                      <span>{sup.nota || "—"}</span>
+                                    )}
+                                  </td>
+                                  <td className="py-2 px-2 whitespace-nowrap">
+                                    {!infoFechaSup.tieneRegistro ? (
+                                      <span
+                                        className="text-[11px] text-stone-400 dark:text-stone-500"
+                                        title="Sin registro histórico"
+                                      >
+                                        Sin registro
+                                      </span>
+                                    ) : infoFechaSup.supera60Dias ? (
+                                      <span
+                                        className="text-[11px] font-medium text-amber-600 dark:text-amber-400"
+                                        title={`Más de 60 días sin actualizar (${infoFechaSup.fechaHoraExacta})`}
+                                      >
+                                        ⚠ {infoFechaSup.etiqueta}
+                                      </span>
+                                    ) : (
+                                      <span
+                                        className="text-[11px] text-stone-500 dark:text-stone-400"
+                                        title={`Última actualización: ${infoFechaSup.fechaHoraExacta}`}
+                                      >
+                                        {infoFechaSup.etiqueta}
+                                      </span>
+                                    )}
+                                  </td>
+                                  <td className="py-2 pl-2 text-right whitespace-nowrap">
+                                    {isEditingRow ? (
+                                      <div className="inline-flex items-center gap-1">
+                                        <button
+                                          type="button"
+                                          disabled={isSupplierBusy}
+                                          onClick={() => handleSaveInlineSupplier(sup)}
+                                          className="px-2 py-1 rounded text-[11px] font-bold bg-emerald-600 text-white hover:bg-emerald-700 cursor-pointer"
+                                          data-testid={`btn-save-supplier-${sup.id}`}
+                                        >
+                                          Guardar
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={isSupplierBusy}
+                                          onClick={() => setEditingSupId(null)}
+                                          className="px-2 py-1 rounded text-[11px] font-semibold bg-stone-200 dark:bg-stone-700 text-stone-700 dark:text-stone-200 cursor-pointer"
+                                          data-testid={`btn-cancel-supplier-${sup.id}`}
+                                        >
+                                          Cancelar
+                                        </button>
+                                      </div>
+                                    ) : (
+                                      <div className="inline-flex items-center gap-1">
+                                        <button
+                                          type="button"
+                                          disabled={isSupplierBusy}
+                                          onClick={() => handleStartEditSupplier(sup)}
+                                          title="Editar costo/nota"
+                                          className="px-2 py-1 rounded text-[11px] font-semibold bg-stone-200/80 dark:bg-stone-700/80 hover:bg-stone-300 dark:hover:bg-stone-600 cursor-pointer"
+                                          data-testid={`btn-edit-supplier-${sup.id}`}
+                                        >
+                                          ✏️
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={isSupplierBusy}
+                                          onClick={() => handleDeleteSupplier(sup)}
+                                          title="Eliminar cotización"
+                                          className="px-2 py-1 rounded text-[11px] font-semibold bg-rose-500/15 text-rose-600 dark:text-rose-400 hover:bg-rose-500/25 cursor-pointer"
+                                          data-testid={`btn-delete-supplier-${sup.id}`}
+                                        >
+                                          🗑️
+                                        </button>
+                                      </div>
+                                    )}
+                                  </td>
+                                </tr>
+                              );
+                            })
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+
+                    {/* Fila rápida al pie para cargar nuevas cotizaciones sin cerrar el modal */}
+                    <div
+                      className="grid grid-cols-1 sm:grid-cols-12 gap-2 pt-2 border-t border-[#E5D9CF] dark:border-[#3A3F48]"
+                      data-testid="supplier-quick-add-row"
+                    >
+                      <input
+                        ref={inputNewSupplierRef}
+                        type="text"
+                        list="proveedores-list"
+                        className="form-input sm:col-span-4 !py-1.5 !px-2.5 !h-9 text-xs"
+                        placeholder="Preventista (ej. Yaguar)"
+                        value={newSupProveedor}
+                        onChange={(e) => setNewSupProveedor(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            handleAddSupplier();
+                          }
+                        }}
+                        disabled={isSupplierBusy}
+                        data-testid="input-new-supplier-name"
+                      />
+                      <input
+                        type="number"
+                        min="0"
+                        step="1"
+                        className="form-input sm:col-span-2 !py-1.5 !px-2.5 !h-9 text-xs"
+                        placeholder="Costo $"
+                        value={newSupCosto}
+                        onChange={(e) => setNewSupCosto(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            handleAddSupplier();
+                          }
+                        }}
+                        disabled={isSupplierBusy}
+                        data-testid="input-new-supplier-costo"
+                      />
+                      <input
+                        type="text"
+                        className="form-input sm:col-span-4 !py-1.5 !px-2.5 !h-9 text-xs"
+                        placeholder="Nota opcional (ej. Pack x6, Promo)"
+                        value={newSupNota}
+                        onChange={(e) => setNewSupNota(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            handleAddSupplier();
+                          }
+                        }}
+                        disabled={isSupplierBusy}
+                        data-testid="input-new-supplier-nota"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleAddSupplier}
+                        disabled={isSupplierBusy}
+                        className="sm:col-span-2 h-9 px-3 rounded-lg text-xs font-bold bg-[#C64F32] dark:bg-[#E66F50] text-white hover:opacity-90 disabled:opacity-50 cursor-pointer transition-opacity whitespace-nowrap"
+                        data-testid="btn-add-supplier"
+                      >
+                        {isSupplierBusy ? "..." : "+ Agregar"}
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {/* Estado Activo */}
                 <div className="form-checkbox-group">
@@ -772,7 +1396,7 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
                   type="button"
                   className="btn-cancel"
                   onClick={() => setIsModalOpen(false)}
-                  disabled={isSaving}
+                  disabled={isSaving || isSupplierBusy}
                   data-testid="btn-cancel-product"
                 >
                   Cancelar
@@ -780,7 +1404,7 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
                 <button
                   type="submit"
                   className="btn-confirm-save"
-                  disabled={isSaving}
+                  disabled={isSaving || isSupplierBusy}
                   onClick={handleSave}
                   data-testid="btn-save-product"
                 >

@@ -51,6 +51,8 @@ def lab_commercial_db():
         CREATE TABLE productos (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             nombre TEXT NOT NULL UNIQUE,
+            proveedor TEXT NOT NULL DEFAULT 'General',
+            costo INTEGER NOT NULL DEFAULT 0,
             precio_base INTEGER NOT NULL CHECK (precio_base >= 0),
             es_pesable INTEGER NOT NULL DEFAULT 0,
             activo INTEGER NOT NULL DEFAULT 1

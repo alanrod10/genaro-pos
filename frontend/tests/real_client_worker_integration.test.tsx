@@ -177,11 +177,17 @@ describe("Integración Local Real Frontend (RealApiClient) ↔ Backend (Worker +
     expect(alfajor.costo).toBe(950);
 
     // (3) Registro de venta con snapshot de costo_unitario (ej. 920 congelado offline)
+    // Fecha dinámica hace 5 días (huso Jujuy UTC-3) para no coincidir con "hoy" y caer siempre en "ultimos_30_dias"
+    const dPast5d = new Date(Date.now() - 5 * 86400 * 1000 - 3 * 3600 * 1000);
+    const pad2 = (n: number) => String(n).padStart(2, "0");
+    const fecha5dStr = `${pad2(dPast5d.getUTCDate())}/${pad2(dPast5d.getUTCMonth() + 1)}/${dPast5d.getUTCFullYear()}`;
+    const fecha5dIsoPrefix = `${dPast5d.getUTCFullYear()}-${pad2(dPast5d.getUTCMonth() + 1)}-${pad2(dPast5d.getUTCDate())}`;
+
     const ventaPayload = {
       ticket: {
         ticket_id: "T-E2E-REAL-001",
-        fecha: "27/10/2026 11:00:00",
-        fecha_hora_utc: "2026-10-27T14:00:00.000Z",
+        fecha: `${fecha5dStr} 11:00:00`,
+        fecha_hora_utc: `${fecha5dIsoPrefix}T14:00:00.000Z`,
         total_venta: 3000,
         metodo_pago: "TRANSFERENCIA" as const,
         monto_efectivo: 0,
@@ -236,7 +242,7 @@ describe("Integración Local Real Frontend (RealApiClient) ↔ Backend (Worker +
     await client.registrarVenta({
       ticket: {
         ticket_id: "T-E2E-ANULAR-002",
-        fecha: "27/10/2026 11:05:00",
+        fecha: `${fecha5dStr} 11:05:00`,
         total_venta: 1500,
         metodo_pago: "EFECTIVO",
         monto_efectivo: 1500,
@@ -261,7 +267,7 @@ describe("Integración Local Real Frontend (RealApiClient) ↔ Backend (Worker +
     await client.registrarVenta({
       ticket: {
         ticket_id: "T-E2E-EFVO-003",
-        fecha: "27/10/2026 11:10:00",
+        fecha: `${fecha5dStr} 11:10:00`,
         total_venta: 2200,
         metodo_pago: "EFECTIVO",
         monto_efectivo: 2200,

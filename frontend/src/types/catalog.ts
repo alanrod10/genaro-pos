@@ -14,6 +14,27 @@ export const CATEGORIAS_CANONICAS = [
 
 export type CategoriaCanonica = (typeof CATEGORIAS_CANONICAS)[number];
 
+export interface ProductoProveedor {
+  id: number;
+  producto_id?: number;
+  proveedor: string;
+  costo: number;
+  nota?: string | null;
+  fecha_actualizacion_costo?: string | null;
+}
+
+export interface ProductoProveedorInput {
+  proveedor: string;
+  costo: number;
+  nota?: string | null;
+}
+
+export interface ProductoProveedorUpdateInput {
+  proveedor?: string;
+  costo?: number;
+  nota?: string | null;
+}
+
 export interface Producto {
   id_producto: number;
   nombre: string;
@@ -28,6 +49,9 @@ export interface Producto {
   codigo_barras?: string;
   activo: boolean;
   fecha_act: string;
+  fecha_costo_actualizado?: string | null;
+  fecha_precio_actualizado?: string | null;
+  proveedores?: ProductoProveedor[];
 }
 
 export interface ProductoInput {

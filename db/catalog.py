@@ -138,8 +138,27 @@ def cargar_catalogo_turso_filas(
     cerrar_al_terminar = True
 
   try:
+    cols_prod = set()
+    try:
+      cols_prod = {
+          str(r[1]).lower()
+          for r in conn.execute("PRAGMA table_info(productos);").fetchall()
+      }
+    except Exception:
+      cols_prod = set()
+
+    has_fecha_costo = "fecha_costo_actualizado" in cols_prod
+    has_fecha_precio = "fecha_precio_actualizado" in cols_prod
+
+    col_fecha_costo = (
+        "fecha_costo_actualizado" if has_fecha_costo else "NULL AS fecha_costo_actualizado"
+    )
+    col_fecha_precio = (
+        "fecha_precio_actualizado" if has_fecha_precio else "NULL AS fecha_precio_actualizado"
+    )
+
     cursor = conn.execute(
-        """
+        f"""
         SELECT 
             id,
             nombre,
@@ -150,13 +169,49 @@ def cargar_catalogo_turso_filas(
             precio_dia,
             precio_noche,
             (CASE WHEN costo > 0 THEN ROUND((CAST(precio_dia AS REAL) - costo) / costo, 4) ELSE 0.0 END) AS margen_ratio,
-            fecha_actualizacion
+            fecha_actualizacion,
+            {col_fecha_costo},
+            {col_fecha_precio}
         FROM productos
         WHERE activo = 1
         ORDER BY id ASC;
         """
     )
     filas = cursor.fetchall()
+
+    proveedores_por_producto: Dict[int, List[Dict[str, Any]]] = {}
+    try:
+      tiene_pp = bool(
+          conn.execute(
+              "SELECT 1 FROM sqlite_master WHERE type='table' AND name='producto_proveedores';"
+          ).fetchone()
+      )
+      if tiene_pp:
+        cur_pp = conn.execute(
+            """
+            SELECT id, producto_id, proveedor, costo, nota, fecha_actualizacion_costo
+            FROM producto_proveedores
+            ORDER BY costo ASC,
+                     CASE WHEN fecha_actualizacion_costo IS NOT NULL AND TRIM(fecha_actualizacion_costo) != '' THEN 0 ELSE 1 END ASC,
+                     fecha_actualizacion_costo DESC,
+                     id ASC;
+            """
+        )
+        for row_pp in cur_pp.fetchall():
+          pp_pid = int(row_pp[1])
+          raw_c = float(row_pp[3]) if row_pp[3] is not None else 0.0
+          costo_norm = int(raw_c) if raw_c.is_integer() else round(raw_c, 2)
+          proveedores_por_producto.setdefault(pp_pid, []).append({
+              "id": int(row_pp[0]),
+              "proveedor": str(row_pp[2]).strip(),
+              "costo": costo_norm,
+              "nota": str(row_pp[4]) if row_pp[4] is not None else None,
+              "fecha_actualizacion_costo": (
+                  str(row_pp[5]) if row_pp[5] is not None and str(row_pp[5]).strip() else None
+              ),
+          })
+    except Exception:
+      proveedores_por_producto = {}
   except Exception as e:
     raise ErrorAccesoCatalogoTurso(
         f"Error al consultar la tabla 'productos' en Turso: {e}"
@@ -175,7 +230,8 @@ def cargar_catalogo_turso_filas(
     p_cat = str(fila[2]).strip() if fila[2] is not None else "Otro"
     p_prov = str(fila[3]).strip() if fila[3] is not None else "General"
     p_uni = str(fila[4]).strip() if fila[4] is not None else "Unidad"
-    p_costo = int(fila[5]) if fila[5] is not None else 0
+    raw_costo = float(fila[5]) if fila[5] is not None else 0.0
+    p_costo = int(raw_costo) if raw_costo.is_integer() else round(raw_costo, 2)
     p_dia = int(fila[6]) if fila[6] is not None else 0
     p_noche = int(fila[7]) if fila[7] is not None else 0
 
@@ -187,6 +243,16 @@ def cargar_catalogo_turso_filas(
       )
 
     p_fecha = str(fila[9]) if fila[9] is not None else ""
+    p_fecha_costo = (
+        str(fila[10]).strip()
+        if len(fila) > 10 and fila[10] is not None and str(fila[10]).strip()
+        else None
+    )
+    p_fecha_precio = (
+        str(fila[11]).strip()
+        if len(fila) > 11 and fila[11] is not None and str(fila[11]).strip()
+        else None
+    )
 
     datos.append({
         "ID_PRODUCTO": p_id,
@@ -199,6 +265,9 @@ def cargar_catalogo_turso_filas(
         "PRECIO_DIA": p_dia,
         "PRECIO_NOCHE": p_noche,
         "FECHA_ACT": p_fecha,
+        "fecha_costo_actualizado": p_fecha_costo,
+        "fecha_precio_actualizado": p_fecha_precio,
+        "proveedores": proveedores_por_producto.get(p_id, []),
     })
 
   return datos
@@ -224,7 +293,7 @@ def cargar_catalogo_turso(conn: Optional[Any] = None) -> Any:
   if pd is not None:
     if not datos:
       return pd.DataFrame(columns=COLUMNAS_CATALOGO_POS)
-    df = pd.DataFrame(datos)
+    df = pd.DataFrame(datos)[COLUMNAS_CATALOGO_POS].copy()
     df["ID_PRODUCTO"] = df["ID_PRODUCTO"].astype(int)
     df["COSTO"] = pd.to_numeric(df["COSTO"], errors="coerce").fillna(0)
     df["PRECIO_DIA"] = pd.to_numeric(
@@ -374,6 +443,16 @@ def eliminar_producto_inteligente_turso(
           ),
       }
     else:
+      tiene_prod_proveedores = bool(
+          conn.execute(
+              "SELECT 1 FROM sqlite_master WHERE type='table' AND name='producto_proveedores';"
+          ).fetchone()
+      )
+      if tiene_prod_proveedores:
+        conn.execute(
+            "DELETE FROM producto_proveedores WHERE producto_id = ?;",
+            (id_producto,),
+        )
       if tiene_auditoria:
         conn.execute(
             "DELETE FROM productos_auditoria WHERE producto_id = ?;",

@@ -186,6 +186,34 @@ def _verificar_consistencia_previa(conn: Any, version: int, path_archivo: Path, 
                     f"en _schema_migrations y carece de las columnas requeridas: {faltantes_outbox}."
                 )
 
+    if version == 15 and 15 not in versiones_aplicadas:
+        problemas_15 = []
+        cur = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='productos';"
+        )
+        if cur.fetchone() is not None:
+            cols_prod = {
+                row[1] for row in conn.execute("PRAGMA table_info(productos);").fetchall()
+            }
+            if "fecha_costo_actualizado" in cols_prod:
+                problemas_15.append("columna 'fecha_costo_actualizado' ya existe en 'productos'")
+            if "fecha_precio_actualizado" in cols_prod:
+                problemas_15.append("columna 'fecha_precio_actualizado' ya existe en 'productos'")
+
+        cur_pp = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='producto_proveedores';"
+        )
+        if cur_pp.fetchone() is not None:
+            problemas_15.append("tabla 'producto_proveedores' ya existe")
+
+        if problemas_15:
+            detalles_15 = "; ".join(problemas_15)
+            raise ErrorInconsistenciaEsquema(
+                f"Inconsistencia crítica de esquema: la versión 15 no figura registrada en _schema_migrations, "
+                f"pero se detectaron estructuras preexistentes ({detalles_15}). "
+                "Se detiene la ejecución para prevenir alteraciones destructivas o fallos de columna duplicada."
+            )
+
 
 def ejecutar_migraciones(
     conn: Any,

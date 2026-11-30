@@ -403,6 +403,8 @@ def test_commercial_bridge_background_worker_hibrido(tmp_path):
         CREATE TABLE productos (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             nombre TEXT NOT NULL,
+            proveedor TEXT NOT NULL DEFAULT 'General',
+            costo INTEGER NOT NULL DEFAULT 0,
             precio_dia INTEGER NOT NULL CHECK (precio_dia >= 0),
             activo INTEGER NOT NULL DEFAULT 1
         );

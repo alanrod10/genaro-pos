@@ -1,13 +1,21 @@
 """Router para consulta y administración de catálogo de productos."""
 import logging
-from typing import Any, Optional
+from typing import Any, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from api.dependencies import AuthenticatedUser, get_current_user, get_db_connection
+from api.dependencies import (
+    AuthenticatedUser,
+    get_current_user,
+    get_db_connection,
+    require_admin_or_socio,
+)
 from api.schemas import (
     CatalogoResponse,
     ProductoCatalogo,
     ProductoCreateIn,
     ProductoDeleteOut,
+    ProductoProveedorCreateIn,
+    ProductoProveedorOut,
+    ProductoProveedorUpdateIn,
     ProductoStatusIn,
     ProductoUpdateIn,
 )
@@ -22,10 +30,16 @@ from db.admin_catalog import (
     ErrorDuplicadoProducto,
     ErrorValidacionProducto,
     ProductoNoEncontrado,
+    ProveedorProductoNoEncontrado,
+    actualizar_proveedor_producto_turso,
     cambiar_estado_producto_turso,
     crear_producto_turso,
     editar_producto_turso,
+    eliminar_proveedor_producto_turso,
     listar_productos_admin_turso,
+    listar_proveedores_producto_turso,
+    obtener_producto_por_id_turso,
+    upsert_proveedor_producto_turso,
 )
 
 logger = logging.getLogger(__name__)
@@ -216,5 +230,170 @@ def delete_product(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Error interno al eliminar el producto.",
+        ) from e
+
+
+@router.get("/{id_producto}", response_model=ProductoCatalogo)
+@router.get("/{id_producto}/", response_model=ProductoCatalogo, include_in_schema=False)
+def get_product_by_id(
+    id_producto: int,
+    conn: Optional[Any] = Depends(get_db_connection),
+) -> ProductoCatalogo:
+    """Retorna un producto puntual del catálogo con fechas de actualización y sus preventistas."""
+    try:
+        prod = obtener_producto_por_id_turso(id_producto, conn=conn)
+        if not prod:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"No se encontró el producto con ID {id_producto}.",
+            )
+        return ProductoCatalogo.from_adapter_dict(prod)
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error("Error al consultar producto ID %d: %s", id_producto, e)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Error interno al consultar el producto.",
+        ) from e
+
+
+@router.get("/{id_producto}/suppliers", response_model=List[ProductoProveedorOut])
+@router.get("/{id_producto}/suppliers/", response_model=List[ProductoProveedorOut], include_in_schema=False)
+def get_product_suppliers(
+    id_producto: int,
+    current_user: AuthenticatedUser = Depends(require_admin_or_socio),
+    conn: Optional[Any] = Depends(get_db_connection),
+) -> List[ProductoProveedorOut]:
+    """Lista las cotizaciones de preventistas asociadas a un producto (solo admin)."""
+    try:
+        filas = listar_proveedores_producto_turso(id_producto, conn=conn)
+        return [ProductoProveedorOut(**f) for f in filas]
+    except ProductoNoEncontrado as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e)) from e
+    except ErrorEsquemaNoPreparado as e:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"SCHEMA_NOT_READY: {str(e)}",
+        ) from e
+    except ErrorAdminCatalogo as e:
+        logger.error("Error al listar preventistas del producto ID %d: %s", id_producto, e)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Error interno al listar los preventistas del producto.",
+        ) from e
+
+
+@router.post("/{id_producto}/suppliers", response_model=ProductoCatalogo)
+@router.post("/{id_producto}/suppliers/", response_model=ProductoCatalogo, include_in_schema=False)
+def upsert_product_supplier(
+    id_producto: int,
+    payload: ProductoProveedorCreateIn,
+    current_user: AuthenticatedUser = Depends(require_admin_or_socio),
+    conn: Optional[Any] = Depends(get_db_connection),
+) -> ProductoCatalogo:
+    """Agrega o actualiza (upsert case-insensitive) una cotización de preventista y recalcula el más barato."""
+    try:
+        datos = payload.model_dump(exclude_unset=True)
+        res = upsert_proveedor_producto_turso(
+            id_producto, datos, conn=conn, actor=current_user.username
+        )
+        return ProductoCatalogo.from_adapter_dict(res)
+    except ProductoNoEncontrado as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e)) from e
+    except ErrorValidacionProducto as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from e
+    except ErrorEsquemaNoPreparado as e:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"SCHEMA_NOT_READY: {str(e)}",
+        ) from e
+    except ErrorAdminCatalogo as e:
+        logger.error("Error al guardar preventista en producto ID %d: %s", id_producto, e)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Error interno al guardar el preventista del producto.",
+        ) from e
+
+
+@router.patch("/{id_producto}/suppliers/{supplier_id}", response_model=ProductoCatalogo)
+@router.patch(
+    "/{id_producto}/suppliers/{supplier_id}/",
+    response_model=ProductoCatalogo,
+    include_in_schema=False,
+)
+def update_product_supplier(
+    id_producto: int,
+    supplier_id: int,
+    payload: ProductoProveedorUpdateIn,
+    current_user: AuthenticatedUser = Depends(require_admin_or_socio),
+    conn: Optional[Any] = Depends(get_db_connection),
+) -> ProductoCatalogo:
+    """Actualiza una cotización de preventista y recalcula automáticamente el más barato."""
+    try:
+        cambios = payload.model_dump(exclude_unset=True)
+        res = actualizar_proveedor_producto_turso(
+            id_producto, supplier_id, cambios, conn=conn, actor=current_user.username
+        )
+        return ProductoCatalogo.from_adapter_dict(res)
+    except (ProductoNoEncontrado, ProveedorProductoNoEncontrado) as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e)) from e
+    except ErrorDuplicadoProducto as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e)) from e
+    except ErrorValidacionProducto as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from e
+    except ErrorEsquemaNoPreparado as e:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"SCHEMA_NOT_READY: {str(e)}",
+        ) from e
+    except ErrorAdminCatalogo as e:
+        logger.error(
+            "Error al editar preventista ID %d del producto ID %d: %s",
+            supplier_id,
+            id_producto,
+            e,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Error interno al editar el preventista del producto.",
+        ) from e
+
+
+@router.delete("/{id_producto}/suppliers/{supplier_id}", response_model=ProductoCatalogo)
+@router.delete(
+    "/{id_producto}/suppliers/{supplier_id}/",
+    response_model=ProductoCatalogo,
+    include_in_schema=False,
+)
+def delete_product_supplier(
+    id_producto: int,
+    supplier_id: int,
+    current_user: AuthenticatedUser = Depends(require_admin_or_socio),
+    conn: Optional[Any] = Depends(get_db_connection),
+) -> ProductoCatalogo:
+    """Elimina una cotización de preventista y recalcula el más barato si quedan otras."""
+    try:
+        res = eliminar_proveedor_producto_turso(
+            id_producto, supplier_id, conn=conn, actor=current_user.username
+        )
+        return ProductoCatalogo.from_adapter_dict(res)
+    except (ProductoNoEncontrado, ProveedorProductoNoEncontrado) as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e)) from e
+    except ErrorEsquemaNoPreparado as e:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"SCHEMA_NOT_READY: {str(e)}",
+        ) from e
+    except ErrorAdminCatalogo as e:
+        logger.error(
+            "Error al eliminar preventista ID %d del producto ID %d: %s",
+            supplier_id,
+            id_producto,
+            e,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Error interno al eliminar el preventista del producto.",
         ) from e
 

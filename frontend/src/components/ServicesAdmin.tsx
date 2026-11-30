@@ -535,8 +535,8 @@ export const ServicesAdmin: React.FC<ServicesAdminProps> = ({
       const res = await api.editarCarga(editingCarga.id, payload);
       if (res.status === 200 && res.data) {
         onAddToast(`Carga #${editingCarga.id} actualizada correctamente.`, "success");
-        setEditingCarga(null);
         await cargarHistorial();
+        setEditingCarga(null);
       } else {
         setEditError(res.error || "Error al actualizar la carga.");
       }
@@ -566,8 +566,8 @@ export const ServicesAdmin: React.FC<ServicesAdminProps> = ({
           `Carga #${cancellingCarga.id} (${cancellingCarga.servicio}) anulada lógicamente.`,
           "warning"
         );
-        setCancellingCarga(null);
         await cargarHistorial();
+        setCancellingCarga(null);
       } else {
         onAddToast(res.error || "No se pudo anular la carga.", "error");
       }

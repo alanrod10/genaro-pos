@@ -12,7 +12,15 @@ import os
 import sqlite3
 from typing import Any, Dict, List, Optional
 from db.catalog import _obtener_conexion_turso
-from db.admin_catalog import _asegurar_tabla_auditoria, _verificar_tabla_auditoria, crear_producto_turso
+from db.admin_catalog import (
+    _asegurar_tabla_auditoria,
+    _columnas_productos,
+    _recalcular_ganador_producto,
+    _tiene_tabla_producto_proveedores,
+    _upsert_cotizacion_interna,
+    _verificar_tabla_auditoria,
+    crear_producto_turso,
+)
 from db.readiness import ErrorEsquemaNoPreparado
 
 logger = logging.getLogger(__name__)
@@ -167,6 +175,8 @@ def actualizar_precios_lote_preventista_turso(
         except Exception:
             pass
         _asegurar_tabla_auditoria(conn)
+        cols_prod = _columnas_productos(conn)
+        tiene_pp = _tiene_tabla_producto_proveedores(conn)
         fecha_utc = _fecha_actual_utc()
         fecha_texto = fecha_utc
         actualizados = 0
@@ -196,21 +206,54 @@ def actualizar_precios_lote_preventista_turso(
             p_viejo = float(fila[1]) if fila[1] is not None else 0.0
             p_nombre = str(fila[3])
 
-            if abs(nuevo_costo - c_viejo) > 0.001 or abs(nuevo_precio - p_viejo) > 0.001:
+            cambio_costo = abs(nuevo_costo - c_viejo) > 0.001
+            cambio_precio = abs(nuevo_precio - p_viejo) > 0.001
+
+            if cambio_costo or cambio_precio:
                 nuevo_margen = round((nuevo_precio - nuevo_costo) / nuevo_costo, 4) if nuevo_costo > 0 else 0.0
 
+                sets = [
+                    "costo = ?",
+                    "precio_dia = ?",
+                    "precio_noche = ?",
+                    "margen_ratio = ?",
+                    "fecha_actualizacion = ?",
+                ]
+                params_upd: List[Any] = [
+                    nuevo_costo,
+                    nuevo_precio,
+                    nuevo_precio,
+                    nuevo_margen,
+                    fecha_texto,
+                ]
+                if cambio_costo and "fecha_costo_actualizado" in cols_prod:
+                    sets.append("fecha_costo_actualizado = ?")
+                    params_upd.append(fecha_utc)
+                if cambio_precio and "fecha_precio_actualizado" in cols_prod:
+                    sets.append("fecha_precio_actualizado = ?")
+                    params_upd.append(fecha_utc)
+                params_upd.append(p_id)
+
                 conn.execute(
-                    """
-                    UPDATE productos
-                    SET costo = ?,
-                        precio_dia = ?,
-                        precio_noche = ?,
-                        margen_ratio = ?,
-                        fecha_actualizacion = ?
-                    WHERE id = ?;
-                    """,
-                    (nuevo_costo, nuevo_precio, nuevo_precio, nuevo_margen, fecha_texto, p_id),
+                    f"UPDATE productos SET {', '.join(sets)} WHERE id = ?;",
+                    tuple(params_upd),
                 )
+
+                if cambio_costo and tiene_pp and proveedor.strip():
+                    _upsert_cotizacion_interna(
+                        conn,
+                        id_producto=p_id,
+                        proveedor=proveedor.strip(),
+                        costo=nuevo_costo,
+                        fecha_act=fecha_utc,
+                        actualizar_nota=False,
+                    )
+                    _recalcular_ganador_producto(
+                        conn,
+                        id_producto=p_id,
+                        fecha_act=fecha_utc,
+                        costo_anterior_override=c_viejo,
+                    )
 
                 valores_ant = json.dumps({"costo": c_viejo, "precio_dia": p_viejo})
                 valores_nuev = json.dumps({"costo": nuevo_costo, "precio_dia": nuevo_precio, "margen_ratio": nuevo_margen})
