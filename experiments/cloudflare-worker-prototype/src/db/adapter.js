@@ -135,11 +135,28 @@ function ordenarCotizacionesWorker(lista) {
   return [...lista].sort(compararCotizacionesWorker);
 }
 
-function seleccionarGanadorCotizacionesWorker(cotizaciones) {
+function compararFallbackRecienteWorker(a, b) {
+  const ta = normalizarTsOrdenWorker(a.fecha_actualizacion_costo);
+  const tb = normalizarTsOrdenWorker(b.fecha_actualizacion_costo);
+  if (ta !== tb) {
+    return ta > tb ? -1 : 1;
+  }
+  const ca = Number(a.costo || 0);
+  const cb = Number(b.costo || 0);
+  const pa = ca > 0 ? 0 : 1;
+  const pb = cb > 0 ? 0 : 1;
+  if (pa !== pb) {
+    return pa < pb ? -1 : 1;
+  }
+  if (Math.abs(ca - cb) > 1e-6) {
+    return ca < cb ? -1 : 1;
+  }
+  return Number(a.id || 0) - Number(b.id || 0);
+}
+
+function seleccionarFallbackMasRecienteWorker(cotizaciones) {
   if (!Array.isArray(cotizaciones) || cotizaciones.length === 0) return null;
-  const positivas = cotizaciones.filter((c) => Number(c.costo || 0) > 0);
-  const candidatos = positivas.length > 0 ? positivas : cotizaciones;
-  return ordenarCotizacionesWorker(candidatos)[0];
+  return [...cotizaciones].sort(compararFallbackRecienteWorker)[0];
 }
 
 async function columnasProductosWorker(client) {
@@ -162,21 +179,35 @@ async function tieneTablaProductoProveedoresWorker(client) {
   }
 }
 
+async function tieneColumnaEsPrincipalWorker(client) {
+  const tieneTabla = await tieneTablaProductoProveedoresWorker(client);
+  if (!tieneTabla) return false;
+  try {
+    const rs = await client.execute("PRAGMA table_info('producto_proveedores');");
+    return rs.rows.some((r) => String(r.name).toLowerCase() === "es_principal");
+  } catch {
+    return false;
+  }
+}
+
 async function cargarProveedoresMapaWorker(client, prodId = null) {
   const tieneTabla = await tieneTablaProductoProveedoresWorker(client);
   if (!tieneTabla) return new Map();
 
+  const tieneEp = await tieneColumnaEsPrincipalWorker(client);
+  const colEp = tieneEp ? "es_principal" : "0 as es_principal";
+
   let rs;
   if (prodId !== null && prodId !== undefined) {
     rs = await client.execute({
-      sql: `SELECT id, producto_id, proveedor, costo, nota, fecha_actualizacion_costo
+      sql: `SELECT id, producto_id, proveedor, costo, nota, fecha_actualizacion_costo, ${colEp}
             FROM producto_proveedores
             WHERE producto_id = ?;`,
       args: [Number(prodId)],
     });
   } else {
     rs = await client.execute(
-      `SELECT id, producto_id, proveedor, costo, nota, fecha_actualizacion_costo
+      `SELECT id, producto_id, proveedor, costo, nota, fecha_actualizacion_costo, ${colEp}
        FROM producto_proveedores;`
     );
   }
@@ -196,6 +227,7 @@ async function cargarProveedoresMapaWorker(client, prodId = null) {
       costo: normalizarMontoWorker(row.costo),
       nota: notaStr ? notaStr : null,
       fecha_actualizacion_costo: fechaStr ? fechaStr : null,
+      es_principal: Number(row.es_principal || 0) === 1,
     });
   }
 
@@ -251,7 +283,7 @@ async function upsertCotizacionInternaWorker(
   proveedor,
   costo,
   nowUtc,
-  { nota = undefined, actualizarNota = false } = {}
+  { nota = undefined, actualizarNota = false, activar = false } = {}
 ) {
   const provLimpio = String(proveedor || "").trim();
   if (!provLimpio) {
@@ -268,24 +300,43 @@ async function upsertCotizacionInternaWorker(
     notaLimpia = s ? s : null;
   }
 
+  const tieneEp = await tieneColumnaEsPrincipalWorker(client);
+  const colEp = tieneEp ? "es_principal" : "0 as es_principal";
+
   const existingRs = await client.execute({
-    sql: `SELECT id, proveedor, costo, nota, fecha_actualizacion_costo
+    sql: `SELECT id, proveedor, costo, nota, fecha_actualizacion_costo, ${colEp}
           FROM producto_proveedores
           WHERE producto_id = ? AND proveedor = ? COLLATE NOCASE;`,
     args: [Number(prodId), provLimpio],
   });
 
   if (existingRs.rows.length === 0) {
-    await client.execute({
-      sql: `INSERT INTO producto_proveedores (
-              producto_id, proveedor, costo, nota, fecha_actualizacion_costo
-            ) VALUES (?, ?, ?, ?, ?);`,
-      args: [Number(prodId), provLimpio, costoNum, notaLimpia, nowUtc],
-    });
+    if (activar && tieneEp) {
+      await client.execute({
+        sql: "UPDATE producto_proveedores SET es_principal = 0 WHERE producto_id = ?;",
+        args: [Number(prodId)],
+      });
+    }
+    if (tieneEp) {
+      await client.execute({
+        sql: `INSERT INTO producto_proveedores (
+                producto_id, proveedor, costo, nota, fecha_actualizacion_costo, es_principal
+              ) VALUES (?, ?, ?, ?, ?, ?);`,
+        args: [Number(prodId), provLimpio, costoNum, notaLimpia, nowUtc, activar ? 1 : 0],
+      });
+    } else {
+      await client.execute({
+        sql: `INSERT INTO producto_proveedores (
+                producto_id, proveedor, costo, nota, fecha_actualizacion_costo
+              ) VALUES (?, ?, ?, ?, ?);`,
+        args: [Number(prodId), provLimpio, costoNum, notaLimpia, nowUtc],
+      });
+    }
     return;
   }
 
   const row = existingRs.rows[0];
+  const supId = Number(row.id);
   const costoAnt = Number(row.costo || 0);
   const cambioCosto = Math.abs(costoNum - costoAnt) > 1e-6;
   const nuevaFecha = cambioCosto ? nowUtc : (row.fecha_actualizacion_costo ?? null);
@@ -295,11 +346,25 @@ async function upsertCotizacionInternaWorker(
     sql: `UPDATE producto_proveedores
           SET proveedor = ?, costo = ?, nota = ?, fecha_actualizacion_costo = ?
           WHERE id = ?;`,
-    args: [provLimpio, costoNum, nuevaNota, nuevaFecha, Number(row.id)],
+    args: [provLimpio, costoNum, nuevaNota, nuevaFecha, supId],
   });
+
+  if (activar && tieneEp) {
+    await client.execute({
+      sql: `UPDATE producto_proveedores
+            SET es_principal = CASE WHEN id = ? THEN 1 ELSE 0 END
+            WHERE producto_id = ?;`,
+      args: [supId, Number(prodId)],
+    });
+  }
 }
 
-async function recalcularGanadorProductoWorker(client, prodId, nowUtc, costoAnteriorOverride = null) {
+export async function sincronizarProveedorActivoWorker(
+  client,
+  prodId,
+  nowUtc,
+  costoAnteriorOverride = null
+) {
   const tieneTabla = await tieneTablaProductoProveedoresWorker(client);
   if (!tieneTabla) return null;
 
@@ -309,23 +374,58 @@ async function recalcularGanadorProductoWorker(client, prodId, nowUtc, costoAnte
     return null;
   }
 
-  const ganador = seleccionarGanadorCotizacionesWorker(cotizaciones);
+  const tieneEp = await tieneColumnaEsPrincipalWorker(client);
+  let ganador = null;
+  if (tieneEp) {
+    const principales = cotizaciones.filter((c) => c.es_principal === true);
+    if (principales.length === 1) {
+      ganador = principales[0];
+    } else if (principales.length > 1) {
+      ganador = [...principales].sort(compararFallbackRecienteWorker)[0];
+      await client.execute({
+        sql: `UPDATE producto_proveedores
+              SET es_principal = CASE WHEN id = ? THEN 1 ELSE 0 END
+              WHERE producto_id = ?;`,
+        args: [Number(ganador.id), Number(prodId)],
+      });
+      ganador.es_principal = true;
+    } else {
+      ganador = seleccionarFallbackMasRecienteWorker(cotizaciones);
+      if (!ganador) return null;
+      await client.execute({
+        sql: `UPDATE producto_proveedores
+              SET es_principal = CASE WHEN id = ? THEN 1 ELSE 0 END
+              WHERE producto_id = ?;`,
+        args: [Number(ganador.id), Number(prodId)],
+      });
+      ganador.es_principal = true;
+    }
+  } else {
+    ganador = seleccionarFallbackMasRecienteWorker(cotizaciones);
+  }
   if (!ganador) return null;
 
   const pRs = await client.execute({
-    sql: "SELECT costo, precio_dia FROM productos WHERE id = ?;",
+    sql: "SELECT costo, precio_dia, proveedor FROM productos WHERE id = ?;",
     args: [Number(prodId)],
   });
   if (pRs.rows.length === 0) return null;
 
   const costoActualDb = Number(pRs.rows[0].costo || 0);
+  const provActualDb = String(pRs.rows[0].proveedor || "").trim();
   const costoRef = costoAnteriorOverride !== null ? Number(costoAnteriorOverride) : costoActualDb;
   const ganadorCosto = normalizarMontoWorker(ganador.costo);
+  const ganadorProv = String(ganador.proveedor || "").trim();
   const cambioCostoReal = Math.abs(Number(ganadorCosto) - costoRef) > 1e-6;
+  const cambioProvReal = ganadorProv !== provActualDb;
+
+  if (!cambioCostoReal && !cambioProvReal) {
+    return ganador;
+  }
 
   const cols = await columnasProductosWorker(client);
   const updates = ["proveedor = ?", "costo = ?", "fecha_actualizacion = ?"];
-  const args = [ganador.proveedor, ganadorCosto, nowUtc];
+  const args = [ganadorProv, ganadorCosto, nowUtc];
 
   if (cambioCostoReal && cols.has("fecha_costo_actualizado")) {
     updates.push("fecha_costo_actualizado = ?");
@@ -483,12 +583,22 @@ export async function crearProducto(
 
   const tienePP = await tieneTablaProductoProveedoresWorker(client);
   if (tienePP && prov.trim()) {
-    await client.execute({
-      sql: `INSERT OR IGNORE INTO producto_proveedores (
-              producto_id, proveedor, costo, nota, fecha_actualizacion_costo
-            ) VALUES (?, ?, ?, NULL, ?);`,
-      args: [prodId, prov.trim(), cost, nowUtc],
-    });
+    const tieneEp = await tieneColumnaEsPrincipalWorker(client);
+    if (tieneEp) {
+      await client.execute({
+        sql: `INSERT OR IGNORE INTO producto_proveedores (
+                producto_id, proveedor, costo, nota, fecha_actualizacion_costo, es_principal
+              ) VALUES (?, ?, ?, NULL, ?, 1);`,
+        args: [prodId, prov.trim(), cost, nowUtc],
+      });
+    } else {
+      await client.execute({
+        sql: `INSERT OR IGNORE INTO producto_proveedores (
+                producto_id, proveedor, costo, nota, fecha_actualizacion_costo
+              ) VALUES (?, ?, ?, NULL, ?);`,
+        args: [prodId, prov.trim(), cost, nowUtc],
+      });
+    }
   }
 
   const productoCreado = await obtenerProductoDetalle(client, prodId);
@@ -617,8 +727,9 @@ export async function actualizarProducto(client, id, datos, usuario) {
   if (sincronizarProveedores) {
     await upsertCotizacionInternaWorker(client, realId, provEfectivo, costoEfectivo, nowUtc, {
       actualizarNota: false,
+      activar: true,
     });
-    await recalcularGanadorProductoWorker(client, realId, nowUtc, costoAnterior);
+    await sincronizarProveedorActivoWorker(client, realId, nowUtc, costoAnterior);
   }
 
   const posterior = await obtenerProductoDetalle(client, realId);
@@ -659,12 +770,14 @@ export async function upsertProveedorProducto(client, id, body, usuario) {
   }
   const actualizarNota = Object.prototype.hasOwnProperty.call(body || {}, "nota");
   const nota = actualizarNota ? body.nota : undefined;
+  const activar = Boolean(body?.activar);
 
   await upsertCotizacionInternaWorker(client, realId, proveedor, costo, nowUtc, {
     nota,
     actualizarNota,
+    activar,
   });
-  await recalcularGanadorProductoWorker(client, realId, nowUtc, anterior.costo);
+  await sincronizarProveedorActivoWorker(client, realId, nowUtc, anterior.costo);
 
   const posterior = await obtenerProductoDetalle(client, realId);
   await client.execute({
@@ -738,6 +851,7 @@ export async function actualizarProveedorProductoWorker(client, id, supplierId, 
   }
 
   const nuevaFechaCosto = cambioCosto ? nowUtc : (sup.fecha_actualizacion_costo ?? null);
+  const activar = Boolean(body?.activar);
 
   await client.execute({
     sql: `UPDATE producto_proveedores
@@ -746,7 +860,60 @@ export async function actualizarProveedorProductoWorker(client, id, supplierId, 
     args: [nuevoProv, nuevoCosto, nuevaNota, nuevaFechaCosto, supId, realId],
   });
 
-  await recalcularGanadorProductoWorker(client, realId, nowUtc, anterior.costo);
+  if (activar && (await tieneColumnaEsPrincipalWorker(client))) {
+    await client.execute({
+      sql: `UPDATE producto_proveedores
+            SET es_principal = CASE WHEN id = ? THEN 1 ELSE 0 END
+            WHERE producto_id = ?;`,
+      args: [supId, realId],
+    });
+  }
+
+  await sincronizarProveedorActivoWorker(client, realId, nowUtc, anterior.costo);
+
+  const posterior = await obtenerProductoDetalle(client, realId);
+  await client.execute({
+    sql: `INSERT INTO productos_auditoria (producto_id, accion, valores_anteriores, valores_nuevos, fecha_utc, actor)
+          VALUES (?, 'EDITAR', ?, ?, ?, ?);`,
+    args: [realId, JSON.stringify(anterior), JSON.stringify(posterior), nowUtc, usuario || "sistema"],
+  }).catch(() => {});
+
+  return posterior;
+}
+
+export async function activarProveedorProductoWorker(client, id, supplierId, usuario) {
+  const anterior = await obtenerProductoDetalle(client, id);
+  if (!anterior) {
+    throw new Error(`NOT_FOUND: No existe ningún producto con ID ${id}.`);
+  }
+  const realId = Number(anterior.id);
+  const supId = Number(supplierId);
+  if (!Number.isInteger(supId) || supId <= 0) {
+    throw new Error(`NOT_FOUND: Cotización ID ${supplierId} inválida.`);
+  }
+
+  const supRs = await client.execute({
+    sql: "SELECT id FROM producto_proveedores WHERE id = ? AND producto_id = ?;",
+    args: [supId, realId],
+  });
+  if (supRs.rows.length === 0) {
+    throw new Error(`NOT_FOUND: No existe la cotización ID ${supplierId} para el producto ID ${id}.`);
+  }
+
+  const tieneEp = await tieneColumnaEsPrincipalWorker(client);
+  if (!tieneEp) {
+    throw new Error("SCHEMA_NOT_READY: La columna 'es_principal' no existe en 'producto_proveedores'.");
+  }
+
+  const nowUtc = new Date().toISOString();
+  await client.execute({
+    sql: `UPDATE producto_proveedores
+          SET es_principal = CASE WHEN id = ? THEN 1 ELSE 0 END
+          WHERE producto_id = ?;`,
+    args: [supId, realId],
+  });
+
+  await sincronizarProveedorActivoWorker(client, realId, nowUtc, anterior.costo);
 
   const posterior = await obtenerProductoDetalle(client, realId);
   await client.execute({
@@ -783,7 +950,7 @@ export async function eliminarProveedorProductoWorker(client, id, supplierId, us
     args: [supId, realId],
   });
 
-  await recalcularGanadorProductoWorker(client, realId, nowUtc, anterior.costo);
+  await sincronizarProveedorActivoWorker(client, realId, nowUtc, anterior.costo);
 
   const posterior = await obtenerProductoDetalle(client, realId);
   await client.execute({
@@ -2798,12 +2965,22 @@ export async function altaRapidaProductoPreventista(client, { proveedor, nombre,
 
   const tienePP = await tieneTablaProductoProveedoresWorker(client);
   if (tienePP && provFinal) {
-    await client.execute({
-      sql: `INSERT OR IGNORE INTO producto_proveedores (
-              producto_id, proveedor, costo, nota, fecha_actualizacion_costo
-            ) VALUES (?, ?, ?, NULL, ?);`,
-      args: [prodId, provFinal, costoFinal, nowUtc],
-    });
+    const tieneEp = await tieneColumnaEsPrincipalWorker(client);
+    if (tieneEp) {
+      await client.execute({
+        sql: `INSERT OR IGNORE INTO producto_proveedores (
+                producto_id, proveedor, costo, nota, fecha_actualizacion_costo, es_principal
+              ) VALUES (?, ?, ?, NULL, ?, 1);`,
+        args: [prodId, provFinal, costoFinal, nowUtc],
+      });
+    } else {
+      await client.execute({
+        sql: `INSERT OR IGNORE INTO producto_proveedores (
+                producto_id, proveedor, costo, nota, fecha_actualizacion_costo
+              ) VALUES (?, ?, ?, NULL, ?);`,
+        args: [prodId, provFinal, costoFinal, nowUtc],
+      });
+    }
   }
 
   await client.execute({
@@ -3663,10 +3840,12 @@ export async function inicializarEsquemaCompleto(client) {
       costo REAL NOT NULL CHECK(costo >= 0),
       nota TEXT,
       fecha_actualizacion_costo TEXT,
+      es_principal INTEGER NOT NULL DEFAULT 0,
       created_at TEXT DEFAULT CURRENT_TIMESTAMP,
       UNIQUE(producto_id, proveedor COLLATE NOCASE)
     );`,
     `CREATE INDEX IF NOT EXISTS idx_producto_proveedores_producto ON producto_proveedores(producto_id);`,
+    `CREATE INDEX IF NOT EXISTS idx_producto_proveedores_principal ON producto_proveedores(producto_id, es_principal);`,
     `CREATE TABLE IF NOT EXISTS productos_auditoria (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       producto_id INTEGER NOT NULL,
@@ -4297,16 +4476,16 @@ export async function poblarDatosPrueba(client) {
             VALUES (3, 'Producto Descontinuado', 'Kiosco', 'Distribuidora San Salvador', 'Unidad', 300, 500, 0);`,
     },
     {
-      sql: `INSERT OR IGNORE INTO producto_proveedores (producto_id, proveedor, costo, nota, fecha_actualizacion_costo)
-            VALUES (1, 'Distribuidora San Salvador', 950, NULL, NULL);`,
+      sql: `INSERT OR IGNORE INTO producto_proveedores (producto_id, proveedor, costo, nota, fecha_actualizacion_costo, es_principal)
+            VALUES (1, 'Distribuidora San Salvador', 950, NULL, NULL, 1);`,
     },
     {
-      sql: `INSERT OR IGNORE INTO producto_proveedores (producto_id, proveedor, costo, nota, fecha_actualizacion_costo)
-            VALUES (2, 'Droguería del Sur', 1400, NULL, NULL);`,
+      sql: `INSERT OR IGNORE INTO producto_proveedores (producto_id, proveedor, costo, nota, fecha_actualizacion_costo, es_principal)
+            VALUES (2, 'Droguería del Sur', 1400, NULL, NULL, 1);`,
     },
     {
-      sql: `INSERT OR IGNORE INTO producto_proveedores (producto_id, proveedor, costo, nota, fecha_actualizacion_costo)
-            VALUES (3, 'Distribuidora San Salvador', 300, NULL, NULL);`,
+      sql: `INSERT OR IGNORE INTO producto_proveedores (producto_id, proveedor, costo, nota, fecha_actualizacion_costo, es_principal)
+            VALUES (3, 'Distribuidora San Salvador', 300, NULL, NULL, 1);`,
     }
   ], "write");
 }

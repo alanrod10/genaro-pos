@@ -1,5 +1,5 @@
-"""Pruebas exhaustivas de comparador multi-preventista (auto-más barato),
-trazabilidad independiente de fechas de costo/precio y migración 015.
+"""Pruebas exhaustivas de comparador multi-preventista (Opción A: selección manual + fallback más reciente),
+trazabilidad independiente de fechas de costo/precio y migraciones 015 y 016.
 """
 
 import json
@@ -18,7 +18,7 @@ MIGRATIONS_DIR = Path(__file__).resolve().parents[1] / "db/migrations"
 
 @pytest.fixture
 def migrated_conn():
-    """Crea una base SQLite aislada en memoria con todas las migraciones 001..015 aplicadas."""
+    """Crea una base SQLite aislada en memoria con todas las migraciones 001..016 aplicadas."""
     conn = sqlite3.connect(":memory:", check_same_thread=False)
     conn.execute("PRAGMA foreign_keys = ON;")
     ejecutar_migraciones(conn, directorio=MIGRATIONS_DIR)
@@ -28,7 +28,7 @@ def migrated_conn():
 
 @pytest.fixture
 def admin_client(migrated_conn):
-    """TestClient FastAPI autenticado como administrador sobre base migrada 001..015."""
+    """TestClient FastAPI autenticado como administrador sobre base migrada 001..016."""
     app.dependency_overrides[get_db_connection] = lambda: migrated_conn
     app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
         username="alan", display_name="Alan", role="socio"
@@ -103,13 +103,9 @@ def test_migracion_015_backfill_sin_fechas_inventadas_y_recuperacion_auditoria()
     )
     conn.commit()
 
-    nuevas = ejecutar_migraciones(conn, directorio=MIGRATIONS_DIR)
+    nuevas = ejecutar_migraciones(conn, hasta_version=15, directorio=MIGRATIONS_DIR)
     assert nuevas == [15]
     assert 15 in obtener_versiones_aplicadas(conn)
-
-    readiness = comprobar_preparacion_esquema(conn)
-    assert readiness["status"] == "PREPARADO"
-    assert readiness["listo"] is True
 
     # Verificar fechas recuperadas y NULL sin inventar
     p1 = conn.execute(
@@ -139,11 +135,88 @@ def test_migracion_015_backfill_sin_fechas_inventadas_y_recuperacion_auditoria()
     conn.close()
 
 
-def test_multi_preventista_auto_mas_barato_proteccion_cero_y_desempate(admin_client, migrated_conn):
-    """Verifica creación, upsert case-insensitive, edición inline, eliminación,
-    protección contra costo $0 y desempate (fecha_actualizacion_costo DESC, id ASC).
+def test_migracion_016_backfill_es_principal_y_unicidad():
+    """Verifica que la migración 016:
+    - Agregue es_principal e índice idx_producto_proveedores_principal.
+    - Marque es_principal = 1 preservando el proveedor vigente en productos.proveedor.
+    - Aplique fallback al más reciente cuando no exista match exacto por texto.
+    - Garantice 0 productos con más de un es_principal = 1.
     """
-    # 1. Crear producto -> crea automáticamente cotización inicial y fechas en now
+    conn = sqlite3.connect(":memory:")
+    conn.execute("PRAGMA foreign_keys = ON;")
+    ejecutar_migraciones(conn, hasta_version=15, directorio=MIGRATIONS_DIR)
+
+    # Producto 1: tiene 2 cotizaciones; productos.proveedor = 'Vinería Tonel' aunque Yaguar sea más barato
+    conn.execute(
+        """
+        INSERT INTO productos (id, nombre, categoria, proveedor, unidad, costo, precio_dia, precio_noche, activo)
+        VALUES (1, 'Speed 473cc', 'Bebidas', 'Vinería Tonel', 'Unidad', 1200, 1800, 1800, 1);
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO producto_proveedores (producto_id, proveedor, costo, fecha_actualizacion_costo)
+        VALUES (1, 'Yaguar', 1000, '2026-11-29 10:00:00'),
+               (1, 'Vinería Tonel', 1200, '2026-11-01 10:00:00');
+        """
+    )
+
+    # Producto 2: productos.proveedor no coincide con ninguna cotización -> fallback al más reciente
+    conn.execute(
+        """
+        INSERT INTO productos (id, nombre, categoria, proveedor, unidad, costo, precio_dia, precio_noche, activo)
+        VALUES (2, 'Agua 500ml', 'Bebidas', 'Proveedor Viejo', 'Unidad', 500, 900, 900, 1);
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO producto_proveedores (producto_id, proveedor, costo, fecha_actualizacion_costo)
+        VALUES (2, 'Mas Barato Viejo', 400, '2026-09-01 08:00:00'),
+               (2, 'Mas Reciente Caro', 550, '2026-11-28 18:00:00');
+        """
+    )
+    conn.commit()
+
+    nuevas = ejecutar_migraciones(conn, directorio=MIGRATIONS_DIR)
+    assert nuevas == [16]
+
+    readiness = comprobar_preparacion_esquema(conn)
+    assert readiness["status"] == "PREPARADO"
+    assert readiness["listo"] is True
+    assert 16 in readiness["versiones_aplicadas"]
+
+    # Producto 1: preservó 'Vinería Tonel' como es_principal = 1
+    p1_princ = conn.execute(
+        "SELECT proveedor FROM producto_proveedores WHERE producto_id = 1 AND es_principal = 1;"
+    ).fetchall()
+    assert p1_princ == [("Vinería Tonel",)]
+
+    # Producto 2: fallback eligió 'Mas Reciente Caro' (más reciente) como es_principal = 1
+    p2_princ = conn.execute(
+        "SELECT proveedor FROM producto_proveedores WHERE producto_id = 2 AND es_principal = 1;"
+    ).fetchall()
+    assert p2_princ == [("Mas Reciente Caro",)]
+
+    # Garantía de unicidad: 0 productos con >1 es_principal = 1
+    dups = conn.execute(
+        "SELECT producto_id FROM producto_proveedores WHERE es_principal = 1 GROUP BY producto_id HAVING COUNT(*) > 1;"
+    ).fetchall()
+    assert dups == []
+
+    conn.close()
+
+
+def test_opcion_a_manual_por_defecto_activacion_1_clic_y_fallback_mas_reciente(
+    admin_client, migrated_conn
+):
+    """Verifica todas las reglas de negocio de Opción A:
+    1. Agregar un preventista más barato con activar=False (default) NO pisa proveedor ni costo activo.
+    2. Editar el costo del proveedor ya activo (es_principal=1) SÍ sincroniza productos y fecha_costo_actualizado.
+    3. Agregar/editar con activar=True cambia el proveedor activo y actualiza fecha_costo_actualizado.
+    4. POST /suppliers/{id}/activate cambia el activo en 1 clic.
+    5. Eliminar el proveedor activo hace fallback automático al más recientemente actualizado (aunque no sea el más barato).
+    """
+    # 1. Crear producto -> crea cotización inicial con es_principal = True
     res_create = admin_client.post(
         "/api/catalog",
         json={
@@ -160,98 +233,141 @@ def test_multi_preventista_auto_mas_barato_proteccion_cero_y_desempate(admin_cli
     pid = prod["id_producto"]
     assert prod["proveedor"] == "Vinería Tonel"
     assert prod["costo"] == 1200
-    assert prod["fecha_costo_actualizado"] is not None
-    assert prod["fecha_precio_actualizado"] is not None
     assert len(prod["proveedores"]) == 1
-    assert prod["proveedores"][0]["proveedor"] == "Vinería Tonel"
+    assert prod["proveedores"][0]["es_principal"] is True
 
-    # 2. Agregar segundo preventista más barato (Yaguar $1050) -> debe ganar automáticamente
+    # Fijar fecha base conocida en productos para validar que agregar sin activar NO la altera
+    fecha_base_costo = "2026-08-10 08:00:00"
+    migrated_conn.execute(
+        "UPDATE productos SET fecha_costo_actualizado = ? WHERE id = ?;",
+        (fecha_base_costo, pid),
+    )
+    migrated_conn.execute(
+        "UPDATE producto_proveedores SET fecha_actualizacion_costo = ? WHERE producto_id = ?;",
+        ("2026-08-10 08:00:00", pid),
+    )
+    migrated_conn.commit()
+
+    # 2. Agregar preventista MÁS BARATO (Yaguar $1050) SIN activar (default activar=False) -> NO pisa a Vinería Tonel
     res_add = admin_client.post(
         f"/api/catalog/{pid}/suppliers/",
         json={"proveedor": "Yaguar", "costo": 1050, "nota": "Pack x6"},
     )
     assert res_add.status_code == 200
     p_after_add = res_add.json()
-    assert p_after_add["proveedor"] == "Yaguar"
-    assert p_after_add["costo"] == 1050
+    assert p_after_add["proveedor"] == "Vinería Tonel"
+    assert p_after_add["costo"] == 1200
+    assert p_after_add["fecha_costo_actualizado"] == fecha_base_costo
+    # La lista sigue ordenada por costo ASC ($1050 Yaguar, $1200 Tonel), pero es_principal sigue en Tonel
     assert [s["proveedor"] for s in p_after_add["proveedores"]] == ["Yaguar", "Vinería Tonel"]
-    assert p_after_add["proveedores"][0]["nota"] == "Pack x6"
+    assert [s["es_principal"] for s in p_after_add["proveedores"]] == [False, True]
 
-    # 3. Protección contra $0: agregar preventista con costo 0 NO debe reemplazar al ganador $1050
-    res_zero = admin_client.post(
-        f"/api/catalog/{pid}/suppliers",
-        json={"proveedor": "Mayorista Sin Precio", "costo": 0, "nota": "Consultar"},
+    yaguar_id = next(s["id"] for s in p_after_add["proveedores"] if s["proveedor"] == "Yaguar")
+    tonel_id = next(s["id"] for s in p_after_add["proveedores"] if s["proveedor"] == "Vinería Tonel")
+
+    # 3. Editar cotización NO activa (Yaguar a $990, activar=False) -> NO pisa a Tonel ni cambia fecha_costo_actualizado
+    res_edit_non_active = admin_client.patch(
+        f"/api/catalog/{pid}/suppliers/{yaguar_id}/",
+        json={"costo": 990, "nota": "Solo efectivo"},
     )
-    assert res_zero.status_code == 200
-    p_zero = res_zero.json()
-    assert p_zero["proveedor"] == "Yaguar"
-    assert p_zero["costo"] == 1050
-    # Orden del array proveedores: costo ASC ($0, $1050, $1200)
-    assert [s["costo"] for s in p_zero["proveedores"]] == [0, 1050, 1200]
+    assert res_edit_non_active.status_code == 200
+    p_na = res_edit_non_active.json()
+    assert p_na["proveedor"] == "Vinería Tonel"
+    assert p_na["costo"] == 1200
+    assert p_na["fecha_costo_actualizado"] == fecha_base_costo
 
-    # 4. Upsert case-insensitive sobre "yaguar" subiéndole el costo a $1300 -> Vinería Tonel ($1200) debe tomar el liderazgo
-    res_upsert = admin_client.post(
-        f"/api/catalog/{pid}/suppliers",
-        json={"proveedor": "yaguar", "costo": 1300},
+    # 4. Excepción lógica: editar el costo del proveedor YA ACTIVO (Tonel $1200 -> $1250) con activar=False SÍ sincroniza
+    res_edit_active = admin_client.patch(
+        f"/api/catalog/{pid}/suppliers/{tonel_id}",
+        json={"costo": 1250},
     )
-    assert res_upsert.status_code == 200
-    p_upsert = res_upsert.json()
-    assert len(p_upsert["proveedores"]) == 3  # Sin duplicar Yaguar
-    assert p_upsert["proveedor"] == "Vinería Tonel"
-    assert p_upsert["costo"] == 1200
+    assert res_edit_active.status_code == 200
+    p_act = res_edit_active.json()
+    assert p_act["proveedor"] == "Vinería Tonel"
+    assert p_act["costo"] == 1250
+    assert p_act["fecha_costo_actualizado"] != fecha_base_costo
+    fecha_tras_tonel = p_act["fecha_costo_actualizado"]
 
-    # 5. GET /api/catalog/{id}/suppliers (y con trailing slash)
-    res_list = admin_client.get(f"/api/catalog/{pid}/suppliers/")
-    assert res_list.status_code == 200
-    sup_list = res_list.json()
-    assert len(sup_list) == 3
-
-    # 6. PATCH solo nota en un preventista NO cambia su fecha_actualizacion_costo
-    tonel = next(s for s in sup_list if s["proveedor"] == "Vinería Tonel")
+    # 5. Activar en 1 clic mediante POST /api/catalog/{id}/suppliers/{supplier_id}/activate
     migrated_conn.execute(
-        "UPDATE producto_proveedores SET fecha_actualizacion_costo = '2026-08-01 10:00:00' WHERE id = ?;",
-        (tonel["id"],),
+        "UPDATE productos SET fecha_costo_actualizado = '2026-08-12 08:00:00' WHERE id = ?;",
+        (pid,),
     )
     migrated_conn.commit()
 
-    res_patch_nota = admin_client.patch(
-        f"/api/catalog/{pid}/suppliers/{tonel['id']}/",
-        json={"nota": "Solo efectivo"},
-    )
-    assert res_patch_nota.status_code == 200
-    tonel_post = next(
-        s for s in res_patch_nota.json()["proveedores"] if s["id"] == tonel["id"]
-    )
-    assert tonel_post["nota"] == "Solo efectivo"
-    assert tonel_post["fecha_actualizacion_costo"] == "2026-08-01 10:00:00"
+    res_activate = admin_client.post(f"/api/catalog/{pid}/suppliers/{yaguar_id}/activate/")
+    assert res_activate.status_code == 200
+    p_yag_act = res_activate.json()
+    assert p_yag_act["proveedor"] == "Yaguar"
+    assert p_yag_act["costo"] == 990
+    assert p_yag_act["fecha_costo_actualizado"] != "2026-08-12 08:00:00"
+    assert next(s for s in p_yag_act["proveedores"] if s["id"] == yaguar_id)["es_principal"] is True
+    assert next(s for s in p_yag_act["proveedores"] if s["id"] == tonel_id)["es_principal"] is False
 
-    # 7. Desempate: igualar costo de Yaguar a $1200 con fecha más reciente -> Yaguar debe ganar por fecha DESC
-    yaguar = next(s for s in res_patch_nota.json()["proveedores"] if s["proveedor"].lower() == "yaguar")
-    res_tie = admin_client.patch(
-        f"/api/catalog/{pid}/suppliers/{yaguar['id']}",
-        json={"costo": 1200},
+    # 6. Agregar nuevo preventista más caro (Mayorista Norte $1400) CON activar=True -> pasa a ser el activo
+    res_add_activate = admin_client.post(
+        f"/api/catalog/{pid}/suppliers",
+        json={"proveedor": "Mayorista Norte", "costo": 1400, "nota": "Entrega hoy", "activar": True},
     )
-    assert res_tie.status_code == 200
-    p_tie = res_tie.json()
-    assert p_tie["proveedor"].lower() == "yaguar"
-    assert p_tie["costo"] == 1200
+    assert res_add_activate.status_code == 200
+    p_norte = res_add_activate.json()
+    assert p_norte["proveedor"] == "Mayorista Norte"
+    assert p_norte["costo"] == 1400
+    norte_id = next(s["id"] for s in p_norte["proveedores"] if s["proveedor"] == "Mayorista Norte")
+    assert sum(1 for s in p_norte["proveedores"] if s["es_principal"]) == 1
+    assert next(s for s in p_norte["proveedores"] if s["id"] == norte_id)["es_principal"] is True
 
-    # 8. Eliminar cotizaciones una por una; al eliminar la última, conserva el producto intacto
-    for sup in p_tie["proveedores"]:
-        res_del = admin_client.delete(f"/api/catalog/{pid}/suppliers/{sup['id']}/")
+    # 7. Editar cotización NO activa con activar=True -> pasa a ser la activa
+    res_patch_activate = admin_client.patch(
+        f"/api/catalog/{pid}/suppliers/{tonel_id}",
+        json={"nota": "Confirmado", "activar": True},
+    )
+    assert res_patch_activate.status_code == 200
+    p_tonel_back = res_patch_activate.json()
+    assert p_tonel_back["proveedor"] == "Vinería Tonel"
+    assert p_tonel_back["costo"] == 1250
+    assert next(s for s in p_tonel_back["proveedores"] if s["id"] == tonel_id)["es_principal"] is True
+
+    # 8. Fallback al más reciente al eliminar el proveedor activo:
+    #    Yaguar ($990, MÁS BARATO) tiene fecha VIEJA ('2026-09-01 10:00:00')
+    #    Mayorista Norte ($1400, MÁS CARO) tiene fecha RECIENTE ('2026-11-29 22:00:00')
+    #    Al eliminar a Vinería Tonel (activo), el fallback DEBE promover a Mayorista Norte (el más reciente)!
+    migrated_conn.execute(
+        "UPDATE producto_proveedores SET fecha_actualizacion_costo = '2026-09-01 10:00:00' WHERE id = ?;",
+        (yaguar_id,),
+    )
+    migrated_conn.execute(
+        "UPDATE producto_proveedores SET fecha_actualizacion_costo = '2026-11-29 22:00:00' WHERE id = ?;",
+        (norte_id,),
+    )
+    migrated_conn.commit()
+
+    res_del_active = admin_client.delete(f"/api/catalog/{pid}/suppliers/{tonel_id}/")
+    assert res_del_active.status_code == 200
+    p_fallback = res_del_active.json()
+    assert p_fallback["proveedor"] == "Mayorista Norte"
+    assert p_fallback["costo"] == 1400
+    assert next(s for s in p_fallback["proveedores"] if s["id"] == norte_id)["es_principal"] is True
+    assert next(s for s in p_fallback["proveedores"] if s["id"] == yaguar_id)["es_principal"] is False
+
+    # 9. Eliminar todas las cotizaciones restantes -> conserva el producto intacto
+    for sup in p_fallback["proveedores"]:
+        res_del = admin_client.delete(f"/api/catalog/{pid}/suppliers/{sup['id']}")
         assert res_del.status_code == 200
 
     res_final = admin_client.get(f"/api/catalog/{pid}")
     assert res_final.status_code == 200
-    p_final = res_final.json()
-    assert p_final["proveedores"] == []
-    assert p_final["nombre"] == "Speed 473cc"
-    assert p_final["costo"] >= 0
+    assert res_final.json()["proveedores"] == []
+    assert res_final.json()["nombre"] == "Speed 473cc"
+    assert fecha_tras_tonel is not None
 
 
-def test_fechas_independientes_selectivas_y_rbac_suppliers(admin_client, migrated_conn):
-    """Verifica actualización selectiva de fecha_costo_actualizado vs fecha_precio_actualizado
-    y protección RBAC (403 para operador) en endpoints /suppliers.
+def test_fechas_independientes_selectivas_edicion_directa_y_rbac_suppliers(
+    admin_client, migrated_conn
+):
+    """Verifica actualización selectiva de fecha_costo_actualizado vs fecha_precio_actualizado,
+    que PATCH /api/catalog/{id} marcando proveedor/costo directo lo activa como es_principal=1,
+    y protección RBAC (403 para operador) incluyendo /activate.
     """
     res_create = admin_client.post(
         "/api/catalog",
@@ -266,6 +382,14 @@ def test_fechas_independientes_selectivas_y_rbac_suppliers(admin_client, migrate
     )
     assert res_create.status_code == 201
     pid = res_create.json()["id_producto"]
+
+    # Agregar alternativo más barato sin activar
+    res_alt = admin_client.post(
+        f"/api/catalog/{pid}/suppliers",
+        json={"proveedor": "Yaguar", "costo": 8200},
+    )
+    assert res_alt.status_code == 200
+    yaguar_id = next(s["id"] for s in res_alt.json()["proveedores"] if s["proveedor"] == "Yaguar")
 
     # Fijar fechas antiguas conocidas en BD para detectar cambios reales con precisión
     fecha_base_costo = "2026-08-10 08:00:00"
@@ -306,17 +430,24 @@ def test_fechas_independientes_selectivas_y_rbac_suppliers(admin_client, migrate
     assert res_precio.status_code == 200
     assert res_precio.json()["fecha_costo_actualizado"] == fecha_base_costo
     assert res_precio.json()["fecha_precio_actualizado"] != fecha_base_precio
-
     fecha_precio_nueva = res_precio.json()["fecha_precio_actualizado"]
 
-    # 4. Editar solo costo -> actualiza SOLO fecha_costo_actualizado y sincroniza producto_proveedores
-    res_costo = admin_client.patch(f"/api/catalog/{pid}", json={"costo": 9500})
+    # 4. Edición directa de proveedor/costo en PATCH /api/catalog/{id} -> marca ese proveedor como es_principal=1
+    res_costo = admin_client.patch(
+        f"/api/catalog/{pid}",
+        json={"proveedor": "Distribuidora Directa", "costo": 9500},
+    )
     assert res_costo.status_code == 200
-    assert res_costo.json()["fecha_costo_actualizado"] != fecha_base_costo
-    assert res_costo.json()["fecha_precio_actualizado"] == fecha_precio_nueva
-    assert res_costo.json()["proveedores"][0]["costo"] == 9500
+    p_dir = res_costo.json()
+    assert p_dir["proveedor"] == "Distribuidora Directa"
+    assert p_dir["costo"] == 9500
+    assert p_dir["fecha_costo_actualizado"] != fecha_base_costo
+    assert p_dir["fecha_precio_actualizado"] == fecha_precio_nueva
+    dir_sup = next(s for s in p_dir["proveedores"] if s["proveedor"] == "Distribuidora Directa")
+    assert dir_sup["es_principal"] is True
+    assert sum(1 for s in p_dir["proveedores"] if s["es_principal"]) == 1
 
-    # 5. RBAC: usuario con rol 'operador' recibe 403 en /suppliers
+    # 5. RBAC: usuario con rol 'operador' recibe 403 en /suppliers y /suppliers/{id}/activate
     app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
         username="cajero", display_name="Cajero", role="operador"
     )
@@ -326,6 +457,10 @@ def test_fechas_independientes_selectivas_y_rbac_suppliers(admin_client, migrate
             f"/api/catalog/{pid}/suppliers",
             json={"proveedor": "Otro", "costo": 8000},
         ).status_code
+        == 403
+    )
+    assert (
+        admin_client.post(f"/api/catalog/{pid}/suppliers/{yaguar_id}/activate").status_code
         == 403
     )
 

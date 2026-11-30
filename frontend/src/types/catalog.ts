@@ -21,18 +21,21 @@ export interface ProductoProveedor {
   costo: number;
   nota?: string | null;
   fecha_actualizacion_costo?: string | null;
+  es_principal?: boolean;
 }
 
 export interface ProductoProveedorInput {
   proveedor: string;
   costo: number;
   nota?: string | null;
+  activar?: boolean;
 }
 
 export interface ProductoProveedorUpdateInput {
   proveedor?: string;
   costo?: number;
   nota?: string | null;
+  activar?: boolean;
 }
 
 export interface Producto {

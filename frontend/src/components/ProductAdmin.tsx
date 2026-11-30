@@ -172,9 +172,11 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
   const [newSupProveedor, setNewSupProveedor] = useState<string>("");
   const [newSupCosto, setNewSupCosto] = useState<string>("");
   const [newSupNota, setNewSupNota] = useState<string>("");
+  const [newSupActivar, setNewSupActivar] = useState<boolean>(false);
   const [editingSupId, setEditingSupId] = useState<number | null>(null);
   const [editSupCosto, setEditSupCosto] = useState<string>("");
   const [editSupNota, setEditSupNota] = useState<string>("");
+  const [editSupActivar, setEditSupActivar] = useState<boolean>(false);
   const [supplierError, setSupplierError] = useState<string | null>(null);
   const [isSupplierBusy, setIsSupplierBusy] = useState<boolean>(false);
 
@@ -232,18 +234,33 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
     return ordenarProveedoresProducto(editingProduct?.proveedores);
   }, [editingProduct]);
 
-  const cheapestActiveSupplierId = useMemo(() => {
+  const cheapestSupplierId = useMemo(() => {
     const firstPositive = editingSuppliersSorted.find((s) => Number(s.costo) > 0);
     return firstPositive ? firstPositive.id : null;
   }, [editingSuppliersSorted]);
+
+  const activeSupplierId = useMemo(() => {
+    const explicit = editingSuppliersSorted.find((s) => s.es_principal === true);
+    if (explicit) return explicit.id;
+    const provTarget = (editingProduct?.proveedor || "").trim().toLowerCase();
+    if (provTarget) {
+      const byName = editingSuppliersSorted.find(
+        (s) => s.proveedor.trim().toLowerCase() === provTarget
+      );
+      if (byName) return byName.id;
+    }
+    return null;
+  }, [editingSuppliersSorted, editingProduct]);
 
   const resetComparatorInputs = () => {
     setNewSupProveedor("");
     setNewSupCosto("");
     setNewSupNota("");
+    setNewSupActivar(false);
     setEditingSupId(null);
     setEditSupCosto("");
     setEditSupNota("");
+    setEditSupActivar(false);
     setSupplierError(null);
   };
 
@@ -411,6 +428,7 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
         proveedor: prov,
         costo: costoNum,
         nota: newSupNota.trim() || null,
+        activar: newSupActivar,
       });
       if ((res.status === 200 || res.status === 201) && res.data) {
         await onRefresh();
@@ -421,6 +439,7 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
         setNewSupProveedor("");
         setNewSupCosto("");
         setNewSupNota("");
+        setNewSupActivar(false);
         onAddToast(`Cotización de "${prov}" guardada.`, "success");
       } else {
         if (mountedRef.current) setSupplierError(res.error || "No se pudo agregar la cotización.");
@@ -438,6 +457,7 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
     setEditingSupId(sup.id);
     setEditSupCosto(String(sup.costo));
     setEditSupNota(sup.nota || "");
+    setEditSupActivar(false);
   };
 
   const handleSaveInlineSupplier = async (sup: ProductoProveedor) => {
@@ -450,12 +470,14 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
       return;
     }
 
+    const isAlreadyActive = sup.id === activeSupplierId;
     setIsSupplierBusy(true);
     const api = getApiClient();
     try {
       const res = await api.actualizarProveedorProducto(editingProduct.id_producto, sup.id, {
         costo: costoNum,
         nota: editSupNota.trim() || null,
+        activar: isAlreadyActive ? false : editSupActivar,
       });
       if (res.status === 200 && res.data) {
         await onRefresh();
@@ -464,12 +486,42 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
         setFormProveedor(res.data.proveedor);
         setFormCosto(res.data.costo);
         setEditingSupId(null);
+        setEditSupActivar(false);
         onAddToast(`Preventista "${sup.proveedor}" actualizado.`, "success");
       } else {
         if (mountedRef.current) setSupplierError(res.error || "No se pudo actualizar la cotización.");
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Error al editar preventista.";
+      if (mountedRef.current) setSupplierError(msg);
+    } finally {
+      if (mountedRef.current) setIsSupplierBusy(false);
+    }
+  };
+
+  const handleActivateSupplier = async (sup: ProductoProveedor) => {
+    if (!editingProduct || isSupplierBusy) return;
+    setSupplierError(null);
+    setIsSupplierBusy(true);
+    const api = getApiClient();
+    try {
+      const res = await api.activarProveedorProducto(editingProduct.id_producto, sup.id);
+      if (res.status === 200 && res.data) {
+        await onRefresh();
+        if (!mountedRef.current) return;
+        setEditingProduct(res.data);
+        setFormProveedor(res.data.proveedor);
+        setFormCosto(res.data.costo);
+        if (editingSupId === sup.id) {
+          setEditingSupId(null);
+          setEditSupActivar(false);
+        }
+        onAddToast(`Preventista "${sup.proveedor}" activado como actual.`, "success");
+      } else {
+        if (mountedRef.current) setSupplierError(res.error || "No se pudo activar el preventista.");
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Error al activar preventista.";
       if (mountedRef.current) setSupplierError(msg);
     } finally {
       if (mountedRef.current) setIsSupplierBusy(false);
@@ -1083,13 +1135,13 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
                   </div>
                 </div>
 
-                {/* Aviso de sincronización automática cuando hay 2 o más preventistas */}
+                {/* Aviso de sincronización con preventista activo cuando hay 2 o más preventistas */}
                 {editingProduct && editingSuppliersSorted.length >= 2 && (
                   <div
                     className="text-xs px-3 py-2 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300"
                     data-testid="multi-supplier-sync-notice"
                   >
-                    🔄 <strong>Sincronización automática:</strong> El Proveedor y el Costo principal se sincronizan automáticamente con el preventista más barato activo.
+                    🔄 <strong>Proveedor activo:</strong> El Proveedor y el Costo principal reflejan al preventista marcado como <strong>Activo</strong> en el comparador.
                   </div>
                 )}
 
@@ -1116,8 +1168,11 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
                         <h4 className="text-sm font-bold text-[#292522] dark:text-[#F4F0EA]">
                           🏷️ Comparador de Preventistas
                         </h4>
-                        <p className="text-[11px] text-stone-500 dark:text-stone-400">
-                          Ordenado de menor a mayor costo. El más barato (&gt; $0) se activa automáticamente.
+                        <p
+                          className="text-[11px] text-stone-500 dark:text-stone-400"
+                          data-testid="supplier-comparator-subtitle"
+                        >
+                          Ordenado de menor a mayor costo. Elegí manualmente el proveedor activo; si no elegís ninguno, se usa el más reciente.
                         </p>
                       </div>
                       <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-stone-200/80 dark:bg-stone-700/70 text-stone-700 dark:text-stone-200">
@@ -1152,7 +1207,8 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
                             </tr>
                           ) : (
                             editingSuppliersSorted.map((sup) => {
-                              const isCheapest = sup.id === cheapestActiveSupplierId;
+                              const isActive = sup.id === activeSupplierId;
+                              const isCheapest = sup.id === cheapestSupplierId;
                               const isEditingRow = editingSupId === sup.id;
                               const costoEval = isEditingRow ? Number(editSupCosto) || 0 : Number(sup.costo || 0);
                               const margenLive =
@@ -1165,19 +1221,28 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
                                 <tr
                                   key={sup.id}
                                   className={`border-b border-[#E5D9CF]/60 dark:border-[#3A3F48]/60 ${
-                                    isCheapest ? "bg-emerald-500/10" : ""
+                                    isActive ? "bg-emerald-500/10" : ""
                                   }`}
                                   data-testid={`supplier-row-${sup.id}`}
                                 >
                                   <td className="py-2 pr-2 font-semibold text-[#292522] dark:text-[#F4F0EA]">
                                     <div className="flex items-center gap-1.5 flex-wrap">
                                       <span>{sup.proveedor}</span>
-                                      {isCheapest && (
+                                      {isActive && (
                                         <span
                                           className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-600 text-white dark:bg-emerald-500 dark:text-stone-950"
+                                          data-testid={`badge-active-${sup.id}`}
+                                        >
+                                          Activo
+                                        </span>
+                                      )}
+                                      {isCheapest && (
+                                        <span
+                                          className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-500/35"
+                                          title="Cotización con el menor costo mayor a $0 (informativo)"
                                           data-testid={`badge-cheapest-${sup.id}`}
                                         >
-                                          Más barato (Activo)
+                                          Más barato
                                         </span>
                                       )}
                                     </div>
@@ -1213,20 +1278,34 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
                                   </td>
                                   <td className="py-2 px-2 text-stone-600 dark:text-stone-300">
                                     {isEditingRow ? (
-                                      <input
-                                        type="text"
-                                        className="form-input !py-1 !px-2 !h-7 w-full min-w-[110px] text-xs"
-                                        placeholder="Nota opcional"
-                                        value={editSupNota}
-                                        onChange={(e) => setEditSupNota(e.target.value)}
-                                        onKeyDown={(e) => {
-                                          if (e.key === "Enter") {
-                                            e.preventDefault();
-                                            handleSaveInlineSupplier(sup);
-                                          }
-                                        }}
-                                        data-testid={`input-edit-supplier-nota-${sup.id}`}
-                                      />
+                                      <div className="space-y-1">
+                                        <input
+                                          type="text"
+                                          className="form-input !py-1 !px-2 !h-7 w-full min-w-[110px] text-xs"
+                                          placeholder="Nota opcional"
+                                          value={editSupNota}
+                                          onChange={(e) => setEditSupNota(e.target.value)}
+                                          onKeyDown={(e) => {
+                                            if (e.key === "Enter") {
+                                              e.preventDefault();
+                                              handleSaveInlineSupplier(sup);
+                                            }
+                                          }}
+                                          data-testid={`input-edit-supplier-nota-${sup.id}`}
+                                        />
+                                        {!isActive && (
+                                          <label className="inline-flex items-center gap-1.5 text-[11px] text-stone-600 dark:text-stone-300 cursor-pointer select-none">
+                                            <input
+                                              type="checkbox"
+                                              checked={editSupActivar}
+                                              onChange={(e) => setEditSupActivar(e.target.checked)}
+                                              disabled={isSupplierBusy}
+                                              data-testid={`checkbox-edit-supplier-activar-${sup.id}`}
+                                            />
+                                            <span>Activar como actual</span>
+                                          </label>
+                                        )}
+                                      </div>
                                     ) : (
                                       <span>{sup.nota || "—"}</span>
                                     )}
@@ -1270,7 +1349,10 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
                                         <button
                                           type="button"
                                           disabled={isSupplierBusy}
-                                          onClick={() => setEditingSupId(null)}
+                                          onClick={() => {
+                                            setEditingSupId(null);
+                                            setEditSupActivar(false);
+                                          }}
                                           className="px-2 py-1 rounded text-[11px] font-semibold bg-stone-200 dark:bg-stone-700 text-stone-700 dark:text-stone-200 cursor-pointer"
                                           data-testid={`btn-cancel-supplier-${sup.id}`}
                                         >
@@ -1279,6 +1361,18 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
                                       </div>
                                     ) : (
                                       <div className="inline-flex items-center gap-1">
+                                        {!isActive && (
+                                          <button
+                                            type="button"
+                                            disabled={isSupplierBusy}
+                                            onClick={() => handleActivateSupplier(sup)}
+                                            title="Activar este preventista como proveedor y costo vigente"
+                                            className="px-2 py-1 rounded text-[11px] font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/35 hover:bg-emerald-500/25 cursor-pointer"
+                                            data-testid={`btn-activate-supplier-${sup.id}`}
+                                          >
+                                            Usar
+                                          </button>
+                                        )}
                                         <button
                                           type="button"
                                           disabled={isSupplierBusy}
@@ -1312,67 +1406,79 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
 
                     {/* Fila rápida al pie para cargar nuevas cotizaciones sin cerrar el modal */}
                     <div
-                      className="grid grid-cols-1 sm:grid-cols-12 gap-2 pt-2 border-t border-[#E5D9CF] dark:border-[#3A3F48]"
+                      className="space-y-2 pt-2 border-t border-[#E5D9CF] dark:border-[#3A3F48]"
                       data-testid="supplier-quick-add-row"
                     >
-                      <input
-                        ref={inputNewSupplierRef}
-                        type="text"
-                        list="proveedores-list"
-                        className="form-input sm:col-span-4 !py-1.5 !px-2.5 !h-9 text-xs"
-                        placeholder="Preventista (ej. Yaguar)"
-                        value={newSupProveedor}
-                        onChange={(e) => setNewSupProveedor(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") {
-                            e.preventDefault();
-                            handleAddSupplier();
-                          }
-                        }}
-                        disabled={isSupplierBusy}
-                        data-testid="input-new-supplier-name"
-                      />
-                      <input
-                        type="number"
-                        min="0"
-                        step="1"
-                        className="form-input sm:col-span-2 !py-1.5 !px-2.5 !h-9 text-xs"
-                        placeholder="Costo $"
-                        value={newSupCosto}
-                        onChange={(e) => setNewSupCosto(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") {
-                            e.preventDefault();
-                            handleAddSupplier();
-                          }
-                        }}
-                        disabled={isSupplierBusy}
-                        data-testid="input-new-supplier-costo"
-                      />
-                      <input
-                        type="text"
-                        className="form-input sm:col-span-4 !py-1.5 !px-2.5 !h-9 text-xs"
-                        placeholder="Nota opcional (ej. Pack x6, Promo)"
-                        value={newSupNota}
-                        onChange={(e) => setNewSupNota(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") {
-                            e.preventDefault();
-                            handleAddSupplier();
-                          }
-                        }}
-                        disabled={isSupplierBusy}
-                        data-testid="input-new-supplier-nota"
-                      />
-                      <button
-                        type="button"
-                        onClick={handleAddSupplier}
-                        disabled={isSupplierBusy}
-                        className="sm:col-span-2 h-9 px-3 rounded-lg text-xs font-bold bg-[#C64F32] dark:bg-[#E66F50] text-white hover:opacity-90 disabled:opacity-50 cursor-pointer transition-opacity whitespace-nowrap"
-                        data-testid="btn-add-supplier"
-                      >
-                        {isSupplierBusy ? "..." : "+ Agregar"}
-                      </button>
+                      <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                        <input
+                          ref={inputNewSupplierRef}
+                          type="text"
+                          list="proveedores-list"
+                          className="form-input sm:col-span-4 !py-1.5 !px-2.5 !h-9 text-xs"
+                          placeholder="Preventista (ej. Yaguar)"
+                          value={newSupProveedor}
+                          onChange={(e) => setNewSupProveedor(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              handleAddSupplier();
+                            }
+                          }}
+                          disabled={isSupplierBusy}
+                          data-testid="input-new-supplier-name"
+                        />
+                        <input
+                          type="number"
+                          min="0"
+                          step="1"
+                          className="form-input sm:col-span-2 !py-1.5 !px-2.5 !h-9 text-xs"
+                          placeholder="Costo $"
+                          value={newSupCosto}
+                          onChange={(e) => setNewSupCosto(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              handleAddSupplier();
+                            }
+                          }}
+                          disabled={isSupplierBusy}
+                          data-testid="input-new-supplier-costo"
+                        />
+                        <input
+                          type="text"
+                          className="form-input sm:col-span-4 !py-1.5 !px-2.5 !h-9 text-xs"
+                          placeholder="Nota opcional (ej. Pack x6, Promo)"
+                          value={newSupNota}
+                          onChange={(e) => setNewSupNota(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              handleAddSupplier();
+                            }
+                          }}
+                          disabled={isSupplierBusy}
+                          data-testid="input-new-supplier-nota"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleAddSupplier}
+                          disabled={isSupplierBusy}
+                          className="sm:col-span-2 h-9 px-3 rounded-lg text-xs font-bold bg-[#C64F32] dark:bg-[#E66F50] text-white hover:opacity-90 disabled:opacity-50 cursor-pointer transition-opacity whitespace-nowrap"
+                          data-testid="btn-add-supplier"
+                        >
+                          {isSupplierBusy ? "..." : "+ Agregar"}
+                        </button>
+                      </div>
+                      <label className="inline-flex items-center gap-1.5 text-[11px] text-stone-600 dark:text-stone-300 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={newSupActivar}
+                          onChange={(e) => setNewSupActivar(e.target.checked)}
+                          disabled={isSupplierBusy}
+                          data-testid="checkbox-new-supplier-activar"
+                        />
+                        <span>Activar como actual</span>
+                      </label>
                     </div>
                   </div>
                 )}

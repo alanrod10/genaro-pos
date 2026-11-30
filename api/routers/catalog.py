@@ -31,6 +31,7 @@ from db.admin_catalog import (
     ErrorValidacionProducto,
     ProductoNoEncontrado,
     ProveedorProductoNoEncontrado,
+    activar_proveedor_producto_turso,
     actualizar_proveedor_producto_turso,
     cambiar_estado_producto_turso,
     crear_producto_turso,
@@ -313,6 +314,47 @@ def upsert_product_supplier(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Error interno al guardar el preventista del producto.",
+        ) from e
+
+
+@router.post(
+    "/{id_producto}/suppliers/{supplier_id}/activate",
+    response_model=ProductoCatalogo,
+)
+@router.post(
+    "/{id_producto}/suppliers/{supplier_id}/activate/",
+    response_model=ProductoCatalogo,
+    include_in_schema=False,
+)
+def activate_product_supplier(
+    id_producto: int,
+    supplier_id: int,
+    current_user: AuthenticatedUser = Depends(require_admin_or_socio),
+    conn: Optional[Any] = Depends(get_db_connection),
+) -> ProductoCatalogo:
+    """Marca un preventista específico como único activo (es_principal = 1) y sincroniza el producto."""
+    try:
+        res = activar_proveedor_producto_turso(
+            id_producto, supplier_id, conn=conn, actor=current_user.username
+        )
+        return ProductoCatalogo.from_adapter_dict(res)
+    except (ProductoNoEncontrado, ProveedorProductoNoEncontrado) as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e)) from e
+    except ErrorEsquemaNoPreparado as e:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"SCHEMA_NOT_READY: {str(e)}",
+        ) from e
+    except ErrorAdminCatalogo as e:
+        logger.error(
+            "Error al activar preventista ID %d del producto ID %d: %s",
+            supplier_id,
+            id_producto,
+            e,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Error interno al activar el preventista del producto.",
         ) from e
 
 

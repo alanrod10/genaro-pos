@@ -187,9 +187,14 @@ def cargar_catalogo_turso_filas(
           ).fetchone()
       )
       if tiene_pp:
+        cols_pp = {
+            str(r[1]).lower()
+            for r in conn.execute("PRAGMA table_info(producto_proveedores);").fetchall()
+        }
+        col_ep = "es_principal" if "es_principal" in cols_pp else "0 AS es_principal"
         cur_pp = conn.execute(
-            """
-            SELECT id, producto_id, proveedor, costo, nota, fecha_actualizacion_costo
+            f"""
+            SELECT id, producto_id, proveedor, costo, nota, fecha_actualizacion_costo, {col_ep}
             FROM producto_proveedores
             ORDER BY costo ASC,
                      CASE WHEN fecha_actualizacion_costo IS NOT NULL AND TRIM(fecha_actualizacion_costo) != '' THEN 0 ELSE 1 END ASC,
@@ -209,6 +214,7 @@ def cargar_catalogo_turso_filas(
               "fecha_actualizacion_costo": (
                   str(row_pp[5]) if row_pp[5] is not None and str(row_pp[5]).strip() else None
               ),
+              "es_principal": bool(int(row_pp[6] or 0) == 1) if len(row_pp) > 6 else False,
           })
     except Exception:
       proveedores_por_producto = {}

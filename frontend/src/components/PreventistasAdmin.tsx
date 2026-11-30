@@ -392,16 +392,17 @@ export const PreventistasAdmin: React.FC<PreventistasAdminProps> = ({
       });
 
       if (res.status === 201) {
-        onAddToast(`✅ Pedido ${res.data?.id} registrado exitosamente.`, "success");
-        setIsNuevoPedidoOpen(false);
         await cargarPedidos();
+        setIsNuevoPedidoOpen(false);
+        setIsSavingPedido(false);
+        onAddToast(`✅ Pedido ${res.data?.id} registrado exitosamente.`, "success");
       } else {
+        setIsSavingPedido(false);
         onAddToast(`Error al registrar pedido: ${res.error}`, "error");
       }
     } catch {
-      onAddToast("Error inesperado al guardar el pedido.", "error");
-    } finally {
       setIsSavingPedido(false);
+      onAddToast("Error inesperado al guardar el pedido.", "error");
     }
   };
 
@@ -430,16 +431,17 @@ export const PreventistasAdmin: React.FC<PreventistasAdminProps> = ({
     try {
       const res = await api.cambiarEstadoPedido(id, "RECIBIDO", "Mercadería recibida conforme");
       if (res.status === 200) {
-        onAddToast(`✅ Pedido ${id} marcado como RECIBIDO.`, "success");
-        setIsModalDetalleOpen(false);
         await cargarPedidos();
+        setIsModalDetalleOpen(false);
+        setIsUpdatingEstado(false);
+        onAddToast(`✅ Pedido ${id} marcado como RECIBIDO.`, "success");
       } else {
+        setIsUpdatingEstado(false);
         onAddToast(`Error: ${res.error}`, "error");
       }
     } catch {
-      onAddToast("Error al actualizar estado del pedido.", "error");
-    } finally {
       setIsUpdatingEstado(false);
+      onAddToast("Error al actualizar estado del pedido.", "error");
     }
   };
 
@@ -461,17 +463,18 @@ export const PreventistasAdmin: React.FC<PreventistasAdminProps> = ({
     try {
       const res = await api.cancelarPedido(pedidoACancelarId, motivoCancelacion.trim());
       if (res.status === 200) {
-        onAddToast(`🚫 Pedido ${pedidoACancelarId} cancelado.`, "info");
+        await cargarPedidos();
         setIsModalCancelarOpen(false);
         setIsModalDetalleOpen(false);
-        await cargarPedidos();
+        setIsUpdatingEstado(false);
+        onAddToast(`🚫 Pedido ${pedidoACancelarId} cancelado.`, "info");
       } else {
+        setIsUpdatingEstado(false);
         onAddToast(`Error: ${res.error}`, "error");
       }
     } catch {
-      onAddToast("Error al cancelar el pedido.", "error");
-    } finally {
       setIsUpdatingEstado(false);
+      onAddToast("Error al cancelar el pedido.", "error");
     }
   };
 

@@ -29,6 +29,7 @@ class ProductoProveedorOut(BaseModel):
     costo: Union[int, float]
     nota: Optional[str] = None
     fecha_actualizacion_costo: Optional[str] = None
+    es_principal: bool = False
 
 
 class ProductoProveedorCreateIn(BaseModel):
@@ -37,6 +38,7 @@ class ProductoProveedorCreateIn(BaseModel):
     proveedor: str = Field(..., min_length=1)
     costo: float = Field(..., ge=0)
     nota: Optional[str] = None
+    activar: bool = False
 
     @field_validator("proveedor")
     @classmethod
@@ -53,6 +55,7 @@ class ProductoProveedorUpdateIn(BaseModel):
     proveedor: Optional[str] = None
     costo: Optional[float] = Field(default=None, ge=0)
     nota: Optional[str] = None
+    activar: bool = False
 
     @field_validator("proveedor")
     @classmethod

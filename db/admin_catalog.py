@@ -78,6 +78,20 @@ def _tiene_tabla_producto_proveedores(conn: Any) -> bool:
         return False
 
 
+def _tiene_columna_es_principal(conn: Any) -> bool:
+    """Verifica en solo lectura si producto_proveedores incluye la columna es_principal (migración 016)."""
+    if not _tiene_tabla_producto_proveedores(conn):
+        return False
+    try:
+        cols = {
+            str(r[1]).lower()
+            for r in conn.execute("PRAGMA table_info(producto_proveedores);").fetchall()
+        }
+        return "es_principal" in cols
+    except Exception:
+        return False
+
+
 def _verificar_tabla_proveedores(conn: Any) -> None:
     """Verifica que exista producto_proveedores sin ejecutar DDL."""
     if not _tiene_tabla_producto_proveedores(conn):
@@ -145,17 +159,49 @@ def _ordenar_cotizaciones(cotizaciones: List[Dict[str, Any]]) -> List[Dict[str, 
     return sorted(cotizaciones, key=cmp_to_key(_comparar_cotizaciones))
 
 
-def _seleccionar_ganador_cotizaciones(cotizaciones: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """Selecciona el preventista más barato activo:
-    - Prioriza registros con costo > 0 (si todos son 0, usa todos).
-    - Menor costo ASC, desempate fecha_actualizacion_costo DESC, luego id ASC.
+def _comparar_fallback_reciente(a: Dict[str, Any], b: Dict[str, Any]) -> int:
+    """Orden de fallback automático al más recientemente actualizado:
+    1. COALESCE(fecha_actualizacion_costo, '') DESC (normalizado UTC)
+    2. CASE WHEN costo > 0 THEN 0 ELSE 1 END ASC
+    3. costo ASC
+    4. id ASC
     """
+    ta = _normalizar_ts_orden(a.get("fecha_actualizacion_costo"))
+    tb = _normalizar_ts_orden(b.get("fecha_actualizacion_costo"))
+    if ta != tb:
+        return -1 if ta > tb else 1
+
+    ca = float(a.get("costo") or 0.0)
+    cb = float(b.get("costo") or 0.0)
+    pa = 0 if ca > 0 else 1
+    pb = 0 if cb > 0 else 1
+    if pa != pb:
+        return -1 if pa < pb else 1
+    if abs(ca - cb) > 1e-6:
+        return -1 if ca < cb else 1
+
+    ia = int(a.get("id") or 0)
+    ib = int(b.get("id") or 0)
+    return -1 if ia < ib else (1 if ia > ib else 0)
+
+
+def _seleccionar_fallback_mas_reciente(
+    cotizaciones: List[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Elige el preventista ganador por fallback cuando ninguno tiene es_principal = 1."""
     if not cotizaciones:
         return None
-    positivas = [c for c in cotizaciones if float(c.get("costo") or 0.0) > 0]
-    candidatos = positivas if positivas else cotizaciones
-    ordenados = _ordenar_cotizaciones(candidatos)
-    return ordenados[0]
+    return sorted(cotizaciones, key=cmp_to_key(_comparar_fallback_reciente))[0]
+
+
+def _seleccionar_ganador_cotizaciones(cotizaciones: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Conservado por compatibilidad interna: selecciona el más reciente si no hay principal explícito."""
+    if not cotizaciones:
+        return None
+    principales = [c for c in cotizaciones if c.get("es_principal")]
+    if principales:
+        return sorted(principales, key=cmp_to_key(_comparar_fallback_reciente))[0]
+    return _seleccionar_fallback_mas_reciente(cotizaciones)
 
 
 def _cargar_proveedores_mapa(
@@ -165,10 +211,12 @@ def _cargar_proveedores_mapa(
     if not _tiene_tabla_producto_proveedores(conn):
         return {}
 
+    col_ep = "es_principal" if _tiene_columna_es_principal(conn) else "0 AS es_principal"
+
     if id_producto is not None:
         cur = conn.execute(
-            """
-            SELECT id, producto_id, proveedor, costo, nota, fecha_actualizacion_costo
+            f"""
+            SELECT id, producto_id, proveedor, costo, nota, fecha_actualizacion_costo, {col_ep}
             FROM producto_proveedores
             WHERE producto_id = ?;
             """,
@@ -176,8 +224,8 @@ def _cargar_proveedores_mapa(
         )
     else:
         cur = conn.execute(
-            """
-            SELECT id, producto_id, proveedor, costo, nota, fecha_actualizacion_costo
+            f"""
+            SELECT id, producto_id, proveedor, costo, nota, fecha_actualizacion_costo, {col_ep}
             FROM producto_proveedores;
             """
         )
@@ -196,6 +244,7 @@ def _cargar_proveedores_mapa(
                     if row[5] is not None and str(row[5]).strip() != ""
                     else None
                 ),
+                "es_principal": bool(int(row[6] or 0) == 1) if len(row) > 6 else False,
             }
         )
 
@@ -213,8 +262,13 @@ def _upsert_cotizacion_interna(
     fecha_act: str,
     nota: Any = None,
     actualizar_nota: bool = False,
+    activar: bool = False,
 ) -> Dict[str, Any]:
-    """Inserta o actualiza (case-insensitive) una cotización en producto_proveedores."""
+    """Inserta o actualiza (case-insensitive) una cotización en producto_proveedores.
+
+    Si activar=True, desmarca el resto y establece es_principal=1 en esta cotización.
+    Si activar=False y la cotización ya existía, conserva su estado es_principal intacto.
+    """
     prov_limpio = str(proveedor or "").strip()
     if not prov_limpio:
         raise ErrorValidacionProducto("El nombre del preventista/proveedor es obligatorio.")
@@ -227,9 +281,12 @@ def _upsert_cotizacion_interna(
         s_nota = str(nota).strip()
         nota_limpia = s_nota if s_nota else None
 
+    tiene_ep = _tiene_columna_es_principal(conn)
+    col_ep = "es_principal" if tiene_ep else "0 AS es_principal"
+
     cur = conn.execute(
-        """
-        SELECT id, proveedor, costo, nota, fecha_actualizacion_costo
+        f"""
+        SELECT id, proveedor, costo, nota, fecha_actualizacion_costo, {col_ep}
         FROM producto_proveedores
         WHERE producto_id = ? AND proveedor = ? COLLATE NOCASE;
         """,
@@ -238,27 +295,45 @@ def _upsert_cotizacion_interna(
     existente = cur.fetchone()
 
     if existente is None:
-        cur_ins = conn.execute(
-            """
-            INSERT INTO producto_proveedores (
-                producto_id, proveedor, costo, nota, fecha_actualizacion_costo
+        if activar and tiene_ep:
+            conn.execute(
+                "UPDATE producto_proveedores SET es_principal = 0 WHERE producto_id = ?;",
+                (id_producto,),
             )
-            VALUES (?, ?, ?, ?, ?);
-            """,
-            (id_producto, prov_limpio, costo_num, nota_limpia, fecha_act),
-        )
+        if tiene_ep:
+            cur_ins = conn.execute(
+                """
+                INSERT INTO producto_proveedores (
+                    producto_id, proveedor, costo, nota, fecha_actualizacion_costo, es_principal
+                )
+                VALUES (?, ?, ?, ?, ?, ?);
+                """,
+                (id_producto, prov_limpio, costo_num, nota_limpia, fecha_act, 1 if activar else 0),
+            )
+        else:
+            cur_ins = conn.execute(
+                """
+                INSERT INTO producto_proveedores (
+                    producto_id, proveedor, costo, nota, fecha_actualizacion_costo
+                )
+                VALUES (?, ?, ?, ?, ?);
+                """,
+                (id_producto, prov_limpio, costo_num, nota_limpia, fecha_act),
+            )
         return {
             "id": int(cur_ins.lastrowid),
             "proveedor": prov_limpio,
             "costo": _normalizar_monto(costo_num),
             "nota": nota_limpia,
             "fecha_actualizacion_costo": fecha_act,
+            "es_principal": bool(activar),
         }
 
     sup_id = int(existente[0])
     costo_ant = float(existente[2]) if existente[2] is not None else 0.0
     nota_ant = existente[3]
     fecha_ant = existente[4]
+    ep_ant = bool(int(existente[5] or 0) == 1) if len(existente) > 5 else False
 
     cambio_costo = abs(costo_num - costo_ant) > 1e-6
     nueva_fecha = fecha_act if cambio_costo else fecha_ant
@@ -272,6 +347,18 @@ def _upsert_cotizacion_interna(
         """,
         (prov_limpio, costo_num, nueva_nota, nueva_fecha, sup_id),
     )
+    ep_final = ep_ant
+    if activar and tiene_ep:
+        conn.execute(
+            """
+            UPDATE producto_proveedores
+            SET es_principal = CASE WHEN id = ? THEN 1 ELSE 0 END
+            WHERE producto_id = ?;
+            """,
+            (sup_id, id_producto),
+        )
+        ep_final = True
+
     return {
         "id": sup_id,
         "proveedor": prov_limpio,
@@ -280,19 +367,24 @@ def _upsert_cotizacion_interna(
         "fecha_actualizacion_costo": (
             str(nueva_fecha).strip() if nueva_fecha is not None and str(nueva_fecha).strip() else None
         ),
+        "es_principal": ep_final,
     }
 
 
-def _recalcular_ganador_producto(
+def sincronizar_proveedor_activo(
     conn: Any,
     id_producto: int,
     fecha_act: str,
     costo_anterior_override: Optional[float] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Recalcula el preventista más barato y sincroniza productos.proveedor / productos.costo.
+    """Sincroniza productos.proveedor y productos.costo con el proveedor activo (es_principal = 1).
 
-    Solo actualiza productos.fecha_costo_actualizado si el monto numérico de productos.costo cambió.
-    Si no existen cotizaciones en producto_proveedores, conserva el producto intacto.
+    - Si existe un único es_principal = 1, lo respeta sin pisarlo por otro más barato.
+    - Si no existe ninguno (o hubiera más de uno por inconsistencia previa), aplica fallback
+      al más recientemente actualizado (fecha DESC -> costo > 0 -> costo ASC -> id ASC)
+      y persiste exactamente un es_principal = 1.
+    - Actualiza productos.fecha_costo_actualizado ÚNICAMENTE si el valor numérico de productos.costo cambió.
+    - Si no quedan cotizaciones en producto_proveedores, conserva el producto intacto.
     """
     if not _tiene_tabla_producto_proveedores(conn):
         return None
@@ -301,12 +393,42 @@ def _recalcular_ganador_producto(
     if not cotizaciones:
         return None
 
-    ganador = _seleccionar_ganador_cotizaciones(cotizaciones)
-    if not ganador:
-        return None
+    tiene_ep = _tiene_columna_es_principal(conn)
+    if tiene_ep:
+        principales = [c for c in cotizaciones if c.get("es_principal")]
+        if len(principales) == 1:
+            ganador = principales[0]
+        elif len(principales) > 1:
+            ganador = sorted(principales, key=cmp_to_key(_comparar_fallback_reciente))[0]
+            conn.execute(
+                """
+                UPDATE producto_proveedores
+                SET es_principal = CASE WHEN id = ? THEN 1 ELSE 0 END
+                WHERE producto_id = ?;
+                """,
+                (ganador["id"], id_producto),
+            )
+            ganador["es_principal"] = True
+        else:
+            ganador = _seleccionar_fallback_mas_reciente(cotizaciones)
+            if not ganador:
+                return None
+            conn.execute(
+                """
+                UPDATE producto_proveedores
+                SET es_principal = CASE WHEN id = ? THEN 1 ELSE 0 END
+                WHERE producto_id = ?;
+                """,
+                (ganador["id"], id_producto),
+            )
+            ganador["es_principal"] = True
+    else:
+        ganador = _seleccionar_fallback_mas_reciente(cotizaciones)
+        if not ganador:
+            return None
 
     cur_p = conn.execute(
-        "SELECT costo, precio_dia FROM productos WHERE id = ?;",
+        "SELECT costo, precio_dia, proveedor FROM productos WHERE id = ?;",
         (id_producto,),
     )
     fila_p = cur_p.fetchone()
@@ -316,13 +438,19 @@ def _recalcular_ganador_producto(
     costo_actual_db = float(fila_p[0]) if fila_p[0] is not None else 0.0
     costo_ref = costo_anterior_override if costo_anterior_override is not None else costo_actual_db
     precio_actual_db = float(fila_p[1]) if fila_p[1] is not None else 0.0
+    prov_actual_db = str(fila_p[2]).strip() if fila_p[2] is not None else ""
 
     costo_ganador = _normalizar_monto(ganador["costo"])
+    prov_ganador = str(ganador["proveedor"]).strip()
     cambio_costo_real = abs(float(costo_ganador) - float(costo_ref)) > 1e-6
+    cambio_prov_real = prov_ganador != prov_actual_db
+
+    if not cambio_costo_real and not cambio_prov_real:
+        return ganador
 
     cols_prod = _columnas_productos(conn)
     sets = ["proveedor = ?", "costo = ?", "fecha_actualizacion = ?"]
-    params: List[Any] = [ganador["proveedor"], costo_ganador, fecha_act]
+    params: List[Any] = [prov_ganador, costo_ganador, fecha_act]
 
     if _tiene_columna_margen_ratio(conn):
         nuevo_margen = (
@@ -340,6 +468,9 @@ def _recalcular_ganador_producto(
     params.append(id_producto)
     conn.execute(f"UPDATE productos SET {', '.join(sets)} WHERE id = ?;", tuple(params))
     return ganador
+
+
+_recalcular_ganador_producto = sincronizar_proveedor_activo
 
 
 def _mapear_fila_producto(
@@ -593,17 +724,28 @@ def crear_producto_turso(
         )
         nuevo_id = cur.lastrowid
 
-        # Crear cotización inicial en producto_proveedores si existe la tabla y hay proveedor
+        # Crear cotización inicial en producto_proveedores marcada como principal (es_principal = 1)
         if _tiene_tabla_producto_proveedores(conn) and proveedor.strip():
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO producto_proveedores (
-                    producto_id, proveedor, costo, nota, fecha_actualizacion_costo
+            if _tiene_columna_es_principal(conn):
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO producto_proveedores (
+                        producto_id, proveedor, costo, nota, fecha_actualizacion_costo, es_principal
+                    )
+                    VALUES (?, ?, ?, NULL, ?, 1);
+                    """,
+                    (nuevo_id, proveedor.strip(), float(costo), fecha_act),
                 )
-                VALUES (?, ?, ?, NULL, ?);
-                """,
-                (nuevo_id, proveedor.strip(), float(costo), fecha_act),
-            )
+            else:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO producto_proveedores (
+                        producto_id, proveedor, costo, nota, fecha_actualizacion_costo
+                    )
+                    VALUES (?, ?, ?, NULL, ?);
+                    """,
+                    (nuevo_id, proveedor.strip(), float(costo), fecha_act),
+                )
 
         producto_creado = obtener_producto_por_id_turso(nuevo_id, conn=conn)
         if not producto_creado:
@@ -810,8 +952,9 @@ def editar_producto_turso(
                 costo=float(costo_efectivo),
                 fecha_act=fecha_act,
                 actualizar_nota=False,
+                activar=True,
             )
-            _recalcular_ganador_producto(
+            sincronizar_proveedor_activo(
                 conn,
                 id_producto=id_producto,
                 fecha_act=fecha_act,
@@ -1050,6 +1193,7 @@ def upsert_proveedor_producto_turso(
 
     actualizar_nota = "nota" in datos
     nota = datos.get("nota") if actualizar_nota else None
+    activar = bool(datos.get("activar", False))
 
     cerrar = False
     if conn is None:
@@ -1073,8 +1217,9 @@ def upsert_proveedor_producto_turso(
             fecha_act=fecha_act,
             nota=nota,
             actualizar_nota=actualizar_nota,
+            activar=activar,
         )
-        _recalcular_ganador_producto(
+        sincronizar_proveedor_activo(
             conn,
             id_producto=id_producto,
             fecha_act=fecha_act,
@@ -1213,6 +1358,7 @@ def actualizar_proveedor_producto_turso(
 
         fecha_act = _fecha_actual_utc()
         nueva_fecha_costo = fecha_act if cambio_costo else fecha_costo_actual
+        activar = bool(cambios.get("activar", False))
 
         conn.execute(
             """
@@ -1223,7 +1369,17 @@ def actualizar_proveedor_producto_turso(
             (nuevo_prov, nuevo_costo, nueva_nota, nueva_fecha_costo, supplier_id, id_producto),
         )
 
-        _recalcular_ganador_producto(
+        if activar and _tiene_columna_es_principal(conn):
+            conn.execute(
+                """
+                UPDATE producto_proveedores
+                SET es_principal = CASE WHEN id = ? THEN 1 ELSE 0 END
+                WHERE producto_id = ?;
+                """,
+                (supplier_id, id_producto),
+            )
+
+        sincronizar_proveedor_activo(
             conn,
             id_producto=id_producto,
             fecha_act=fecha_act,
@@ -1284,13 +1440,116 @@ def actualizar_proveedor_producto_turso(
                 pass
 
 
+def activar_proveedor_producto_turso(
+    id_producto: int,
+    supplier_id: int,
+    conn: Optional[Any] = None,
+    actor: str = "sistema",
+) -> Dict[str, Any]:
+    """Marca una cotización específica como única activa (es_principal = 1) y sincroniza productos."""
+    cerrar = False
+    if conn is None:
+        conn = _obtener_conexion_turso()
+        cerrar = True
+
+    try:
+        _verificar_tabla_proveedores(conn)
+        _asegurar_tabla_auditoria(conn)
+
+        anterior = obtener_producto_por_id_turso(id_producto, conn=conn)
+        if not anterior:
+            raise ProductoNoEncontrado(f"No existe ningún producto con ID {id_producto}.")
+
+        cur_sup = conn.execute(
+            "SELECT id FROM producto_proveedores WHERE id = ? AND producto_id = ?;",
+            (supplier_id, id_producto),
+        )
+        if not cur_sup.fetchone():
+            raise ProveedorProductoNoEncontrado(
+                f"No existe la cotización ID {supplier_id} para el producto ID {id_producto}."
+            )
+
+        if not _tiene_columna_es_principal(conn):
+            raise ErrorEsquemaNoPreparado(
+                "La columna 'es_principal' no existe en 'producto_proveedores'. Se requiere aplicar la migración 016."
+            )
+
+        fecha_act = _fecha_actual_utc()
+        conn.execute(
+            """
+            UPDATE producto_proveedores
+            SET es_principal = CASE WHEN id = ? THEN 1 ELSE 0 END
+            WHERE producto_id = ?;
+            """,
+            (supplier_id, id_producto),
+        )
+
+        sincronizar_proveedor_activo(
+            conn,
+            id_producto=id_producto,
+            fecha_act=fecha_act,
+            costo_anterior_override=float(anterior.get("costo", 0)),
+        )
+
+        posterior = obtener_producto_por_id_turso(id_producto, conn=conn)
+        if not posterior:
+            raise ErrorAdminCatalogo("Fallo al recuperar el producto actualizado.")
+
+        conn.execute(
+            """
+            INSERT INTO productos_auditoria (
+                producto_id, accion, valores_anteriores, valores_nuevos, fecha_utc, actor
+            )
+            VALUES (?, 'EDITAR', ?, ?, ?, ?);
+            """,
+            (
+                id_producto,
+                json.dumps(anterior, ensure_ascii=False),
+                json.dumps(posterior, ensure_ascii=False),
+                fecha_act,
+                actor,
+            ),
+        )
+
+        try:
+            conn.commit()
+        except Exception:
+            pass
+
+        return posterior
+    except (
+        ProductoNoEncontrado,
+        ProveedorProductoNoEncontrado,
+        ErrorEsquemaNoPreparado,
+    ):
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise ErrorAdminCatalogo(
+            f"Error al activar cotización ID {supplier_id} del producto ID {id_producto}: {e}"
+        ) from e
+    finally:
+        if cerrar:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 def eliminar_proveedor_producto_turso(
     id_producto: int,
     supplier_id: int,
     conn: Optional[Any] = None,
     actor: str = "sistema",
 ) -> Dict[str, Any]:
-    """Elimina una cotización de producto_proveedores y recalcula el más barato si quedan otras."""
+    """Elimina una cotización de producto_proveedores y sincroniza el activo (con fallback al más reciente)."""
     cerrar = False
     if conn is None:
         conn = _obtener_conexion_turso()
@@ -1319,8 +1578,8 @@ def eliminar_proveedor_producto_turso(
             (supplier_id, id_producto),
         )
 
-        # Recalcula ganador solo si quedan cotizaciones; si se eliminó la última conserva productos intacto
-        _recalcular_ganador_producto(
+        # Sincroniza el activo (si se eliminó el activo, promueve automáticamente al más reciente)
+        sincronizar_proveedor_activo(
             conn,
             id_producto=id_producto,
             fecha_act=fecha_act,

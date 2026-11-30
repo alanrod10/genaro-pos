@@ -884,19 +884,62 @@ function ordenarCotizacionesDemo(lista: ProductoProveedor[]): ProductoProveedor[
   });
 }
 
-function seleccionarGanadorDemo(lista: ProductoProveedor[]): ProductoProveedor | null {
-  if (!lista || lista.length === 0) return null;
-  const positivas = lista.filter((c) => Number(c.costo || 0) > 0);
-  const candidatos = positivas.length > 0 ? positivas : lista;
-  return ordenarCotizacionesDemo(candidatos)[0] || null;
+function compararFallbackRecienteDemo(a: ProductoProveedor, b: ProductoProveedor): number {
+  const ta = normalizarTsDemo(a.fecha_actualizacion_costo);
+  const tb = normalizarTsDemo(b.fecha_actualizacion_costo);
+  if (ta !== tb) return ta > tb ? -1 : 1;
+  const ca = Number(a.costo || 0);
+  const cb = Number(b.costo || 0);
+  const pa = ca > 0 ? 0 : 1;
+  const pb = cb > 0 ? 0 : 1;
+  if (pa !== pb) return pa - pb;
+  if (Math.abs(ca - cb) > 1e-6) return ca - cb;
+  return Number(a.id || 0) - Number(b.id || 0);
+}
+
+function sincronizarProveedoresActivoDemo(
+  lista: ProductoProveedor[]
+): { proveedores: ProductoProveedor[]; activo: ProductoProveedor | null } {
+  if (!lista || lista.length === 0) {
+    return { proveedores: [], activo: null };
+  }
+  const principales = lista.filter((c) => c.es_principal === true);
+  let ganador: ProductoProveedor;
+  if (principales.length === 1) {
+    ganador = principales[0];
+  } else if (principales.length > 1) {
+    ganador = [...principales].sort(compararFallbackRecienteDemo)[0];
+  } else {
+    ganador = [...lista].sort(compararFallbackRecienteDemo)[0];
+  }
+  const normalizados = ordenarCotizacionesDemo(
+    lista.map((c) => ({ ...c, es_principal: c.id === ganador.id }))
+  );
+  const activoFinal = normalizados.find((c) => c.id === ganador.id) || null;
+  return { proveedores: normalizados, activo: activoFinal };
 }
 
 function asegurarProveedoresInicialesDemo(prod: Producto): Producto {
   const tieneProvs = Array.isArray(prod.proveedores);
   const provLimpio = (prod.proveedor || "").trim();
-  const proveedores = tieneProvs
-    ? ordenarCotizacionesDemo(prod.proveedores!)
-    : provLimpio
+  let proveedores: ProductoProveedor[];
+  if (tieneProvs) {
+    const base = prod.proveedores!;
+    const hasPrincipal = base.some((s) => s.es_principal === true);
+    if (hasPrincipal || base.length === 0) {
+      proveedores = sincronizarProveedoresActivoDemo(base).proveedores;
+    } else {
+      const matchIdx = base.findIndex(
+        (s) => s.proveedor.trim().toLowerCase() === provLimpio.toLowerCase()
+      );
+      const marcados =
+        matchIdx >= 0
+          ? base.map((s, i) => ({ ...s, es_principal: i === matchIdx }))
+          : base;
+      proveedores = sincronizarProveedoresActivoDemo(marcados).proveedores;
+    }
+  } else {
+    proveedores = provLimpio
       ? [
           {
             id: prod.id_producto * 1000 + 1,
@@ -905,9 +948,11 @@ function asegurarProveedoresInicialesDemo(prod: Producto): Producto {
             costo: Number(prod.costo || 0),
             nota: null,
             fecha_actualizacion_costo: prod.fecha_costo_actualizado ?? null,
+            es_principal: true,
           },
         ]
       : [];
+  }
 
   return {
     ...prod,
@@ -1000,6 +1045,7 @@ export async function crearProductoDemo(
           costo,
           nota: null,
           fecha_actualizacion_costo: nowIso,
+          es_principal: true,
         },
       ]
     : [];
@@ -1077,6 +1123,7 @@ export async function editarProductoDemo(
   const fechaPrecio = cambioPrecioReal ? nowIso : (actual.fecha_precio_actualizado ?? null);
 
   if ((cambioCostoReal || cambioProvReal) && provFinal) {
+    proveedores = proveedores.map((s) => ({ ...s, es_principal: false }));
     const idx = proveedores.findIndex(
       (s) => s.proveedor.trim().toLowerCase() === provFinal.toLowerCase()
     );
@@ -1088,6 +1135,7 @@ export async function editarProductoDemo(
         proveedor: provFinal,
         costo: costoFinal,
         fecha_actualizacion_costo: cambioCotCosto ? nowIso : (prev.fecha_actualizacion_costo ?? null),
+        es_principal: true,
       };
     } else {
       const maxSupId = proveedores.reduce((m, s) => Math.max(m, s.id), id_producto * 1000);
@@ -1098,13 +1146,14 @@ export async function editarProductoDemo(
         costo: costoFinal,
         nota: null,
         fecha_actualizacion_costo: nowIso,
+        es_principal: true,
       });
     }
-    proveedores = ordenarCotizacionesDemo(proveedores);
-    const ganador = seleccionarGanadorDemo(proveedores);
-    if (ganador) {
-      provFinal = ganador.proveedor;
-      costoFinal = ganador.costo;
+    const sync = sincronizarProveedoresActivoDemo(proveedores);
+    proveedores = sync.proveedores;
+    if (sync.activo) {
+      provFinal = sync.activo.proveedor;
+      costoFinal = sync.activo.costo;
       if (Math.abs(costoFinal - costoAnterior) > 1e-6) {
         fechaCosto = nowIso;
       }
@@ -1167,8 +1216,12 @@ export async function agregarProveedorProductoDemo(
     datos.nota !== undefined && datos.nota !== null && String(datos.nota).trim()
       ? String(datos.nota).trim()
       : null;
+  const activar = Boolean(datos.activar);
 
   let proveedores = [...(actual.proveedores || [])];
+  if (activar) {
+    proveedores = proveedores.map((s) => ({ ...s, es_principal: false }));
+  }
   const idx = proveedores.findIndex(
     (s) => s.proveedor.trim().toLowerCase() === provLimpio.toLowerCase()
   );
@@ -1182,6 +1235,7 @@ export async function agregarProveedorProductoDemo(
       costo: costoNum,
       nota: tieneNota ? notaLimpia : (prev.nota ?? null),
       fecha_actualizacion_costo: cambioCosto ? nowIso : (prev.fecha_actualizacion_costo ?? null),
+      es_principal: activar ? true : Boolean(prev.es_principal),
     };
   } else {
     const maxSupId = proveedores.reduce((m, s) => Math.max(m, s.id), id_producto * 1000);
@@ -1192,11 +1246,13 @@ export async function agregarProveedorProductoDemo(
       costo: costoNum,
       nota: notaLimpia,
       fecha_actualizacion_costo: nowIso,
+      es_principal: activar,
     });
   }
 
-  proveedores = ordenarCotizacionesDemo(proveedores);
-  const ganador = seleccionarGanadorDemo(proveedores);
+  const sync = sincronizarProveedoresActivoDemo(proveedores);
+  proveedores = sync.proveedores;
+  const ganador = sync.activo;
   const costoAnterior = Number(actual.costo || 0);
   const nuevoProv = ganador ? ganador.proveedor : actual.proveedor;
   const nuevoCosto = ganador ? ganador.costo : actual.costo;
@@ -1275,16 +1331,23 @@ export async function actualizarProveedorProductoDemo(
         : null;
   }
 
+  const activar = Boolean(cambios.activar);
+  if (activar) {
+    proveedores = proveedores.map((s) => ({ ...s, es_principal: false }));
+  }
+
   proveedores[idx] = {
     ...prev,
     proveedor: nuevoProv,
     costo: nuevoCosto,
     nota: nuevaNota,
     fecha_actualizacion_costo: cambioCosto ? nowIso : (prev.fecha_actualizacion_costo ?? null),
+    es_principal: activar ? true : Boolean(prev.es_principal),
   };
 
-  proveedores = ordenarCotizacionesDemo(proveedores);
-  const ganador = seleccionarGanadorDemo(proveedores);
+  const sync = sincronizarProveedoresActivoDemo(proveedores);
+  proveedores = sync.proveedores;
+  const ganador = sync.activo;
   const costoAnterior = Number(actual.costo || 0);
   const ganadorProv = ganador ? ganador.proveedor : actual.proveedor;
   const ganadorCosto = ganador ? ganador.costo : actual.costo;
@@ -1299,6 +1362,49 @@ export async function actualizarProveedorProductoDemo(
     margen_porcentaje: margen,
     fecha_costo_actualizado: cambioCostoProd ? nowIso : (actual.fecha_costo_actualizado ?? null),
     proveedores,
+  };
+
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_CATALOGO_DEMO, "readwrite");
+    const store = tx.objectStore(STORE_CATALOGO_DEMO);
+    const req = store.put(actualizado);
+    req.onsuccess = () => resolve(actualizado);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function activarProveedorProductoDemo(
+  id_producto: number,
+  supplierId: number
+): Promise<Producto> {
+  const db = await openDB();
+  const productos = await listarProductosDemo(false);
+  const actual = productos.find((p) => p.id_producto === id_producto);
+  if (!actual) {
+    throw new Error(`No se encontró el producto con ID ${id_producto}.`);
+  }
+
+  const prevProvs = [...(actual.proveedores || [])];
+  if (!prevProvs.some((s) => s.id === supplierId)) {
+    throw new Error(`No existe la cotización ID ${supplierId} para el producto ID ${id_producto}.`);
+  }
+
+  const marcados = prevProvs.map((s) => ({ ...s, es_principal: s.id === supplierId }));
+  const sync = sincronizarProveedoresActivoDemo(marcados);
+  const ganador = sync.activo!;
+  const nowIso = new Date().toISOString();
+  const costoAnterior = Number(actual.costo || 0);
+  const cambioCostoProd = Math.abs(ganador.costo - costoAnterior) > 1e-6;
+  const precio = Number(actual.precio_venta ?? actual.precio_dia ?? 0);
+  const margen = ganador.costo > 0 ? parseFloat(((precio - ganador.costo) / ganador.costo).toFixed(4)) : 0.0;
+
+  const actualizado: Producto = {
+    ...actual,
+    proveedor: ganador.proveedor,
+    costo: ganador.costo,
+    margen_porcentaje: margen,
+    fecha_costo_actualizado: cambioCostoProd ? nowIso : (actual.fecha_costo_actualizado ?? null),
+    proveedores: sync.proveedores,
   };
 
   return new Promise((resolve, reject) => {
@@ -1326,7 +1432,8 @@ export async function eliminarProveedorProductoDemo(
     throw new Error(`No existe la cotización ID ${supplierId} para el producto ID ${id_producto}.`);
   }
 
-  const restantes = ordenarCotizacionesDemo(prevProvs.filter((s) => s.id !== supplierId));
+  const sync = sincronizarProveedoresActivoDemo(prevProvs.filter((s) => s.id !== supplierId));
+  const restantes = sync.proveedores;
   const nowIso = new Date().toISOString();
 
   let actualizado: Producto;
@@ -1336,7 +1443,7 @@ export async function eliminarProveedorProductoDemo(
       proveedores: [],
     };
   } else {
-    const ganador = seleccionarGanadorDemo(restantes)!;
+    const ganador = sync.activo!;
     const costoAnterior = Number(actual.costo || 0);
     const cambioCostoProd = Math.abs(ganador.costo - costoAnterior) > 1e-6;
     const precio = Number(actual.precio_venta ?? actual.precio_dia ?? 0);

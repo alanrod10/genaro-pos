@@ -15,11 +15,11 @@ from db.catalog import _obtener_conexion_turso
 from db.admin_catalog import (
     _asegurar_tabla_auditoria,
     _columnas_productos,
-    _recalcular_ganador_producto,
     _tiene_tabla_producto_proveedores,
     _upsert_cotizacion_interna,
     _verificar_tabla_auditoria,
     crear_producto_turso,
+    sincronizar_proveedor_activo,
 )
 from db.readiness import ErrorEsquemaNoPreparado
 
@@ -247,8 +247,9 @@ def actualizar_precios_lote_preventista_turso(
                         costo=nuevo_costo,
                         fecha_act=fecha_utc,
                         actualizar_nota=False,
+                        activar=True,
                     )
-                    _recalcular_ganador_producto(
+                    sincronizar_proveedor_activo(
                         conn,
                         id_producto=p_id,
                         fecha_act=fecha_utc,

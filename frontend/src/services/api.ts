@@ -40,6 +40,7 @@ import {
 import {
   agregarProveedorProductoDemo,
   actualizarProveedorProductoDemo,
+  activarProveedorProductoDemo,
   eliminarProveedorProductoDemo,
   cambiarEstadoProductoDemo,
   crearProductoDemo,
@@ -121,6 +122,10 @@ export interface IApiClient {
     idProducto: number,
     supplierId: number,
     cambios: ProductoProveedorUpdateInput
+  ): Promise<ApiResponse<Producto>>;
+  activarProveedorProducto(
+    idProducto: number,
+    supplierId: number
   ): Promise<ApiResponse<Producto>>;
   eliminarProveedorProducto(
     idProducto: number,
@@ -517,6 +522,19 @@ export class MockApiClient implements IApiClient {
       return { status: 200, data: actualizado };
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Error al actualizar preventista";
+      return { status: 400, error: msg };
+    }
+  }
+
+  async activarProveedorProducto(
+    idProducto: number,
+    supplierId: number
+  ): Promise<ApiResponse<Producto>> {
+    try {
+      const actualizado = await activarProveedorProductoDemo(idProducto, supplierId);
+      return { status: 200, data: actualizado };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Error al activar preventista";
       return { status: 400, error: msg };
     }
   }
@@ -1737,6 +1755,7 @@ export class RealApiClient implements IApiClient {
             String(pp.fecha_actualizacion_costo).trim()
               ? String(pp.fecha_actualizacion_costo).trim()
               : null,
+          es_principal: Boolean(pp.es_principal),
         }))
       : [];
 
@@ -1942,6 +1961,36 @@ export class RealApiClient implements IApiClient {
         return {
           status: resp.status,
           error: errorData.detail || `Error HTTP ${resp.status} al actualizar preventista.`,
+        };
+      }
+      const raw: any = await resp.json();
+      return { status: resp.status, data: this.normalizarProductoApi(raw) };
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Error de red";
+      return { status: 0, error: `Error de conexión: ${message}` };
+    }
+  }
+
+  async activarProveedorProducto(
+    idProducto: number,
+    supplierId: number
+  ): Promise<ApiResponse<Producto>> {
+    try {
+      const cleanBase = this.getCleanBaseUrl();
+      const resp = await this.fetchWithAuth(
+        `${cleanBase}/api/catalog/${idProducto}/suppliers/${supplierId}/activate`,
+        {
+          method: "POST",
+          headers: {
+            Accept: "application/json",
+          },
+        }
+      );
+      if (!resp.ok) {
+        const errorData = await resp.json().catch(() => ({}));
+        return {
+          status: resp.status,
+          error: errorData.detail || `Error HTTP ${resp.status} al activar preventista.`,
         };
       }
       const raw: any = await resp.json();

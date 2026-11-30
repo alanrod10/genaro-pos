@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, Set
 
 logger = logging.getLogger(__name__)
 
-MIGRACIONES_REQUERIDAS: List[int] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+MIGRACIONES_REQUERIDAS: List[int] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
 
 TABLAS_REQUERIDAS: List[str] = [
     "productos",
@@ -128,6 +128,22 @@ ESTRUCTURAS_POR_MIGRACION: Dict[int, Dict[str, Any]] = {
                 {
                     "nombre": "idx_producto_proveedores_producto",
                     "columnas": ["producto_id"],
+                    "unique": False,
+                    "partial": False,
+                }
+            ],
+        },
+    },
+    16: {
+        "tablas": [],
+        "columnas": {
+            "producto_proveedores": ["es_principal"],
+        },
+        "indices": {
+            "producto_proveedores": [
+                {
+                    "nombre": "idx_producto_proveedores_principal",
+                    "columnas": ["producto_id", "es_principal"],
                     "unique": False,
                     "partial": False,
                 }
@@ -564,6 +580,13 @@ def comprobar_preparacion_esquema(conn: Optional[Any] = None) -> Dict[str, Any]:
                     "Las columnas de trazabilidad de fechas existen en 'productos' pero la versión 15 no está registrada en _schema_migrations."
                 )
 
+        if "producto_proveedores" in tablas_existentes and 16 not in versiones_set:
+            cols_pp = _obtener_cols("producto_proveedores")
+            if "es_principal" in cols_pp:
+                inconsistencias.append(
+                    "La columna 'es_principal' existe en 'producto_proveedores' pero la versión 16 no está registrada en _schema_migrations."
+                )
+
         # Clasificación del estado global
         if inconsistencias:
             status = "ESQUEMA_INCONSISTENTE"
@@ -589,7 +612,7 @@ def comprobar_preparacion_esquema(conn: Optional[Any] = None) -> Dict[str, Any]:
             listo = True
             mensaje = (
                 "El esquema de base de datos está 100% preparado y verificado "
-                "con las migraciones 001–015 (incluyendo 001–010 y 011–015)."
+                "con las migraciones 001–016 (incluyendo 001–010 y 011–016)."
             )
 
         return {

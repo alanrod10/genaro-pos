@@ -13,13 +13,13 @@ import { resetDBInstance } from "../src/services/db";
 
 const MS_DAY = 86_400_000;
 
-describe("ProductAdmin — Comparador Multi-Preventista, Badge +N, Búsqueda Alternativa y Alerta 60 días", () => {
+describe("ProductAdmin — Comparador Multi-Preventista (Opción A), Badges Activo/Más barato, Botón Usar y Alerta 60 días", () => {
   beforeEach(() => {
     resetDBInstance();
     activarModoDemo();
   });
 
-  it("1. Renderiza badge +N cuando hay múltiples preventistas, filtra por proveedor alternativo y valida alerta > 60d (no 59d ni null)", async () => {
+  it("1. Renderiza badge +N, filtra por proveedor alternativo, valida alerta > 60d y diferencia badges Activo vs Más barato", async () => {
     const now = Date.now();
     const hace61Dias = new Date(now - 61 * MS_DAY).toISOString();
     const hace59Dias = new Date(now - 59 * MS_DAY).toISOString();
@@ -31,15 +31,16 @@ describe("ProductAdmin — Comparador Multi-Preventista, Badge +N, Búsqueda Alt
     expect(evaluarAntiguedadFecha(null, now).supera60Dias).toBe(false);
     expect(evaluarAntiguedadFecha(null, now).etiqueta).toBe("Sin registro");
 
+    // En Opción A: Vinería Tonel ($1200) es el Activo (es_principal=true), mientras Yaguar ($1050) es Más barato (informativo)
     const productosMock: Producto[] = [
       {
         id_producto: 101,
         nombre: "Speed 473cc",
         categoria: "Bebidas e Infusiones",
-        proveedor: "Yaguar",
+        proveedor: "Vinería Tonel",
         unidad: "Unidad",
-        costo: 1050,
-        margen_porcentaje: 0.7143,
+        costo: 1200,
+        margen_porcentaje: 0.5,
         precio_venta: 1800,
         precio_dia: 1800,
         activo: true,
@@ -52,14 +53,16 @@ describe("ProductAdmin — Comparador Multi-Preventista, Badge +N, Búsqueda Alt
             proveedor: "Yaguar",
             costo: 1050,
             nota: "Pack x6",
-            fecha_actualizacion_costo: hace61Dias,
+            fecha_actualizacion_costo: hace59Dias,
+            es_principal: false,
           },
           {
             id: 2,
             proveedor: "Vinería Tonel",
             costo: 1200,
             nota: "Promo",
-            fecha_actualizacion_costo: hace59Dias,
+            fecha_actualizacion_costo: hace61Dias,
+            es_principal: true,
           },
         ],
       },
@@ -84,6 +87,7 @@ describe("ProductAdmin — Comparador Multi-Preventista, Badge +N, Búsqueda Alt
             costo: 500,
             nota: null,
             fecha_actualizacion_costo: null,
+            es_principal: true,
           },
         ],
       },
@@ -120,9 +124,9 @@ describe("ProductAdmin — Comparador Multi-Preventista, Badge +N, Búsqueda Alt
     expect(costoDate102.className).not.toContain("text-amber-600");
     expect(costoDate102.textContent).not.toContain("⚠");
 
-    // Búsqueda por proveedor ALTERNATIVO ("Tonel") encuentra Speed 473cc (cuyo principal es Yaguar)
+    // Búsqueda por proveedor ALTERNATIVO ("Yaguar") encuentra Speed 473cc (cuyo activo es Vinería Tonel)
     const searchInput = screen.getByTestId("admin-search-input");
-    await userEvent.type(searchInput, "Tonel");
+    await userEvent.type(searchInput, "Yaguar");
     expect(screen.getByTestId("admin-row-101")).toBeInTheDocument();
     expect(screen.queryByTestId("admin-row-102")).not.toBeInTheDocument();
 
@@ -130,12 +134,23 @@ describe("ProductAdmin — Comparador Multi-Preventista, Badge +N, Búsqueda Alt
     await userEvent.click(badgeExtra);
     expect(screen.getByTestId("product-modal")).toBeInTheDocument();
     expect(screen.getByTestId("supplier-comparator-section")).toBeInTheDocument();
+    expect(screen.getByTestId("supplier-comparator-subtitle")).toHaveTextContent(
+      "Ordenado de menor a mayor costo. Elegí manualmente el proveedor activo; si no elegís ninguno, se usa el más reciente."
+    );
     expect(screen.getByTestId("multi-supplier-sync-notice")).toBeInTheDocument();
-    expect(screen.getByTestId("badge-cheapest-1")).toHaveTextContent("Más barato (Activo)");
+
+    // Badges separados: id=1 (Yaguar $1050) es "Más barato" (NO activo) y tiene botón "Usar";
+    // id=2 (Vinería Tonel $1200) es "Activo" (NO más barato) y NO muestra botón "Usar"
+    expect(screen.getByTestId("badge-cheapest-1")).toHaveTextContent("Más barato");
+    expect(screen.queryByTestId("badge-active-1")).not.toBeInTheDocument();
+    expect(screen.getByTestId("btn-activate-supplier-1")).toHaveTextContent("Usar");
+
+    expect(screen.getByTestId("badge-active-2")).toHaveTextContent("Activo");
     expect(screen.queryByTestId("badge-cheapest-2")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("btn-activate-supplier-2")).not.toBeInTheDocument();
   });
 
-  it("2. Permite alta, edición inline y eliminación en el Comparador de Preventistas dentro del modal con margen en vivo y 0 warnings act", async () => {
+  it("2. Opción A en modal: checkbox destildado por defecto, botón Usar en 1 clic, ambos badges si coinciden y 0 warnings act", async () => {
     let estadoProducto: Producto = {
       id_producto: 201,
       nombre: "Cerveza Quilmes 473cc",
@@ -157,6 +172,7 @@ describe("ProductAdmin — Comparador Multi-Preventista, Badge +N, Búsqueda Alt
           costo: 1500,
           nota: null,
           fecha_actualizacion_costo: "2026-11-30T10:00:00.000Z",
+          es_principal: true,
         },
       ],
     };
@@ -164,40 +180,70 @@ describe("ProductAdmin — Comparador Multi-Preventista, Badge +N, Búsqueda Alt
     const mockApi = {
       isDemo: () => false,
       agregarProveedorProducto: vi.fn(async (_id, datos) => {
-        estadoProducto = {
-          ...estadoProducto,
+        const activar = Boolean(datos.activar);
+        const base = estadoProducto.proveedores!.map((s) => ({
+          ...s,
+          es_principal: activar ? false : s.es_principal,
+        }));
+        const nueva = {
+          id: 11,
           proveedor: datos.proveedor,
           costo: datos.costo,
-          proveedores: [
-            {
-              id: 11,
-              proveedor: datos.proveedor,
-              costo: datos.costo,
-              nota: datos.nota ?? null,
-              fecha_actualizacion_costo: "2026-11-30T12:00:00.000Z",
-            },
-            ...estadoProducto.proveedores!,
-          ],
+          nota: datos.nota ?? null,
+          fecha_actualizacion_costo: "2026-11-30T12:00:00.000Z",
+          es_principal: activar,
+        };
+        const lista = [...base, nueva].sort((a, b) => a.costo - b.costo);
+        const activo = lista.find((s) => s.es_principal) || lista[0];
+        estadoProducto = {
+          ...estadoProducto,
+          proveedor: activo.proveedor,
+          costo: activo.costo,
+          proveedores: lista,
+        };
+        return { status: 200, data: estadoProducto };
+      }),
+      activarProveedorProducto: vi.fn(async (_id, supId) => {
+        const lista = estadoProducto.proveedores!.map((s) => ({
+          ...s,
+          es_principal: s.id === supId,
+        }));
+        const activo = lista.find((s) => s.es_principal)!;
+        estadoProducto = {
+          ...estadoProducto,
+          proveedor: activo.proveedor,
+          costo: activo.costo,
+          proveedores: lista,
         };
         return { status: 200, data: estadoProducto };
       }),
       actualizarProveedorProducto: vi.fn(async (_id, supId, cambios) => {
-        const nuevos = estadoProducto.proveedores!.map((s) =>
-          s.id === supId
-            ? { ...s, costo: cambios.costo ?? s.costo, nota: cambios.nota ?? null }
-            : s
-        );
+        const activar = Boolean(cambios.activar);
+        const nuevos = estadoProducto.proveedores!.map((s) => {
+          if (s.id === supId) {
+            return {
+              ...s,
+              costo: cambios.costo ?? s.costo,
+              nota: cambios.nota ?? null,
+              es_principal: activar ? true : s.es_principal,
+            };
+          }
+          return { ...s, es_principal: activar ? false : s.es_principal };
+        });
         nuevos.sort((a, b) => a.costo - b.costo);
+        const activo = nuevos.find((s) => s.es_principal) || nuevos[0];
         estadoProducto = {
           ...estadoProducto,
-          proveedor: nuevos[0].proveedor,
-          costo: nuevos[0].costo,
+          proveedor: activo.proveedor,
+          costo: activo.costo,
           proveedores: nuevos,
         };
         return { status: 200, data: estadoProducto };
       }),
       eliminarProveedorProducto: vi.fn(async (_id, supId) => {
-        const restantes = estadoProducto.proveedores!.filter((s) => s.id !== supId);
+        const restantes = estadoProducto.proveedores!
+          .filter((s) => s.id !== supId)
+          .map((s, idx) => ({ ...s, es_principal: idx === 0 }));
         estadoProducto = {
           ...estadoProducto,
           proveedor: restantes[0].proveedor,
@@ -225,50 +271,74 @@ describe("ProductAdmin — Comparador Multi-Preventista, Badge +N, Búsqueda Alt
     await userEvent.click(screen.getByTestId("btn-edit-201"));
     expect(screen.getByTestId("supplier-comparator-section")).toBeInTheDocument();
 
-    // Verificar margen inicial de Tonel: (2100 - 1500) / 1500 = +40%
-    expect(screen.getByTestId("supplier-margin-10")).toHaveTextContent("+40%");
+    // Checkbox "Activar como actual" en la fila rápida DEBE estar destildado por defecto
+    const chkNewActivar = screen.getByTestId("checkbox-new-supplier-activar") as HTMLInputElement;
+    expect(chkNewActivar.checked).toBe(false);
 
-    // 1. Alta rápida de segundo preventista más barato (Yaguar $1200, nota "Solo efectivo")
+    // 1. Alta rápida de proveedor más barato (Yaguar $1200) SIN tildar "Activar como actual"
     await userEvent.type(screen.getByTestId("input-new-supplier-name"), "Yaguar");
     await userEvent.type(screen.getByTestId("input-new-supplier-costo"), "1200");
     await userEvent.type(screen.getByTestId("input-new-supplier-nota"), "Solo efectivo");
     await userEvent.click(screen.getByTestId("btn-add-supplier"));
 
     await waitFor(() => {
-      expect(screen.getByTestId("badge-cheapest-11")).toHaveTextContent("Más barato (Activo)");
+      expect(screen.getByTestId("supplier-row-11")).toBeInTheDocument();
     });
-    expect(screen.getByTestId("multi-supplier-sync-notice")).toBeInTheDocument();
-    // Margen en vivo de Yaguar: (2100 - 1200) / 1200 = +75%
+    expect(mockApi.agregarProveedorProducto).toHaveBeenCalledWith(201, {
+      proveedor: "Yaguar",
+      costo: 1200,
+      nota: "Solo efectivo",
+      activar: false,
+    });
+    // Tonel (#10) sigue siendo Activo; Yaguar (#11) es Más barato pero NO Activo
+    expect(screen.getByTestId("badge-active-10")).toHaveTextContent("Activo");
+    expect(screen.getByTestId("badge-cheapest-11")).toHaveTextContent("Más barato");
+    expect(screen.queryByTestId("badge-active-11")).not.toBeInTheDocument();
+    expect((screen.getByTestId("input-prod-proveedor") as HTMLInputElement).value).toBe("Vinería Tonel");
+
+    // Margen en vivo de Yaguar al cambiar precio en el formulario
     expect(screen.getByTestId("supplier-margin-11")).toHaveTextContent("+75%");
-    // Al cambiar precio en el formulario a 2400, el margen se recalcula en vivo: (2400 - 1200)/1200 = +100%
     fireEvent.change(screen.getByTestId("input-prod-precio"), { target: { value: "2400" } });
     expect(screen.getByTestId("supplier-margin-11")).toHaveTextContent("+100%");
 
-    // 2. Edición inline de Yaguar (subir costo a 1600 y cambiar nota) -> Tonel ($1500) vuelve a ser el más barato
-    await userEvent.click(screen.getByTestId("btn-edit-supplier-11"));
-    const editCosto = screen.getByTestId("input-edit-supplier-costo-11");
-    const editNota = screen.getByTestId("input-edit-supplier-nota-11");
-    await userEvent.clear(editCosto);
-    await userEvent.type(editCosto, "1600");
-    await userEvent.clear(editNota);
-    await userEvent.type(editNota, "Promo fin de mes");
-    await userEvent.click(screen.getByTestId("btn-save-supplier-11"));
+    // 2. Activación en 1 clic con el botón "Usar" sobre Yaguar (#11) -> ahora #11 tiene AMBOS badges (Activo y Más barato)
+    await userEvent.click(screen.getByTestId("btn-activate-supplier-11"));
+    await waitFor(() => {
+      expect(screen.getByTestId("badge-active-11")).toHaveTextContent("Activo");
+    });
+    expect(mockApi.activarProveedorProducto).toHaveBeenCalledWith(201, 11);
+    expect(screen.getByTestId("badge-cheapest-11")).toHaveTextContent("Más barato");
+    expect(screen.queryByTestId("badge-active-10")).not.toBeInTheDocument();
+    expect((screen.getByTestId("input-prod-proveedor") as HTMLInputElement).value).toBe("Yaguar");
+    expect((screen.getByTestId("input-prod-costo") as HTMLInputElement).value).toBe("1200");
+
+    // 3. Edición inline de fila NO activa (Tonel #10): checkbox "Activar como actual" destildado por defecto
+    await userEvent.click(screen.getByTestId("btn-edit-supplier-10"));
+    const chkEditActivar = screen.getByTestId("checkbox-edit-supplier-activar-10") as HTMLInputElement;
+    expect(chkEditActivar.checked).toBe(false);
+    await userEvent.click(chkEditActivar);
+    expect(chkEditActivar.checked).toBe(true);
+    await userEvent.click(screen.getByTestId("btn-save-supplier-10"));
 
     await waitFor(() => {
-      expect(screen.getByTestId("badge-cheapest-10")).toHaveTextContent("Más barato (Activo)");
+      expect(screen.getByTestId("badge-active-10")).toHaveTextContent("Activo");
     });
-    expect(screen.getByTestId("supplier-row-11")).toHaveTextContent("Promo fin de mes");
+    expect(mockApi.actualizarProveedorProducto).toHaveBeenCalledWith(201, 10, {
+      costo: 1500,
+      nota: null,
+      activar: true,
+    });
 
-    // 3. Eliminar cotización #11 -> queda solo Tonel
+    // 4. Eliminar cotización #11 -> queda solo Tonel
     await userEvent.click(screen.getByTestId("btn-delete-supplier-11"));
     await waitFor(() => {
       expect(screen.queryByTestId("supplier-row-11")).not.toBeInTheDocument();
     });
     expect(screen.getByTestId("supplier-row-10")).toBeInTheDocument();
-    expect(onRefresh).toHaveBeenCalledTimes(3);
+    expect(onRefresh).toHaveBeenCalledTimes(4);
   });
 
-  it("3. RealApiClient normaliza URLs sin barras sobrantes en agregar/actualizar/eliminar proveedor", async () => {
+  it("3. RealApiClient normaliza URLs sin barras sobrantes en agregar/actualizar/activar/eliminar proveedor", async () => {
     const fetchMock = vi.fn(async () =>
       new Response(
         JSON.stringify({
@@ -281,7 +351,16 @@ describe("ProductAdmin — Comparador Multi-Preventista, Badge +N, Búsqueda Alt
           precio_venta: 1500,
           activo: true,
           fecha_act: "2026-11-30",
-          proveedores: [],
+          proveedores: [
+            {
+              id: 9,
+              proveedor: "Yaguar",
+              costo: 1000,
+              nota: "Promo",
+              fecha_actualizacion_costo: "2026-11-30T10:00:00Z",
+              es_principal: true,
+            },
+          ],
         }),
         { status: 200, headers: { "Content-Type": "application/json" } }
       )
@@ -292,9 +371,17 @@ describe("ProductAdmin — Comparador Multi-Preventista, Badge +N, Búsqueda Alt
       const client = new RealApiClient("https://api.genaropos.test///");
       client.setAuthToken("fake-token");
 
-      await client.agregarProveedorProducto(5, { proveedor: "Yaguar", costo: 1000, nota: "Promo" });
-      await client.actualizarProveedorProducto(5, 9, { costo: 950 });
+      await client.agregarProveedorProducto(5, {
+        proveedor: "Yaguar",
+        costo: 1000,
+        nota: "Promo",
+        activar: false,
+      });
+      await client.actualizarProveedorProducto(5, 9, { costo: 950, activar: true });
+      const actRes = await client.activarProveedorProducto(5, 9);
       await client.eliminarProveedorProducto(5, 9);
+
+      expect(actRes.data?.proveedores?.[0]?.es_principal).toBe(true);
 
       expect(fetchMock).toHaveBeenNthCalledWith(
         1,
@@ -308,6 +395,11 @@ describe("ProductAdmin — Comparador Multi-Preventista, Badge +N, Búsqueda Alt
       );
       expect(fetchMock).toHaveBeenNthCalledWith(
         3,
+        "https://api.genaropos.test/api/catalog/5/suppliers/9/activate",
+        expect.objectContaining({ method: "POST" })
+      );
+      expect(fetchMock).toHaveBeenNthCalledWith(
+        4,
         "https://api.genaropos.test/api/catalog/5/suppliers/9",
         expect.objectContaining({ method: "DELETE" })
       );

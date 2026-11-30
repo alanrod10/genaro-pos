@@ -24,6 +24,7 @@ import {
   listarProveedoresProducto,
   upsertProveedorProducto,
   actualizarProveedorProductoWorker,
+  activarProveedorProductoWorker,
   eliminarProveedorProductoWorker,
   registrarVentaIdempotente,
   listarVentas,
@@ -408,6 +409,17 @@ export async function handleRequest(request, env, dbClient, scramServer) {
       const body = await request.json();
       const res = await crearProducto(dbClient, { ...body, usuario: currentUser });
       return jsonResponse(res, 201);
+    }
+
+    // 06c. POST /api/catalog/:id/suppliers/:supplier_id/activate (Admin)
+    const matchCatalogSupplierActivate = path.match(/^\/api\/catalog\/([^/]+)\/suppliers\/([^/]+)\/activate\/?$/);
+    if (method === "POST" && matchCatalogSupplierActivate) {
+      const authErr = requireRole(["admin"], "activar el preventista principal de un producto");
+      if (authErr) return authErr;
+      const id = matchCatalogSupplierActivate[1];
+      const supplierId = matchCatalogSupplierActivate[2];
+      const res = await activarProveedorProductoWorker(dbClient, id, supplierId, currentUser);
+      return jsonResponse(res);
     }
 
     // 06b. PATCH / DELETE /api/catalog/:id/suppliers/:supplier_id (Admin)
