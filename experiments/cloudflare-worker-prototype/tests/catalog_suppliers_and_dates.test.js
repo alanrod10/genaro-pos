@@ -207,3 +207,202 @@ test("Worker Paridad Opción A: Manual por defecto, /activate 1 clic, fallback m
   });
   assert.equal(Number(remPp.rows[0].cnt), 0);
 });
+
+test("Worker Paridad Mig 017: Costo Normal vs Costo Promo (decimales, validaciones, quitar promo, legacy y congelamiento ticket_items)", async () => {
+  const dbClient = createClient({ url: ":memory:" });
+  await inicializarEsquemaCompleto(dbClient);
+  await poblarDatosPrueba(dbClient);
+
+  const jwtSecret = crypto.randomBytes(32);
+  const serverSecret = crypto.randomBytes(32);
+  const env = { JWT_SECRET: jwtSecret, SCRAM_SERVER_SECRET: serverSecret };
+  const scramServer = new ScramServer(new Map(), serverSecret);
+  const adminToken = generarJwt("alan", "admin", jwtSecret, 3600);
+
+  const dispatch = async (method, path, body = null) => {
+    const init = {
+      method,
+      headers: new Headers({
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminToken}`,
+      }),
+    };
+    if (body !== null) {
+      init.body = JSON.stringify(body);
+    }
+    const req = new Request(`http://127.0.0.1:8787${path}`, init);
+    const resp = await handleRequest(req, env, dbClient, scramServer);
+    const data = await resp.json().catch(() => ({}));
+    return { status: resp.status, data };
+  };
+
+  // 1. Alta con costo_normal + costo_promo con 2 decimales
+  const resCreate = await dispatch("POST", "/api/catalog", {
+    nombre: "Coca Cola 1.5L Promo Worker",
+    categoria: "Bebidas e Infusiones",
+    proveedor: "Coca-Cola",
+    unidad: "Unidad",
+    costo_normal: 1471.28,
+    costo_promo: 1103.46,
+    precio_venta: 2000,
+  });
+  assert.equal(resCreate.status, 201);
+  const pid = resCreate.data.id_producto;
+  assert.equal(resCreate.data.costo_normal, 1471.28);
+  assert.equal(resCreate.data.costo_promo, 1103.46);
+  assert.equal(resCreate.data.costo, 1103.46);
+  assert.equal(resCreate.data.proveedores[0].costo_normal, 1471.28);
+  assert.equal(resCreate.data.proveedores[0].costo_promo, 1103.46);
+  assert.equal(resCreate.data.proveedores[0].costo, 1103.46);
+
+  // 2. Validaciones estrictas (promo >= normal o <= 0 -> 400)
+  assert.equal(
+    (
+      await dispatch("POST", "/api/catalog", {
+        nombre: "Prod Inv Eq",
+        categoria: "Otros",
+        proveedor: "General",
+        unidad: "Unidad",
+        costo_normal: 1000,
+        costo_promo: 1000,
+        precio_venta: 1500,
+      })
+    ).status,
+    400
+  );
+  assert.equal(
+    (await dispatch("PATCH", `/api/catalog/${pid}`, { costo_normal: 1000, costo_promo: 1200 })).status,
+    400
+  );
+  assert.equal(
+    (await dispatch("PATCH", `/api/catalog/${pid}`, { costo_normal: 1000, costo_promo: 0 })).status,
+    400
+  );
+  assert.equal(
+    (
+      await dispatch("POST", `/api/catalog/${pid}/suppliers`, {
+        proveedor: "Yaguar",
+        costo_normal: 1400,
+        costo_promo: 1500,
+      })
+    ).status,
+    400
+  );
+
+  // 3. Registrar venta #1 con promo activa -> ticket_items congela costo_promo (1103.46)
+  const v1 = await dispatch("POST", "/api/sales", {
+    ticket: {
+      ticket_id: "T-WK-PROMO-001",
+      fecha: "2026-12-01 12:00:00",
+      total_venta: 2000,
+      monto_efectivo: 2000,
+      monto_transf: 0,
+      metodo_pago: "EFECTIVO",
+    },
+    items: [
+      {
+        producto: "Coca Cola 1.5L Promo Worker",
+        cantidad: 1,
+        unidad: "Unidad",
+        precio_unit: 2000,
+        subtotal: 2000,
+      },
+    ],
+  });
+  assert.equal(v1.status, 201);
+  const c1Rs = await dbClient.execute({
+    sql: "SELECT costo_unitario FROM ticket_items WHERE ticket_id = 'T-WK-PROMO-001';",
+  });
+  assert.equal(Number(c1Rs.rows[0].costo_unitario), 1103.46);
+
+  // 4. Quitar promo (costo_promo: null) -> productos.costo vuelve a costo_normal y actualiza fecha_costo_actualizado
+  const baseDate = "2026-08-01T10:00:00.000Z";
+  await dbClient.execute({
+    sql: "UPDATE productos SET fecha_costo_actualizado = ? WHERE id = ?;",
+    args: [baseDate, pid],
+  });
+  await dbClient.execute({
+    sql: "UPDATE producto_proveedores SET fecha_actualizacion_costo = ? WHERE producto_id = ?;",
+    args: [baseDate, pid],
+  });
+
+  const resClear = await dispatch("PATCH", `/api/catalog/${pid}`, {
+    costo_normal: 1471.28,
+    costo_promo: null,
+  });
+  assert.equal(resClear.status, 200);
+  assert.equal(resClear.data.costo_normal, 1471.28);
+  assert.equal(resClear.data.costo_promo, null);
+  assert.equal(resClear.data.costo, 1471.28);
+  assert.notEqual(resClear.data.fecha_costo_actualizado, baseDate);
+  assert.equal(resClear.data.proveedores[0].costo_promo, null);
+  assert.equal(resClear.data.proveedores[0].costo, 1471.28);
+  assert.notEqual(resClear.data.proveedores[0].fecha_actualizacion_costo, baseDate);
+
+  // 5. Registrar venta #2 tras quitar promo -> congela costo_normal (1471.28), venta #1 intacta (1103.46)
+  const v2 = await dispatch("POST", "/api/sales", {
+    ticket: {
+      ticket_id: "T-WK-NORMAL-002",
+      fecha: "2026-12-02 12:00:00",
+      total_venta: 2000,
+      monto_efectivo: 2000,
+      monto_transf: 0,
+      metodo_pago: "EFECTIVO",
+    },
+    items: [
+      {
+        producto: "Coca Cola 1.5L Promo Worker",
+        cantidad: 1,
+        unidad: "Unidad",
+        precio_unit: 2000,
+        subtotal: 2000,
+      },
+    ],
+  });
+  assert.equal(v2.status, 201);
+  const c2Rs = await dbClient.execute({
+    sql: "SELECT costo_unitario FROM ticket_items WHERE ticket_id = 'T-WK-NORMAL-002';",
+  });
+  const c1AfterRs = await dbClient.execute({
+    sql: "SELECT costo_unitario FROM ticket_items WHERE ticket_id = 'T-WK-PROMO-001';",
+  });
+  assert.equal(Number(c2Rs.rows[0].costo_unitario), 1471.28);
+  assert.equal(Number(c1AfterRs.rows[0].costo_unitario), 1103.46);
+
+  // 6. Retrocompatibilidad legacy ({ costo } sin costo_normal)
+  const resLegacy = await dispatch("POST", "/api/catalog", {
+    nombre: "Alfajor Legacy Worker",
+    categoria: "Galletitas y Alfajores",
+    proveedor: "Distribuidora",
+    unidad: "Unidad",
+    costo: 850,
+    precio_venta: 1300,
+  });
+  assert.equal(resLegacy.status, 201);
+  assert.equal(resLegacy.data.costo, 850);
+  assert.equal(resLegacy.data.costo_normal, 850);
+  assert.equal(resLegacy.data.costo_promo, null);
+
+  // 7. Preventista con promo + activación propaga costo_normal, costo_promo y costo
+  const resSupPromo = await dispatch("POST", `/api/catalog/${pid}/suppliers`, {
+    proveedor: "Yaguar",
+    costo_normal: 1450,
+    costo_promo: 1150.5,
+    nota: "Promo mes",
+    activar: false,
+  });
+  assert.equal(resSupPromo.status, 200);
+  assert.equal(resSupPromo.data.proveedor, "Coca-Cola");
+  assert.equal(resSupPromo.data.costo, 1471.28);
+  const yaguar = resSupPromo.data.proveedores.find((s) => s.proveedor === "Yaguar");
+  assert.equal(yaguar.costo_normal, 1450);
+  assert.equal(yaguar.costo_promo, 1150.5);
+  assert.equal(yaguar.costo, 1150.5);
+
+  const resAct = await dispatch("POST", `/api/catalog/${pid}/suppliers/${yaguar.id}/activate`);
+  assert.equal(resAct.status, 200);
+  assert.equal(resAct.data.proveedor, "Yaguar");
+  assert.equal(resAct.data.costo_normal, 1450);
+  assert.equal(resAct.data.costo_promo, 1150.5);
+  assert.equal(resAct.data.costo, 1150.5);
+});

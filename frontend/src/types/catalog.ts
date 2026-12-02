@@ -19,6 +19,8 @@ export interface ProductoProveedor {
   producto_id?: number;
   proveedor: string;
   costo: number;
+  costo_normal?: number;
+  costo_promo?: number | null;
   nota?: string | null;
   fecha_actualizacion_costo?: string | null;
   es_principal?: boolean;
@@ -26,7 +28,9 @@ export interface ProductoProveedor {
 
 export interface ProductoProveedorInput {
   proveedor: string;
-  costo: number;
+  costo?: number;
+  costo_normal?: number;
+  costo_promo?: number | null;
   nota?: string | null;
   activar?: boolean;
 }
@@ -34,6 +38,8 @@ export interface ProductoProveedorInput {
 export interface ProductoProveedorUpdateInput {
   proveedor?: string;
   costo?: number;
+  costo_normal?: number;
+  costo_promo?: number | null;
   nota?: string | null;
   activar?: boolean;
 }
@@ -45,6 +51,8 @@ export interface Producto {
   proveedor: string;
   unidad: string;
   costo: number;
+  costo_normal?: number;
+  costo_promo?: number | null;
   margen_porcentaje: number;
   precio_venta: number;
   precio_dia?: number;
@@ -62,7 +70,9 @@ export interface ProductoInput {
   categoria: string;
   proveedor: string;
   unidad: string;
-  costo: number;
+  costo?: number;
+  costo_normal?: number;
+  costo_promo?: number | null;
   precio_venta: number;
   activo?: boolean;
 }

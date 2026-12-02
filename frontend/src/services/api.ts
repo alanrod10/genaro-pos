@@ -1742,27 +1742,52 @@ export class RealApiClient implements IApiClient {
   }
 
   private normalizarProductoApi(raw: any): Producto {
+    const parseOptNum = (v: any): number | null => {
+      if (v === undefined || v === null || (typeof v === "string" && !v.trim())) return null;
+      const n = Number(v);
+      return Number.isFinite(n) ? Number(n.toFixed(2)) : null;
+    };
+
     const proveedores: ProductoProveedor[] = Array.isArray(raw?.proveedores)
-      ? raw.proveedores.map((pp: any) => ({
-          id: Number(pp.id),
-          producto_id: pp.producto_id !== undefined ? Number(pp.producto_id) : undefined,
-          proveedor: String(pp.proveedor || "").trim(),
-          costo: Number(pp.costo ?? 0),
-          nota: pp.nota !== undefined && pp.nota !== null && String(pp.nota).trim() ? String(pp.nota).trim() : null,
-          fecha_actualizacion_costo:
-            pp.fecha_actualizacion_costo !== undefined &&
-            pp.fecha_actualizacion_costo !== null &&
-            String(pp.fecha_actualizacion_costo).trim()
-              ? String(pp.fecha_actualizacion_costo).trim()
-              : null,
-          es_principal: Boolean(pp.es_principal),
-        }))
+      ? raw.proveedores.map((pp: any) => {
+          const ppCosto = Number(pp.costo ?? 0);
+          const ppNormal =
+            pp.costo_normal !== undefined && pp.costo_normal !== null
+              ? Number(pp.costo_normal)
+              : ppCosto;
+          const ppPromo = parseOptNum(pp.costo_promo);
+          return {
+            id: Number(pp.id),
+            producto_id: pp.producto_id !== undefined ? Number(pp.producto_id) : undefined,
+            proveedor: String(pp.proveedor || "").trim(),
+            costo: ppCosto,
+            costo_normal: ppNormal,
+            costo_promo: ppPromo,
+            nota: pp.nota !== undefined && pp.nota !== null && String(pp.nota).trim() ? String(pp.nota).trim() : null,
+            fecha_actualizacion_costo:
+              pp.fecha_actualizacion_costo !== undefined &&
+              pp.fecha_actualizacion_costo !== null &&
+              String(pp.fecha_actualizacion_costo).trim()
+                ? String(pp.fecha_actualizacion_costo).trim()
+                : null,
+            es_principal: Boolean(pp.es_principal),
+          };
+        })
       : [];
+
+    const costoVal = Number(raw.costo ?? raw.costo_unitario ?? 0);
+    const costoNormalVal =
+      raw.costo_normal !== undefined && raw.costo_normal !== null
+        ? Number(raw.costo_normal)
+        : costoVal;
+    const costoPromoVal = parseOptNum(raw.costo_promo);
 
     return {
       ...raw,
       id_producto: Number(raw.id_producto ?? raw.id),
-      costo: Number(raw.costo ?? raw.costo_unitario ?? 0),
+      costo: costoVal,
+      costo_normal: costoNormalVal,
+      costo_promo: costoPromoVal,
       precio_venta: Number(raw.precio_venta ?? raw.precio_dia ?? raw.precio ?? 0),
       activo: raw.activo !== 0 && raw.activo !== false,
       fecha_costo_actualizado:

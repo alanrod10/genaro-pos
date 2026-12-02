@@ -187,6 +187,20 @@ def _importe(valor, campo):
     return int(n)
 
 
+def _costo_snapshot(valor, campo="COSTO_UNITARIO"):
+    """Normaliza un costo unitario permitiendo hasta 2 decimales (int si es exacto)."""
+    if valor is None:
+        return None
+    try:
+        dec = Decimal(str(valor))
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise ErrorVentasTurso(f"{campo} inválido.") from exc
+    if not dec.is_finite() or dec < 0:
+        raise ErrorVentasTurso(f"{campo} no puede ser negativo.")
+    val_f = round(float(dec), 2)
+    return int(val_f) if val_f.is_integer() else val_f
+
+
 def _normalizar_venta(ticket, items):
     if not hasattr(ticket, "get"):
         raise ErrorVentasTurso("El ticket debe ser un registro.")
@@ -237,7 +251,7 @@ def _normalizar_venta(ticket, items):
         if raw_costo is None and "costo_unitario" in item:
             raw_costo = item.get("costo_unitario")
         costo_snapshot = (
-            _importe(raw_costo, "COSTO_UNITARIO")
+            _costo_snapshot(raw_costo, "COSTO_UNITARIO")
             if raw_costo is not None
             else None
         )
@@ -320,7 +334,7 @@ def _resolver_productos_lote(conn, nombres):
         return {
             fila[0]: {
                 "id": int(fila[2]),
-                "costo": int(fila[3]) if fila[3] is not None else None,
+                "costo": _costo_snapshot(fila[3], "costo") if fila[3] is not None else None,
             }
             for fila in filas
             if fila[1] == 1
@@ -945,7 +959,7 @@ def obtener_detalle_ticket_turso(ticket_id, conn=None):
                 "precio_unitario": int(r[4]),
                 "subtotal": int(r[5]),
                 "metodo_pago": str(r[6]),
-                "costo_unitario": int(r[7]) if r[7] is not None else None,
+                "costo_unitario": _costo_snapshot(r[7], "costo_unitario") if r[7] is not None else None,
             }
             for r in i_rows
         ]
@@ -1105,7 +1119,7 @@ def editar_item_venta_turso(
         cant_actual = float(i_row[2])
         precio_unit = int(i_row[4])
         subtotal_actual = int(i_row[5])
-        costo_unit_actual = int(i_row[7]) if i_row[7] is not None else None
+        costo_unit_actual = _costo_snapshot(i_row[7], "costo_unitario") if i_row[7] is not None else None
 
         cant_final = float(nueva_cantidad) if nueva_cantidad is not None else cant_actual
         if cant_final <= 0:

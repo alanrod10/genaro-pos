@@ -287,6 +287,8 @@ describe("ProductAdmin — Comparador Multi-Preventista (Opción A), Badges Acti
     expect(mockApi.agregarProveedorProducto).toHaveBeenCalledWith(201, {
       proveedor: "Yaguar",
       costo: 1200,
+      costo_normal: 1200,
+      costo_promo: null,
       nota: "Solo efectivo",
       activar: false,
     });
@@ -325,6 +327,8 @@ describe("ProductAdmin — Comparador Multi-Preventista (Opción A), Badges Acti
     });
     expect(mockApi.actualizarProveedorProducto).toHaveBeenCalledWith(201, 10, {
       costo: 1500,
+      costo_normal: 1500,
+      costo_promo: null,
       nota: null,
       activar: true,
     });
@@ -406,5 +410,119 @@ describe("ProductAdmin — Comparador Multi-Preventista (Opción A), Badges Acti
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+
+  it("4. Costo Normal vs Costo Promo: tabla con badge Promo -25% y margen s/ normal + Real, modal con doble proyección y botón × en 1 clic", async () => {
+    const prodPromo: Producto = {
+      id_producto: 301,
+      nombre: "Coca Cola 1.5L",
+      categoria: "Bebidas e Infusiones",
+      proveedor: "Coca-Cola",
+      unidad: "Unidad",
+      costo: 1103.46,
+      costo_normal: 1471.28,
+      costo_promo: 1103.46,
+      margen_porcentaje: 0.8125,
+      precio_venta: 2000,
+      precio_dia: 2000,
+      activo: true,
+      fecha_act: "2026-12-01",
+      fecha_costo_actualizado: "2026-12-01T12:00:00.000Z",
+      fecha_precio_actualizado: "2026-12-01T12:00:00.000Z",
+      proveedores: [
+        {
+          id: 31,
+          proveedor: "Coca-Cola",
+          costo: 1103.46,
+          costo_normal: 1471.28,
+          costo_promo: 1103.46,
+          nota: "Promo mes",
+          fecha_actualizacion_costo: "2026-12-01T12:00:00.000Z",
+          es_principal: true,
+        },
+      ],
+    };
+
+    const mockApi = {
+      isDemo: () => false,
+      editarProducto: vi.fn(async (_id, payload) => ({
+        status: 200,
+        data: {
+          ...prodPromo,
+          ...payload,
+        },
+      })),
+    } as unknown as IApiClient;
+
+    setApiClient(mockApi);
+    const onRefresh = vi.fn(async () => {});
+    const onAddToast = vi.fn();
+
+    render(
+      <ProductAdmin
+        productos={[prodPromo]}
+        onRefresh={onRefresh}
+        onAddToast={onAddToast}
+        isDemo={false}
+      />
+    );
+
+    // 1. Tabla principal: badge Promo -25%, Normal: $1.471,28, margen principal s/ normal (+35.94%) y etiqueta Real (+81.25%)
+    expect(screen.getByTestId("badge-promo-301")).toHaveTextContent("Promo -25%");
+    expect(screen.getByTestId("costo-normal-ref-301")).toHaveTextContent("Normal: $1.471,28");
+    expect(screen.getByTestId("margin-pill-301")).toHaveTextContent("+35.94%");
+    expect(screen.getByTestId("margin-real-301")).toHaveTextContent("Real: +81.25%");
+
+    // 2. Abrir modal de edición
+    await userEvent.click(screen.getByTestId("btn-edit-301"));
+    expect(screen.getByTestId("product-modal")).toBeInTheDocument();
+
+    // Inputs de costo normal y promo poblados con decimales
+    expect((screen.getByTestId("input-prod-costo") as HTMLInputElement).value).toBe("1471.28");
+    expect((screen.getByTestId("input-prod-costo-promo") as HTMLInputElement).value).toBe("1103.46");
+
+    // Recuadro Margen Proyectado: línea principal sobre costo normal y línea secundaria con % OFF y ganancia real lote
+    const normalLine = screen.getByTestId("margin-preview-normal");
+    expect(normalLine).toHaveTextContent("Margen s/ costo normal:");
+    expect(normalLine).toHaveTextContent("+35.94%");
+    expect(normalLine).toHaveTextContent("Ganancia reposición: $529");
+
+    const promoLine = screen.getByTestId("margin-preview-promo");
+    expect(promoLine).toHaveTextContent("Con promo (-25% · $1.103,46):");
+    expect(promoLine).toHaveTextContent("+81.25%");
+    expect(promoLine).toHaveTextContent("Ganancia real lote: $897");
+
+    // Comparador de preventistas dentro del modal muestra badge Promo -25% y Normal
+    expect(screen.getByTestId("supplier-promo-badge-31")).toHaveTextContent("Promo -25%");
+    expect(screen.getByTestId("supplier-normal-cost-31")).toHaveTextContent("Normal: $1.471,28");
+
+    // 3. Validación inline si costo_promo >= costo_normal
+    fireEvent.change(screen.getByTestId("input-prod-costo-promo"), { target: { value: "1500" } });
+    expect(screen.getByTestId("promo-inline-error")).toHaveTextContent(
+      "El costo con descuento (promo) debe ser estrictamente menor al costo normal."
+    );
+    expect(screen.queryByTestId("margin-preview-promo")).not.toBeInTheDocument();
+
+    // 4. Botón × quita la promo en 1 clic
+    const clearBtn = screen.getByTestId("btn-clear-costo-promo");
+    await userEvent.click(clearBtn);
+    expect((screen.getByTestId("input-prod-costo-promo") as HTMLInputElement).value).toBe("");
+    expect(screen.queryByTestId("btn-clear-costo-promo")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("promo-inline-error")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("margin-preview-promo")).not.toBeInTheDocument();
+
+    // 5. Guardar tras quitar la promo envía costo_promo: null y costo = costo_normal (1471.28)
+    await userEvent.click(screen.getByTestId("btn-save-product"));
+    await waitFor(() => {
+      expect(mockApi.editarProducto).toHaveBeenCalledWith(
+        301,
+        expect.objectContaining({
+          costo: 1471.28,
+          costo_normal: 1471.28,
+          costo_promo: null,
+          precio_venta: 2000,
+        })
+      );
+    });
   });
 });

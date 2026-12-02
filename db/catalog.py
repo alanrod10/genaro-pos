@@ -149,12 +149,20 @@ def cargar_catalogo_turso_filas(
 
     has_fecha_costo = "fecha_costo_actualizado" in cols_prod
     has_fecha_precio = "fecha_precio_actualizado" in cols_prod
+    has_costo_normal = "costo_normal" in cols_prod
+    has_costo_promo = "costo_promo" in cols_prod
 
     col_fecha_costo = (
         "fecha_costo_actualizado" if has_fecha_costo else "NULL AS fecha_costo_actualizado"
     )
     col_fecha_precio = (
         "fecha_precio_actualizado" if has_fecha_precio else "NULL AS fecha_precio_actualizado"
+    )
+    col_costo_normal = (
+        "COALESCE(costo_normal, costo) AS costo_normal" if has_costo_normal else "costo AS costo_normal"
+    )
+    col_costo_promo = (
+        "costo_promo" if has_costo_promo else "NULL AS costo_promo"
     )
 
     cursor = conn.execute(
@@ -171,7 +179,9 @@ def cargar_catalogo_turso_filas(
             (CASE WHEN costo > 0 THEN ROUND((CAST(precio_dia AS REAL) - costo) / costo, 4) ELSE 0.0 END) AS margen_ratio,
             fecha_actualizacion,
             {col_fecha_costo},
-            {col_fecha_precio}
+            {col_fecha_precio},
+            {col_costo_normal},
+            {col_costo_promo}
         FROM productos
         WHERE activo = 1
         ORDER BY id ASC;
@@ -192,9 +202,15 @@ def cargar_catalogo_turso_filas(
             for r in conn.execute("PRAGMA table_info(producto_proveedores);").fetchall()
         }
         col_ep = "es_principal" if "es_principal" in cols_pp else "0 AS es_principal"
+        col_pp_cn = (
+            "COALESCE(costo_normal, costo) AS costo_normal"
+            if "costo_normal" in cols_pp
+            else "costo AS costo_normal"
+        )
+        col_pp_cp = "costo_promo" if "costo_promo" in cols_pp else "NULL AS costo_promo"
         cur_pp = conn.execute(
             f"""
-            SELECT id, producto_id, proveedor, costo, nota, fecha_actualizacion_costo, {col_ep}
+            SELECT id, producto_id, proveedor, costo, nota, fecha_actualizacion_costo, {col_ep}, {col_pp_cn}, {col_pp_cp}
             FROM producto_proveedores
             ORDER BY costo ASC,
                      CASE WHEN fecha_actualizacion_costo IS NOT NULL AND TRIM(fecha_actualizacion_costo) != '' THEN 0 ELSE 1 END ASC,
@@ -205,11 +221,21 @@ def cargar_catalogo_turso_filas(
         for row_pp in cur_pp.fetchall():
           pp_pid = int(row_pp[1])
           raw_c = float(row_pp[3]) if row_pp[3] is not None else 0.0
-          costo_norm = int(raw_c) if raw_c.is_integer() else round(raw_c, 2)
+          costo_ef = int(raw_c) if raw_c.is_integer() else round(raw_c, 2)
+          raw_cn = float(row_pp[7]) if len(row_pp) > 7 and row_pp[7] is not None else raw_c
+          costo_cn = int(raw_cn) if raw_cn.is_integer() else round(raw_cn, 2)
+          raw_cp = row_pp[8] if len(row_pp) > 8 else None
+          if raw_cp is not None:
+            cp_f = float(raw_cp)
+            costo_cp = int(cp_f) if cp_f.is_integer() else round(cp_f, 2)
+          else:
+            costo_cp = None
           proveedores_por_producto.setdefault(pp_pid, []).append({
               "id": int(row_pp[0]),
               "proveedor": str(row_pp[2]).strip(),
-              "costo": costo_norm,
+              "costo": costo_ef,
+              "costo_normal": costo_cn,
+              "costo_promo": costo_cp,
               "nota": str(row_pp[4]) if row_pp[4] is not None else None,
               "fecha_actualizacion_costo": (
                   str(row_pp[5]) if row_pp[5] is not None and str(row_pp[5]).strip() else None
@@ -259,6 +285,14 @@ def cargar_catalogo_turso_filas(
         if len(fila) > 11 and fila[11] is not None and str(fila[11]).strip()
         else None
     )
+    raw_cn = float(fila[12]) if len(fila) > 12 and fila[12] is not None else raw_costo
+    p_costo_normal = int(raw_cn) if raw_cn.is_integer() else round(raw_cn, 2)
+    raw_cp = fila[13] if len(fila) > 13 else None
+    if raw_cp is not None:
+      cp_f = float(raw_cp)
+      p_costo_promo = int(cp_f) if cp_f.is_integer() else round(cp_f, 2)
+    else:
+      p_costo_promo = None
 
     datos.append({
         "ID_PRODUCTO": p_id,
@@ -267,6 +301,8 @@ def cargar_catalogo_turso_filas(
         "PROVEEDOR": p_prov,
         "UNIDAD": p_uni,
         "COSTO": p_costo,
+        "costo_normal": p_costo_normal,
+        "costo_promo": p_costo_promo,
         "MARGEN_%": p_margen,
         "PRECIO_DIA": p_dia,
         "PRECIO_NOCHE": p_noche,

@@ -22,6 +22,38 @@ export interface InfoAntiguedadFecha {
 
 const MS_PER_DAY = 86_400_000;
 
+function formatCostoAr(val: number): string {
+  const num = Number(val || 0);
+  return num.toLocaleString("es-AR", {
+    minimumFractionDigits: Number.isInteger(num) ? 0 : 2,
+    maximumFractionDigits: 2,
+  });
+}
+
+function calcularPorcentajeOff(costoNormal: number, costoPromo: number): number {
+  if (costoNormal <= 0 || costoPromo <= 0 || costoPromo >= costoNormal) return 0;
+  return Math.round(((costoNormal - costoPromo) / costoNormal) * 100);
+}
+
+function calcularMargenPct(precio: number, costo: number): number {
+  if (costo <= 0) return 0;
+  return Math.round(((precio - costo) / costo) * 10000) / 100;
+}
+
+function esPromoValida(
+  costoNormal: number,
+  costoPromo: number | null | undefined
+): costoPromo is number {
+  return (
+    costoPromo !== null &&
+    costoPromo !== undefined &&
+    Number.isFinite(costoPromo) &&
+    costoNormal > 0 &&
+    costoPromo > 0 &&
+    costoPromo < costoNormal
+  );
+}
+
 export function parsearFechaUtc(fechaStr?: string | null): Date | null {
   if (!fechaStr || !String(fechaStr).trim()) return null;
   const s = String(fechaStr).trim();
@@ -157,7 +189,8 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
   const [formCategoria, setFormCategoria] = useState<string>("Golosinas y Chocolates");
   const [formProveedor, setFormProveedor] = useState<string>("General");
   const [formUnidad, setFormUnidad] = useState<string>("Unidad");
-  const [formCosto, setFormCosto] = useState<number>(0);
+  const [formCostoNormal, setFormCostoNormal] = useState<string>("");
+  const [formCostoPromo, setFormCostoPromo] = useState<string>("");
   const [formPrecio, setFormPrecio] = useState<number>(0);
   const [formActivo, setFormActivo] = useState<boolean>(true);
   const [formError, setFormError] = useState<string | null>(null);
@@ -171,10 +204,12 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
   // Estado del Comparador de Preventistas dentro del modal
   const [newSupProveedor, setNewSupProveedor] = useState<string>("");
   const [newSupCosto, setNewSupCosto] = useState<string>("");
+  const [newSupCostoPromo, setNewSupCostoPromo] = useState<string>("");
   const [newSupNota, setNewSupNota] = useState<string>("");
   const [newSupActivar, setNewSupActivar] = useState<boolean>(false);
   const [editingSupId, setEditingSupId] = useState<number | null>(null);
   const [editSupCosto, setEditSupCosto] = useState<string>("");
+  const [editSupCostoPromo, setEditSupCostoPromo] = useState<string>("");
   const [editSupNota, setEditSupNota] = useState<string>("");
   const [editSupActivar, setEditSupActivar] = useState<boolean>(false);
   const [supplierError, setSupplierError] = useState<string | null>(null);
@@ -255,10 +290,12 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
   const resetComparatorInputs = () => {
     setNewSupProveedor("");
     setNewSupCosto("");
+    setNewSupCostoPromo("");
     setNewSupNota("");
     setNewSupActivar(false);
     setEditingSupId(null);
     setEditSupCosto("");
+    setEditSupCostoPromo("");
     setEditSupNota("");
     setEditSupActivar(false);
     setSupplierError(null);
@@ -294,7 +331,8 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
     setFormCategoria("Golosinas y Chocolates");
     setFormProveedor("General");
     setFormUnidad("Unidad");
-    setFormCosto(0);
+    setFormCostoNormal("");
+    setFormCostoPromo("");
     setFormPrecio(0);
     setFormActivo(true);
     setFormError(null);
@@ -311,7 +349,9 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
     setFormCategoria(normalizarCategoriaCanonica(prod.categoria));
     setFormProveedor(prod.proveedor || "General");
     setFormUnidad(prod.unidad || "Unidad");
-    setFormCosto(prod.costo);
+    const cn = prod.costo_normal ?? prod.costo;
+    setFormCostoNormal(cn ? String(cn) : "");
+    setFormCostoPromo(prod.costo_promo != null ? String(prod.costo_promo) : "");
     setFormPrecio(prod.precio_venta ?? prod.precio_dia ?? 0);
     setFormActivo(prod.activo !== false);
     setFormError(null);
@@ -328,13 +368,53 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
     setFormCategoria(normalizarCategoriaCanonica(prod.categoria));
     setFormProveedor(prod.proveedor);
     setFormUnidad(prod.unidad);
-    setFormCosto(prod.costo);
+    const cn = prod.costo_normal ?? prod.costo;
+    setFormCostoNormal(cn ? String(cn) : "");
+    setFormCostoPromo(prod.costo_promo != null ? String(prod.costo_promo) : "");
     setFormPrecio(prod.precio_venta ?? prod.precio_dia ?? 0);
     setFormActivo(prod.activo !== false);
     setFormError(null);
     resetComparatorInputs();
     setIsModalOpen(true);
   };
+
+  const syncFormCostosFromProduct = (prod: Producto) => {
+    setFormProveedor(prod.proveedor);
+    const cn = prod.costo_normal ?? prod.costo;
+    setFormCostoNormal(cn ? String(cn) : "");
+    setFormCostoPromo(prod.costo_promo != null ? String(prod.costo_promo) : "");
+  };
+
+  const parsedCostoNormal = useMemo(() => {
+    const raw = formCostoNormal.trim();
+    if (!raw) return 0;
+    const n = Number(raw);
+    return Number.isFinite(n) ? Number(n.toFixed(2)) : NaN;
+  }, [formCostoNormal]);
+
+  const parsedCostoPromo = useMemo(() => {
+    const raw = formCostoPromo.trim();
+    if (!raw) return null;
+    const n = Number(raw);
+    return Number.isFinite(n) ? Number(n.toFixed(2)) : NaN;
+  }, [formCostoPromo]);
+
+  const promoInlineError = useMemo(() => {
+    if (formCostoPromo.trim() === "") return null;
+    if (parsedCostoPromo === null || Number.isNaN(parsedCostoPromo)) {
+      return "Ingresá un costo con descuento numérico válido.";
+    }
+    if (Number.isNaN(parsedCostoNormal) || parsedCostoNormal <= 0) {
+      return "Para cargar un costo con descuento (promo), el costo normal debe ser mayor a 0.";
+    }
+    if (parsedCostoPromo <= 0) {
+      return "El costo con descuento (promo) debe ser mayor a 0.";
+    }
+    if (parsedCostoPromo >= parsedCostoNormal) {
+      return "El costo con descuento (promo) debe ser estrictamente menor al costo normal.";
+    }
+    return null;
+  }, [formCostoPromo, parsedCostoNormal, parsedCostoPromo]);
 
   // Guardar formulario principal
   const handleSave = async (e?: React.FormEvent | React.MouseEvent) => {
@@ -348,8 +428,13 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
       return;
     }
 
-    if (formCosto < 0) {
-      setFormError("El costo no puede ser un número negativo.");
+    if (Number.isNaN(parsedCostoNormal) || parsedCostoNormal < 0) {
+      setFormError("El costo normal no puede ser un número negativo.");
+      return;
+    }
+
+    if (promoInlineError) {
+      setFormError(promoInlineError);
       return;
     }
 
@@ -357,6 +442,9 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
       setFormError("El precio de venta debe ser un número mayor a cero.");
       return;
     }
+
+    const costoPromoVal = parsedCostoPromo !== null && !Number.isNaN(parsedCostoPromo) ? parsedCostoPromo : null;
+    const costoEfectivo = costoPromoVal !== null ? costoPromoVal : parsedCostoNormal;
 
     savingRef.current = true;
     setIsSaving(true);
@@ -367,7 +455,9 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
       categoria: formCategoria.trim() || "Otro",
       proveedor: formProveedor.trim() || "General",
       unidad: formUnidad.trim() || "Unidad",
-      costo: Math.round(formCosto),
+      costo: costoEfectivo,
+      costo_normal: parsedCostoNormal,
+      costo_promo: costoPromoVal,
       precio_venta: Math.round(formPrecio),
       activo: formActivo,
     };
@@ -415,18 +505,36 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
       setSupplierError("Ingresá el nombre del preventista.");
       return;
     }
-    const costoNum = Number(newSupCosto);
-    if (newSupCosto.trim() === "" || Number.isNaN(costoNum) || costoNum < 0) {
-      setSupplierError("Ingresá un costo válido mayor o igual a 0.");
+    const costoNormalNum = Number(newSupCosto);
+    if (newSupCosto.trim() === "" || Number.isNaN(costoNormalNum) || costoNormalNum < 0) {
+      setSupplierError("Ingresá un costo normal válido mayor o igual a 0.");
       return;
     }
+    const cnRounded = Number(costoNormalNum.toFixed(2));
+    let cpVal: number | null = null;
+    if (newSupCostoPromo.trim() !== "") {
+      const cpNum = Number(newSupCostoPromo);
+      if (Number.isNaN(cpNum) || cpNum <= 0) {
+        setSupplierError("El costo promo debe ser un número mayor a 0.");
+        return;
+      }
+      const cpRounded = Number(cpNum.toFixed(2));
+      if (cnRounded <= 0 || cpRounded >= cnRounded) {
+        setSupplierError("El costo promo debe ser menor al costo normal.");
+        return;
+      }
+      cpVal = cpRounded;
+    }
+    const costoEf = cpVal !== null ? cpVal : cnRounded;
 
     setIsSupplierBusy(true);
     const api = getApiClient();
     try {
       const res = await api.agregarProveedorProducto(editingProduct.id_producto, {
         proveedor: prov,
-        costo: costoNum,
+        costo: costoEf,
+        costo_normal: cnRounded,
+        costo_promo: cpVal,
         nota: newSupNota.trim() || null,
         activar: newSupActivar,
       });
@@ -434,10 +542,10 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
         await onRefresh();
         if (!mountedRef.current) return;
         setEditingProduct(res.data);
-        setFormProveedor(res.data.proveedor);
-        setFormCosto(res.data.costo);
+        syncFormCostosFromProduct(res.data);
         setNewSupProveedor("");
         setNewSupCosto("");
+        setNewSupCostoPromo("");
         setNewSupNota("");
         setNewSupActivar(false);
         onAddToast(`Cotización de "${prov}" guardada.`, "success");
@@ -455,7 +563,8 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
   const handleStartEditSupplier = (sup: ProductoProveedor) => {
     setSupplierError(null);
     setEditingSupId(sup.id);
-    setEditSupCosto(String(sup.costo));
+    setEditSupCosto(String(sup.costo_normal ?? sup.costo));
+    setEditSupCostoPromo(sup.costo_promo != null ? String(sup.costo_promo) : "");
     setEditSupNota(sup.nota || "");
     setEditSupActivar(false);
   };
@@ -464,18 +573,36 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
     if (!editingProduct || isSupplierBusy) return;
     setSupplierError(null);
 
-    const costoNum = Number(editSupCosto);
-    if (editSupCosto.trim() === "" || Number.isNaN(costoNum) || costoNum < 0) {
-      setSupplierError("El costo debe ser un número mayor o igual a 0.");
+    const costoNormalNum = Number(editSupCosto);
+    if (editSupCosto.trim() === "" || Number.isNaN(costoNormalNum) || costoNormalNum < 0) {
+      setSupplierError("El costo normal debe ser un número mayor o igual a 0.");
       return;
     }
+    const cnRounded = Number(costoNormalNum.toFixed(2));
+    let cpVal: number | null = null;
+    if (editSupCostoPromo.trim() !== "") {
+      const cpNum = Number(editSupCostoPromo);
+      if (Number.isNaN(cpNum) || cpNum <= 0) {
+        setSupplierError("El costo promo debe ser un número mayor a 0.");
+        return;
+      }
+      const cpRounded = Number(cpNum.toFixed(2));
+      if (cnRounded <= 0 || cpRounded >= cnRounded) {
+        setSupplierError("El costo promo debe ser menor al costo normal.");
+        return;
+      }
+      cpVal = cpRounded;
+    }
+    const costoEf = cpVal !== null ? cpVal : cnRounded;
 
     const isAlreadyActive = sup.id === activeSupplierId;
     setIsSupplierBusy(true);
     const api = getApiClient();
     try {
       const res = await api.actualizarProveedorProducto(editingProduct.id_producto, sup.id, {
-        costo: costoNum,
+        costo: costoEf,
+        costo_normal: cnRounded,
+        costo_promo: cpVal,
         nota: editSupNota.trim() || null,
         activar: isAlreadyActive ? false : editSupActivar,
       });
@@ -483,8 +610,7 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
         await onRefresh();
         if (!mountedRef.current) return;
         setEditingProduct(res.data);
-        setFormProveedor(res.data.proveedor);
-        setFormCosto(res.data.costo);
+        syncFormCostosFromProduct(res.data);
         setEditingSupId(null);
         setEditSupActivar(false);
         onAddToast(`Preventista "${sup.proveedor}" actualizado.`, "success");
@@ -510,8 +636,7 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
         await onRefresh();
         if (!mountedRef.current) return;
         setEditingProduct(res.data);
-        setFormProveedor(res.data.proveedor);
-        setFormCosto(res.data.costo);
+        syncFormCostosFromProduct(res.data);
         if (editingSupId === sup.id) {
           setEditingSupId(null);
           setEditSupActivar(false);
@@ -539,8 +664,7 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
         await onRefresh();
         if (!mountedRef.current) return;
         setEditingProduct(res.data);
-        setFormProveedor(res.data.proveedor);
-        setFormCosto(res.data.costo);
+        syncFormCostosFromProduct(res.data);
         if (editingSupId === sup.id) {
           setEditingSupId(null);
         }
@@ -650,11 +774,30 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
     );
   };
 
-  // Margen estimado proyectado en modal
-  const margenEstimado = useMemo(() => {
-    if (formCosto <= 0) return 0;
-    return Math.round(((formPrecio - formCosto) / formCosto) * 10000) / 100;
-  }, [formCosto, formPrecio]);
+  // Margen estimado proyectado en modal (principal sobre costo normal + secundario si hay promo válida)
+  const margenEstimadoNormal = useMemo(() => {
+    if (Number.isNaN(parsedCostoNormal) || parsedCostoNormal <= 0) return 0;
+    return calcularMargenPct(formPrecio, parsedCostoNormal);
+  }, [parsedCostoNormal, formPrecio]);
+
+  const promoActivaEnForm = useMemo(
+    () =>
+      !Number.isNaN(parsedCostoNormal) &&
+      parsedCostoPromo !== null &&
+      !Number.isNaN(parsedCostoPromo) &&
+      esPromoValida(parsedCostoNormal, parsedCostoPromo),
+    [parsedCostoNormal, parsedCostoPromo]
+  );
+
+  const margenEstimadoPromo = useMemo(() => {
+    if (!promoActivaEnForm || parsedCostoPromo === null) return 0;
+    return calcularMargenPct(formPrecio, parsedCostoPromo);
+  }, [promoActivaEnForm, parsedCostoPromo, formPrecio]);
+
+  const pctOffEnForm = useMemo(() => {
+    if (!promoActivaEnForm || parsedCostoPromo === null) return 0;
+    return calcularPorcentajeOff(parsedCostoNormal, parsedCostoPromo);
+  }, [promoActivaEnForm, parsedCostoNormal, parsedCostoPromo]);
 
   return (
     <div className="product-admin-container" data-testid="product-admin-container">
@@ -754,10 +897,11 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
             ) : (
               productosFiltrados.map((prod) => {
                 const precio = prod.precio_venta ?? prod.precio_dia ?? 0;
-                const margenPct =
-                  prod.costo > 0
-                    ? Math.round(((precio - prod.costo) / prod.costo) * 10000) / 100
-                    : 0;
+                const costoNormal = Number(prod.costo_normal ?? prod.costo ?? 0);
+                const hasPromo = esPromoValida(costoNormal, prod.costo_promo);
+                const pctOff = hasPromo ? calcularPorcentajeOff(costoNormal, prod.costo_promo!) : 0;
+                const margenNormalPct = calcularMargenPct(precio, costoNormal);
+                const margenRealPct = calcularMargenPct(precio, prod.costo);
 
                 return (
                   <tr
@@ -811,7 +955,27 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
                     </td>
                     <td>{prod.unidad}</td>
                     <td className="td-number">
-                      <div>${prod.costo.toLocaleString("es-AR")}</div>
+                      {hasPromo ? (
+                        <div>
+                          <div className="inline-flex items-center justify-end gap-1.5 flex-wrap">
+                            <span>${formatCostoAr(prod.costo)}</span>
+                            <span
+                              className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/35"
+                              data-testid={`badge-promo-${prod.id_producto}`}
+                            >
+                              Promo -{pctOff}%
+                            </span>
+                          </div>
+                          <div
+                            className="text-[11px] font-normal text-stone-500 dark:text-stone-400"
+                            data-testid={`costo-normal-ref-${prod.id_producto}`}
+                          >
+                            Normal: ${formatCostoAr(costoNormal)}
+                          </div>
+                        </div>
+                      ) : (
+                        <div>${formatCostoAr(prod.costo)}</div>
+                      )}
                       {renderEtiquetaFecha(prod.fecha_costo_actualizado, `costo-date-${prod.id_producto}`)}
                     </td>
                     <td className="td-number td-price">
@@ -819,9 +983,20 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
                       {renderEtiquetaFecha(prod.fecha_precio_actualizado, `precio-date-${prod.id_producto}`)}
                     </td>
                     <td className="td-number">
-                      <span className={`badge-margin ${margenPct >= 30 ? "margin-high" : "margin-low"}`}>
-                        {margenPct > 0 ? `+${margenPct}%` : `${margenPct}%`}
+                      <span
+                        className={`badge-margin ${margenNormalPct >= 30 ? "margin-high" : "margin-low"}`}
+                        data-testid={`margin-pill-${prod.id_producto}`}
+                      >
+                        {margenNormalPct > 0 ? `+${margenNormalPct}%` : `${margenNormalPct}%`}
                       </span>
+                      {hasPromo && (
+                        <div
+                          className="mt-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400"
+                          data-testid={`margin-real-${prod.id_producto}`}
+                        >
+                          Real: {margenRealPct > 0 ? `+${margenRealPct}%` : `${margenRealPct}%`}
+                        </div>
+                      )}
                     </td>
                     <td>
                       <span
@@ -885,10 +1060,11 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
         ) : (
           productosFiltrados.map((prod) => {
             const precio = prod.precio_venta ?? prod.precio_dia ?? 0;
-            const margenPct =
-              prod.costo > 0
-                ? Math.round(((precio - prod.costo) / prod.costo) * 10000) / 100
-                : 0;
+            const costoNormal = Number(prod.costo_normal ?? prod.costo ?? 0);
+            const hasPromo = esPromoValida(costoNormal, prod.costo_promo);
+            const pctOff = hasPromo ? calcularPorcentajeOff(costoNormal, prod.costo_promo!) : 0;
+            const margenNormalPct = calcularMargenPct(precio, costoNormal);
+            const margenRealPct = calcularMargenPct(precio, prod.costo);
 
             return (
               <div
@@ -939,7 +1115,17 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
                 <div className="card-financial-row">
                   <div className="financial-box">
                     <span className="box-label">Costo</span>
-                    <span className="box-val">${prod.costo.toLocaleString("es-AR")}</span>
+                    <span className="box-val">${formatCostoAr(prod.costo)}</span>
+                    {hasPromo && (
+                      <>
+                        <span className="inline-flex items-center px-1.5 py-0.5 mt-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/35">
+                          Promo -{pctOff}%
+                        </span>
+                        <span className="text-[11px] text-stone-500 dark:text-stone-400">
+                          Normal: ${formatCostoAr(costoNormal)}
+                        </span>
+                      </>
+                    )}
                     {renderEtiquetaFecha(prod.fecha_costo_actualizado, `card-costo-date-${prod.id_producto}`)}
                   </div>
                   <div className="financial-box highlight-price">
@@ -949,9 +1135,14 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
                   </div>
                   <div className="financial-box">
                     <span className="box-label">Margen</span>
-                    <span className={`box-val ${margenPct >= 30 ? "text-green" : "text-amber"}`}>
-                      {margenPct > 0 ? `+${margenPct}%` : `${margenPct}%`}
+                    <span className={`box-val ${margenNormalPct >= 30 ? "text-green" : "text-amber"}`}>
+                      {margenNormalPct > 0 ? `+${margenNormalPct}%` : `${margenNormalPct}%`}
                     </span>
+                    {hasPromo && (
+                      <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                        Real: {margenRealPct > 0 ? `+${margenRealPct}%` : `${margenRealPct}%`}
+                      </span>
+                    )}
                   </div>
                 </div>
 
@@ -1101,20 +1292,50 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
                   </select>
                 </div>
 
-                {/* Costo y Precio de Venta */}
+                {/* Costo Normal, Costo con Descuento (opcional) y Precio de Venta */}
                 <div className="form-row">
                   <div className="form-group flex-1">
-                    <label htmlFor="prod-costo">Costo ($):</label>
+                    <label htmlFor="prod-costo">Costo Normal (sin desc.) ($):</label>
                     <input
                       id="prod-costo"
                       type="number"
                       min="0"
-                      step="50"
+                      step="0.01"
                       className="form-input"
-                      value={formCosto || ""}
-                      onChange={(e) => setFormCosto(Number(e.target.value))}
+                      placeholder="Ej: 1471.28"
+                      value={formCostoNormal}
+                      onChange={(e) => setFormCostoNormal(e.target.value)}
                       data-testid="input-prod-costo"
                     />
+                  </div>
+
+                  <div className="form-group flex-1">
+                    <label htmlFor="prod-costo-promo">Costo c/ Desc. (opcional) ($):</label>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        id="prod-costo-promo"
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        className="form-input flex-1"
+                        placeholder="Sin promo"
+                        value={formCostoPromo}
+                        onChange={(e) => setFormCostoPromo(e.target.value)}
+                        data-testid="input-prod-costo-promo"
+                      />
+                      {formCostoPromo.trim() !== "" && (
+                        <button
+                          type="button"
+                          onClick={() => setFormCostoPromo("")}
+                          title="Quitar promoción"
+                          aria-label="Quitar promoción"
+                          className="h-9 w-9 shrink-0 inline-flex items-center justify-center rounded-lg border border-stone-300 dark:border-stone-600 bg-stone-100 dark:bg-stone-800 text-stone-600 dark:text-stone-300 hover:bg-rose-500/15 hover:text-rose-600 hover:border-rose-400 cursor-pointer font-bold text-base leading-none transition-colors"
+                          data-testid="btn-clear-costo-promo"
+                        >
+                          ×
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   <div className="form-group flex-1">
@@ -1135,6 +1356,15 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
                   </div>
                 </div>
 
+                {promoInlineError && (
+                  <div
+                    className="alert-box-error text-xs py-1.5 px-2.5"
+                    data-testid="promo-inline-error"
+                  >
+                    ⚠️ {promoInlineError}
+                  </div>
+                )}
+
                 {/* Aviso de sincronización con preventista activo cuando hay 2 o más preventistas */}
                 {editingProduct && editingSuppliersSorted.length >= 2 && (
                   <div
@@ -1146,14 +1376,34 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
                 )}
 
                 {/* Margen Proyectado en Tiempo Real */}
-                <div className="margin-preview-banner" data-testid="margin-preview-banner">
-                  <span>Margen Proyectado:</span>
-                  <strong className={margenEstimado >= 30 ? "text-green" : "text-amber"}>
-                    {margenEstimado > 0 ? `+${margenEstimado}%` : `${margenEstimado}%`}
-                  </strong>
-                  <span className="preview-diff">
-                    Ganancia bruta: ${(formPrecio - formCosto).toLocaleString("es-AR")}
-                  </span>
+                <div className="margin-preview-banner flex-col !items-start gap-1" data-testid="margin-preview-banner">
+                  <div className="flex items-center justify-between w-full gap-2 flex-wrap" data-testid="margin-preview-normal">
+                    <span>
+                      Margen s/ costo normal:{" "}
+                      <strong className={margenEstimadoNormal >= 30 ? "text-green" : "text-amber"}>
+                        {margenEstimadoNormal > 0 ? `+${margenEstimadoNormal}%` : `${margenEstimadoNormal}%`}
+                      </strong>
+                    </span>
+                    <span className="preview-diff">
+                      Ganancia reposición: ${Math.round(formPrecio - (Number.isNaN(parsedCostoNormal) ? 0 : parsedCostoNormal)).toLocaleString("es-AR")}
+                    </span>
+                  </div>
+                  {promoActivaEnForm && parsedCostoPromo !== null && (
+                    <div
+                      className="flex items-center justify-between w-full gap-2 flex-wrap text-xs text-emerald-700 dark:text-emerald-300 pt-1 border-t border-black/10 dark:border-white/10"
+                      data-testid="margin-preview-promo"
+                    >
+                      <span>
+                        Con promo (-{pctOffEnForm}% · ${formatCostoAr(parsedCostoPromo)}):{" "}
+                        <strong>
+                          {margenEstimadoPromo > 0 ? `+${margenEstimadoPromo}%` : `${margenEstimadoPromo}%`}
+                        </strong>
+                      </span>
+                      <span className="font-semibold">
+                        Ganancia real lote: ${Math.round(formPrecio - parsedCostoPromo).toLocaleString("es-AR")}
+                      </span>
+                    </div>
+                  )}
                 </div>
 
                 {/* Bloque Comparador de Preventistas (solo en edición de producto existente) */}
@@ -1210,10 +1460,23 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
                               const isActive = sup.id === activeSupplierId;
                               const isCheapest = sup.id === cheapestSupplierId;
                               const isEditingRow = editingSupId === sup.id;
-                              const costoEval = isEditingRow ? Number(editSupCosto) || 0 : Number(sup.costo || 0);
-                              const margenLive =
-                                costoEval > 0 && formPrecio > 0
-                                  ? Math.round(((formPrecio - costoEval) / costoEval) * 10000) / 100
+                              const supNormal = isEditingRow
+                                ? Number(editSupCosto) || 0
+                                : Number(sup.costo_normal ?? sup.costo ?? 0);
+                              const supPromoNum = isEditingRow
+                                ? (editSupCostoPromo.trim() !== "" ? Number(editSupCostoPromo) : null)
+                                : (sup.costo_promo ?? null);
+                              const hasSupPromo = esPromoValida(supNormal, supPromoNum);
+                              const supPctOff = hasSupPromo
+                                ? calcularPorcentajeOff(supNormal, supPromoNum!)
+                                : 0;
+                              const margenLiveNormal =
+                                supNormal > 0 && formPrecio > 0
+                                  ? calcularMargenPct(formPrecio, supNormal)
+                                  : 0;
+                              const margenLivePromo =
+                                hasSupPromo && formPrecio > 0
+                                  ? calcularMargenPct(formPrecio, supPromoNum!)
                                   : 0;
                               const infoFechaSup = evaluarAntiguedadFecha(sup.fecha_actualizacion_costo);
 
@@ -1249,32 +1512,93 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
                                   </td>
                                   <td className="py-2 px-2 text-right font-mono font-semibold whitespace-nowrap">
                                     {isEditingRow ? (
-                                      <input
-                                        type="number"
-                                        min="0"
-                                        step="1"
-                                        className="form-input !py-1 !px-2 !h-7 w-24 text-right text-xs"
-                                        value={editSupCosto}
-                                        onChange={(e) => setEditSupCosto(e.target.value)}
-                                        onKeyDown={(e) => {
-                                          if (e.key === "Enter") {
-                                            e.preventDefault();
-                                            handleSaveInlineSupplier(sup);
-                                          }
-                                        }}
-                                        data-testid={`input-edit-supplier-costo-${sup.id}`}
-                                      />
+                                      <div className="flex flex-col items-end gap-1">
+                                        <input
+                                          type="number"
+                                          min="0"
+                                          step="0.01"
+                                          placeholder="Normal $"
+                                          className="form-input !py-1 !px-2 !h-7 w-24 text-right text-xs"
+                                          value={editSupCosto}
+                                          onChange={(e) => setEditSupCosto(e.target.value)}
+                                          onKeyDown={(e) => {
+                                            if (e.key === "Enter") {
+                                              e.preventDefault();
+                                              handleSaveInlineSupplier(sup);
+                                            }
+                                          }}
+                                          data-testid={`input-edit-supplier-costo-${sup.id}`}
+                                        />
+                                        <div className="inline-flex items-center gap-1">
+                                          <input
+                                            type="number"
+                                            min="0"
+                                            step="0.01"
+                                            placeholder="Promo $"
+                                            className="form-input !py-1 !px-2 !h-7 w-24 text-right text-xs"
+                                            value={editSupCostoPromo}
+                                            onChange={(e) => setEditSupCostoPromo(e.target.value)}
+                                            onKeyDown={(e) => {
+                                              if (e.key === "Enter") {
+                                                e.preventDefault();
+                                                handleSaveInlineSupplier(sup);
+                                              }
+                                            }}
+                                            data-testid={`input-edit-supplier-costo-promo-${sup.id}`}
+                                          />
+                                          {editSupCostoPromo.trim() !== "" && (
+                                            <button
+                                              type="button"
+                                              onClick={() => setEditSupCostoPromo("")}
+                                              title="Quitar promoción"
+                                              aria-label="Quitar promoción"
+                                              className="h-7 w-6 inline-flex items-center justify-center rounded bg-stone-200 dark:bg-stone-700 text-stone-700 dark:text-stone-200 hover:bg-rose-500/20 hover:text-rose-600 cursor-pointer text-xs font-bold"
+                                              data-testid={`btn-clear-edit-supplier-promo-${sup.id}`}
+                                            >
+                                              ×
+                                            </button>
+                                          )}
+                                        </div>
+                                      </div>
+                                    ) : hasSupPromo ? (
+                                      <div>
+                                        <div className="inline-flex items-center justify-end gap-1 flex-wrap">
+                                          <span>${formatCostoAr(Number(sup.costo || 0))}</span>
+                                          <span
+                                            className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[9px] font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/35"
+                                            data-testid={`supplier-promo-badge-${sup.id}`}
+                                          >
+                                            Promo -{supPctOff}%
+                                          </span>
+                                        </div>
+                                        <div
+                                          className="text-[10px] font-normal text-stone-500 dark:text-stone-400"
+                                          data-testid={`supplier-normal-cost-${sup.id}`}
+                                        >
+                                          Normal: ${formatCostoAr(supNormal)}
+                                        </div>
+                                      </div>
                                     ) : (
-                                      `$${Number(sup.costo || 0).toLocaleString("es-AR")}`
+                                      `$${formatCostoAr(Number(sup.costo || 0))}`
                                     )}
                                   </td>
                                   <td
                                     className="py-2 px-2 text-right font-mono font-bold whitespace-nowrap"
                                     data-testid={`supplier-margin-${sup.id}`}
+                                    title={
+                                      hasSupPromo
+                                        ? `Margen s/ normal: ${margenLiveNormal}% · Margen con promo: ${margenLivePromo}%`
+                                        : undefined
+                                    }
                                   >
-                                    <span className={margenLive >= 30 ? "text-emerald-600 dark:text-emerald-400" : "text-amber-600 dark:text-amber-400"}>
-                                      {margenLive > 0 ? `+${margenLive}%` : `${margenLive}%`}
+                                    <span className={margenLiveNormal >= 30 ? "text-emerald-600 dark:text-emerald-400" : "text-amber-600 dark:text-amber-400"}>
+                                      {margenLiveNormal > 0 ? `+${margenLiveNormal}%` : `${margenLiveNormal}%`}
                                     </span>
+                                    {hasSupPromo && (
+                                      <div className="text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
+                                        Promo: {margenLivePromo > 0 ? `+${margenLivePromo}%` : `${margenLivePromo}%`}
+                                      </div>
+                                    )}
                                   </td>
                                   <td className="py-2 px-2 text-stone-600 dark:text-stone-300">
                                     {isEditingRow ? (
@@ -1414,7 +1738,7 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
                           ref={inputNewSupplierRef}
                           type="text"
                           list="proveedores-list"
-                          className="form-input sm:col-span-4 !py-1.5 !px-2.5 !h-9 text-xs"
+                          className="form-input sm:col-span-3 !py-1.5 !px-2.5 !h-9 text-xs"
                           placeholder="Preventista (ej. Yaguar)"
                           value={newSupProveedor}
                           onChange={(e) => setNewSupProveedor(e.target.value)}
@@ -1430,9 +1754,9 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
                         <input
                           type="number"
                           min="0"
-                          step="1"
+                          step="0.01"
                           className="form-input sm:col-span-2 !py-1.5 !px-2.5 !h-9 text-xs"
-                          placeholder="Costo $"
+                          placeholder="Costo normal $"
                           value={newSupCosto}
                           onChange={(e) => setNewSupCosto(e.target.value)}
                           onKeyDown={(e) => {
@@ -1445,9 +1769,26 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
                           data-testid="input-new-supplier-costo"
                         />
                         <input
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          className="form-input sm:col-span-2 !py-1.5 !px-2.5 !h-9 text-xs"
+                          placeholder="Promo $ (opc.)"
+                          value={newSupCostoPromo}
+                          onChange={(e) => setNewSupCostoPromo(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              handleAddSupplier();
+                            }
+                          }}
+                          disabled={isSupplierBusy}
+                          data-testid="input-new-supplier-costo-promo"
+                        />
+                        <input
                           type="text"
-                          className="form-input sm:col-span-4 !py-1.5 !px-2.5 !h-9 text-xs"
-                          placeholder="Nota opcional (ej. Pack x6, Promo)"
+                          className="form-input sm:col-span-3 !py-1.5 !px-2.5 !h-9 text-xs"
+                          placeholder="Nota opcional"
                           value={newSupNota}
                           onChange={(e) => setNewSupNota(e.target.value)}
                           onKeyDown={(e) => {

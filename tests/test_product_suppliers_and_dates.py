@@ -177,13 +177,18 @@ def test_migracion_016_backfill_es_principal_y_unicidad():
     )
     conn.commit()
 
-    nuevas = ejecutar_migraciones(conn, directorio=MIGRATIONS_DIR)
+    nuevas = ejecutar_migraciones(conn, hasta_version=16, directorio=MIGRATIONS_DIR)
     assert nuevas == [16]
+
+    # Luego aplicar 017 y validar readiness completo
+    nuevas_17 = ejecutar_migraciones(conn, directorio=MIGRATIONS_DIR)
+    assert nuevas_17 == [17]
 
     readiness = comprobar_preparacion_esquema(conn)
     assert readiness["status"] == "PREPARADO"
     assert readiness["listo"] is True
     assert 16 in readiness["versiones_aplicadas"]
+    assert 17 in readiness["versiones_aplicadas"]
 
     # Producto 1: preservó 'Vinería Tonel' como es_principal = 1
     p1_princ = conn.execute(
@@ -497,3 +502,254 @@ def test_smart_delete_fisico_limpia_producto_proveedores(admin_client, migrated_
         "SELECT COUNT(*) FROM producto_proveedores WHERE producto_id = ?;", (pid,)
     ).fetchone()[0]
     assert cnt_despues == 0
+
+
+def test_migracion_017_backfill_costo_normal_y_promo_null():
+    """Verifica que la migración 017:
+    - Agrega costo_normal y costo_promo en productos y producto_proveedores.
+    - Backfill idempotente deja costo_normal = costo y costo_promo = NULL en todos los históricos.
+    - Readiness reporta PREPARADO con versión 17.
+    """
+    conn = sqlite3.connect(":memory:")
+    conn.execute("PRAGMA foreign_keys = ON;")
+    ejecutar_migraciones(conn, hasta_version=16, directorio=MIGRATIONS_DIR)
+
+    conn.execute(
+        """
+        INSERT INTO productos (id, nombre, categoria, proveedor, unidad, costo, precio_dia, precio_noche, activo)
+        VALUES (10, 'Gaseosa 2.25L', 'Bebidas e Infusiones', 'Coca-Cola', 'Unidad', 1471.28, 2200, 2200, 1);
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO producto_proveedores (producto_id, proveedor, costo, es_principal)
+        VALUES (10, 'Coca-Cola', 1471.28, 1);
+        """
+    )
+    conn.commit()
+
+    nuevas = ejecutar_migraciones(conn, directorio=MIGRATIONS_DIR)
+    assert nuevas == [17]
+    # Reejecución idempotente
+    assert ejecutar_migraciones(conn, directorio=MIGRATIONS_DIR) == []
+
+    p_nulls = conn.execute("SELECT COUNT(*) FROM productos WHERE costo_normal IS NULL;").fetchone()[0]
+    pp_nulls = conn.execute("SELECT COUNT(*) FROM producto_proveedores WHERE costo_normal IS NULL;").fetchone()[0]
+    assert p_nulls == 0
+    assert pp_nulls == 0
+
+    row_p = conn.execute("SELECT costo, costo_normal, costo_promo FROM productos WHERE id = 10;").fetchone()
+    assert row_p == (1471.28, 1471.28, None)
+
+    row_pp = conn.execute("SELECT costo, costo_normal, costo_promo FROM producto_proveedores WHERE producto_id = 10;").fetchone()
+    assert row_pp == (1471.28, 1471.28, None)
+
+    readiness = comprobar_preparacion_esquema(conn)
+    assert readiness["status"] == "PREPARADO"
+    assert readiness["listo"] is True
+    conn.close()
+
+
+def test_costo_normal_vs_promo_validaciones_legacy_y_congelamiento_ticket_items(
+    admin_client, migrated_conn
+):
+    """Verifica el flujo completo de Costo Normal vs Costo Promo:
+    1. Alta con costo_normal + costo_promo (con 2 decimales): productos.costo = costo_promo, costo_normal intacto.
+    2. Validaciones estrictas: rechaza costo_promo >= costo_normal y costo_promo <= 0 (producto y preventista).
+    3. Venta registrada con promo activa congela costo_promo en ticket_items.
+    4. Quitar promo (costo_promo = null): productos.costo vuelve a costo_normal y actualiza fecha_costo_actualizado.
+    5. Venta posterior congela costo_normal sin alterar el ticket vendido anteriormente.
+    6. Retrocompatibilidad con payloads legacy que envían solo { costo }.
+    7. Sincronización desde Comparador de Preventistas (POST/PATCH/activate) propagando los 3 campos.
+    """
+    # 1. Alta con decimales y promo activa
+    res_create = admin_client.post(
+        "/api/catalog",
+        json={
+            "nombre": "Coca Cola 1.5L Promo",
+            "categoria": "Bebidas e Infusiones",
+            "proveedor": "Coca-Cola",
+            "unidad": "Unidad",
+            "costo_normal": 1471.28,
+            "costo_promo": 1103.46,
+            "precio_venta": 2000,
+        },
+    )
+    assert res_create.status_code == 201
+    prod = res_create.json()
+    pid = prod["id_producto"]
+    assert prod["costo_normal"] == 1471.28
+    assert prod["costo_promo"] == 1103.46
+    assert prod["costo"] == 1103.46
+    assert len(prod["proveedores"]) == 1
+    assert prod["proveedores"][0]["costo_normal"] == 1471.28
+    assert prod["proveedores"][0]["costo_promo"] == 1103.46
+    assert prod["proveedores"][0]["costo"] == 1103.46
+
+    # 2. Validaciones estrictas (rechazar >= normal o <= 0)
+    res_inv_eq = admin_client.post(
+        "/api/catalog",
+        json={
+            "nombre": "Producto Invalido Igual",
+            "categoria": "Otros",
+            "proveedor": "General",
+            "unidad": "Unidad",
+            "costo_normal": 1000,
+            "costo_promo": 1000,
+            "precio_venta": 1500,
+        },
+    )
+    assert res_inv_eq.status_code == 400
+
+    res_inv_gt = admin_client.patch(
+        f"/api/catalog/{pid}",
+        json={"costo_normal": 1000, "costo_promo": 1200},
+    )
+    assert res_inv_gt.status_code == 400
+
+    res_inv_zero = admin_client.patch(
+        f"/api/catalog/{pid}",
+        json={"costo_normal": 1000, "costo_promo": 0},
+    )
+    assert res_inv_zero.status_code == 400
+
+    res_inv_sup = admin_client.post(
+        f"/api/catalog/{pid}/suppliers",
+        json={"proveedor": "Yaguar", "costo_normal": 1400, "costo_promo": 1500},
+    )
+    assert res_inv_sup.status_code == 400
+
+    # 3. Registrar venta #1 mientras hay promo activa -> congela costo_promo (1103.46) en ticket_items
+    res_v1 = admin_client.post(
+        "/api/sales",
+        json={
+            "ticket": {
+                "ticket_id": "T-PROMO-001",
+                "fecha": "2026-12-01 12:00:00",
+                "total_venta": 2000,
+                "monto_efectivo": 2000,
+                "monto_transf": 0,
+                "metodo_pago": "EFECTIVO",
+            },
+            "items": [
+                {
+                    "producto": "Coca Cola 1.5L Promo",
+                    "cantidad": 1,
+                    "unidad": "Unidad",
+                    "precio_unit": 2000,
+                    "subtotal": 2000,
+                }
+            ],
+        },
+    )
+    assert res_v1.status_code == 201
+    c_item_1 = migrated_conn.execute(
+        "SELECT costo_unitario FROM ticket_items WHERE ticket_id = 'T-PROMO-001';"
+    ).fetchone()[0]
+    assert pytest.approx(float(c_item_1), abs=1e-4) == 1103.46
+
+    # 4. Quitar promo (costo_promo = null) -> productos.costo vuelve a costo_normal y actualiza fecha_costo_actualizado
+    fecha_base = "2026-08-01 10:00:00"
+    migrated_conn.execute(
+        "UPDATE productos SET fecha_costo_actualizado = ? WHERE id = ?;",
+        (fecha_base, pid),
+    )
+    migrated_conn.execute(
+        "UPDATE producto_proveedores SET fecha_actualizacion_costo = ? WHERE producto_id = ?;",
+        (fecha_base, pid),
+    )
+    migrated_conn.commit()
+
+    res_clear = admin_client.patch(
+        f"/api/catalog/{pid}",
+        json={"costo_normal": 1471.28, "costo_promo": None},
+    )
+    assert res_clear.status_code == 200
+    p_cleared = res_clear.json()
+    assert p_cleared["costo_normal"] == 1471.28
+    assert p_cleared["costo_promo"] is None
+    assert p_cleared["costo"] == 1471.28
+    assert p_cleared["fecha_costo_actualizado"] != fecha_base
+    assert p_cleared["proveedores"][0]["costo_promo"] is None
+    assert p_cleared["proveedores"][0]["costo"] == 1471.28
+    assert p_cleared["proveedores"][0]["fecha_actualizacion_costo"] != fecha_base
+
+    # 5. Registrar venta #2 tras quitar la promo -> congela costo_normal (1471.28), sin alterar T-PROMO-001
+    res_v2 = admin_client.post(
+        "/api/sales",
+        json={
+            "ticket": {
+                "ticket_id": "T-NORMAL-002",
+                "fecha": "2026-12-02 12:00:00",
+                "total_venta": 2000,
+                "monto_efectivo": 2000,
+                "monto_transf": 0,
+                "metodo_pago": "EFECTIVO",
+            },
+            "items": [
+                {
+                    "producto": "Coca Cola 1.5L Promo",
+                    "cantidad": 1,
+                    "unidad": "Unidad",
+                    "precio_unit": 2000,
+                    "subtotal": 2000,
+                }
+            ],
+        },
+    )
+    assert res_v2.status_code == 201
+    c_item_2 = migrated_conn.execute(
+        "SELECT costo_unitario FROM ticket_items WHERE ticket_id = 'T-NORMAL-002';"
+    ).fetchone()[0]
+    c_item_1_after = migrated_conn.execute(
+        "SELECT costo_unitario FROM ticket_items WHERE ticket_id = 'T-PROMO-001';"
+    ).fetchone()[0]
+    assert pytest.approx(float(c_item_2), abs=1e-4) == 1471.28
+    assert pytest.approx(float(c_item_1_after), abs=1e-4) == 1103.46
+
+    # 6. Retrocompatibilidad con payloads legacy que envían solo { costo }
+    res_legacy_create = admin_client.post(
+        "/api/catalog",
+        json={
+            "nombre": "Alfajor Legacy",
+            "categoria": "Galletitas y Alfajores",
+            "proveedor": "Distribuidora",
+            "unidad": "Unidad",
+            "costo": 850,
+            "precio_venta": 1300,
+        },
+    )
+    assert res_legacy_create.status_code == 201
+    p_leg = res_legacy_create.json()
+    assert p_leg["costo"] == 850
+    assert p_leg["costo_normal"] == 850
+    assert p_leg["costo_promo"] is None
+
+    # 7. Comparador de preventistas: agregar con promo y activar propaga los 3 campos
+    res_sup_promo = admin_client.post(
+        f"/api/catalog/{pid}/suppliers",
+        json={
+            "proveedor": "Yaguar",
+            "costo_normal": 1450,
+            "costo_promo": 1150.5,
+            "nota": "Promo mes",
+            "activar": False,
+        },
+    )
+    assert res_sup_promo.status_code == 200
+    # Como activar=False, productos sigue con Coca-Cola (1471.28, sin promo)
+    assert res_sup_promo.json()["proveedor"] == "Coca-Cola"
+    assert res_sup_promo.json()["costo"] == 1471.28
+    yaguar_sup = next(s for s in res_sup_promo.json()["proveedores"] if s["proveedor"] == "Yaguar")
+    assert yaguar_sup["costo_normal"] == 1450
+    assert yaguar_sup["costo_promo"] == 1150.5
+    assert yaguar_sup["costo"] == 1150.5
+
+    res_act_yag = admin_client.post(f"/api/catalog/{pid}/suppliers/{yaguar_sup['id']}/activate")
+    assert res_act_yag.status_code == 200
+    p_yag = res_act_yag.json()
+    assert p_yag["proveedor"] == "Yaguar"
+    assert p_yag["costo_normal"] == 1450
+    assert p_yag["costo_promo"] == 1150.5
+    assert p_yag["costo"] == 1150.5
+

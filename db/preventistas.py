@@ -13,10 +13,15 @@ import sqlite3
 from typing import Any, Dict, List, Optional
 from db.catalog import _obtener_conexion_turso
 from db.admin_catalog import (
+    ErrorValidacionProducto,
     _asegurar_tabla_auditoria,
     _columnas_productos,
+    _hubo_cambio_costos,
+    _normalizar_monto,
+    _normalizar_monto_opcional,
     _tiene_tabla_producto_proveedores,
     _upsert_cotizacion_interna,
+    _validar_par_costos,
     _verificar_tabla_auditoria,
     crear_producto_turso,
     sincronizar_proveedor_activo,
@@ -101,9 +106,12 @@ def listar_productos_por_proveedor_turso(
         cerrar_al_terminar = True
 
     try:
+        cols_prod = _columnas_productos(conn)
+        col_cn = "COALESCE(costo_normal, costo) AS costo_normal" if "costo_normal" in cols_prod else "costo AS costo_normal"
+        col_cp = "costo_promo" if "costo_promo" in cols_prod else "NULL AS costo_promo"
         cursor = conn.execute(
-            """
-            SELECT id, nombre, categoria, proveedor, unidad, costo, precio_dia, margen_ratio, activo, fecha_actualizacion
+            f"""
+            SELECT id, nombre, categoria, proveedor, unidad, costo, precio_dia, margen_ratio, activo, fecha_actualizacion, {col_cn}, {col_cp}
             FROM productos
             WHERE LOWER(TRIM(proveedor)) = LOWER(TRIM(?))
             ORDER BY nombre COLLATE NOCASE ASC;
@@ -118,14 +126,16 @@ def listar_productos_por_proveedor_turso(
             cat = str(f[2]) if f[2] else "Otro"
             prov = str(f[3]) if f[3] else "General"
             uni = str(f[4]) if f[4] else "Unidad"
-            costo = float(f[5]) if f[5] is not None else 0.0
+            costo = _normalizar_monto(f[5]) if f[5] is not None else 0.0
             precio = float(f[6]) if f[6] is not None else 0.0
             margen_ratio = float(f[7]) if f[7] is not None else (
-                round((precio - costo) / costo, 4) if costo > 0 else 0.0
+                round((precio - float(costo)) / float(costo), 4) if float(costo) > 0 else 0.0
             )
             margen_pct = round(margen_ratio * 100, 1)
             activo = bool(f[8]) if f[8] is not None else True
             fecha_act = str(f[9]) if f[9] else ""
+            c_norm = _normalizar_monto(f[10]) if len(f) > 10 and f[10] is not None else costo
+            c_promo = _normalizar_monto_opcional(f[11]) if len(f) > 11 else None
 
             resultado.append({
                 "id_producto": p_id,
@@ -133,7 +143,9 @@ def listar_productos_por_proveedor_turso(
                 "categoria": cat,
                 "proveedor": prov,
                 "unidad": uni,
-                "costo": costo,
+                "costo": float(costo),
+                "costo_normal": float(c_norm),
+                "costo_promo": float(c_promo) if c_promo is not None else None,
                 "precio_dia": precio,
                 "precio_venta": precio,
                 "margen_ratio": margen_ratio,
@@ -186,16 +198,30 @@ def actualizar_precios_lote_preventista_turso(
             if p_id <= 0:
                 continue
 
-            nuevo_costo = float(item.get("costo", 0.0))
+            has_cn_col = "costo_normal" in cols_prod
+            has_cp_col = "costo_promo" in cols_prod
+            col_cn_sel = "COALESCE(costo_normal, costo) AS costo_normal" if has_cn_col else "costo AS costo_normal"
+            col_cp_sel = "costo_promo" if has_cp_col else "NULL AS costo_promo"
+
+            raw_cn_item = item.get("costo_normal")
+            raw_c_item = item.get("costo")
+            has_cp_item = "costo_promo" in item
+            raw_cp_item = item.get("costo_promo") if has_cp_item else None
+
+            cn_in = raw_cn_item if raw_cn_item is not None else (raw_c_item if raw_c_item is not None else 0.0)
+            try:
+                nuevo_cn, nuevo_cp, nuevo_costo_val = _validar_par_costos(cn_in, raw_cp_item)
+            except ErrorValidacionProducto as exc:
+                raise ErrorValidacionPreventistas(f"{exc} (producto ID {p_id}).") from exc
+
+            nuevo_costo = float(nuevo_costo_val)
             nuevo_precio = float(item.get("precio_venta", item.get("precio_dia", 0.0)))
 
-            if nuevo_costo < 0:
-                raise ErrorValidacionPreventistas(f"El costo no puede ser negativo para producto ID {p_id}.")
             if nuevo_precio <= 0:
                 raise ErrorValidacionPreventistas(f"El precio debe ser mayor a 0 para producto ID {p_id}.")
 
             cursor = conn.execute(
-                "SELECT costo, precio_dia, margen_ratio, nombre FROM productos WHERE id = ?;",
+                f"SELECT costo, precio_dia, margen_ratio, nombre, {col_cn_sel}, {col_cp_sel} FROM productos WHERE id = ?;",
                 (p_id,),
             )
             fila = cursor.fetchone()
@@ -205,8 +231,10 @@ def actualizar_precios_lote_preventista_turso(
             c_viejo = float(fila[0]) if fila[0] is not None else 0.0
             p_viejo = float(fila[1]) if fila[1] is not None else 0.0
             p_nombre = str(fila[3])
+            cn_viejo = float(fila[4]) if len(fila) > 4 and fila[4] is not None else c_viejo
+            cp_viejo = _normalizar_monto_opcional(fila[5]) if len(fila) > 5 else None
 
-            cambio_costo = abs(nuevo_costo - c_viejo) > 0.001
+            cambio_costo = _hubo_cambio_costos(cn_viejo, cp_viejo, c_viejo, nuevo_cn, nuevo_cp, nuevo_costo_val)
             cambio_precio = abs(nuevo_precio - p_viejo) > 0.001
 
             if cambio_costo or cambio_precio:
@@ -220,12 +248,18 @@ def actualizar_precios_lote_preventista_turso(
                     "fecha_actualizacion = ?",
                 ]
                 params_upd: List[Any] = [
-                    nuevo_costo,
+                    nuevo_costo_val,
                     nuevo_precio,
                     nuevo_precio,
                     nuevo_margen,
                     fecha_texto,
                 ]
+                if has_cn_col:
+                    sets.append("costo_normal = ?")
+                    params_upd.append(nuevo_cn)
+                if has_cp_col:
+                    sets.append("costo_promo = ?")
+                    params_upd.append(nuevo_cp)
                 if cambio_costo and "fecha_costo_actualizado" in cols_prod:
                     sets.append("fecha_costo_actualizado = ?")
                     params_upd.append(fecha_utc)
@@ -248,16 +282,20 @@ def actualizar_precios_lote_preventista_turso(
                         fecha_act=fecha_utc,
                         actualizar_nota=False,
                         activar=True,
+                        costo_normal=float(nuevo_cn),
+                        costo_promo=float(nuevo_cp) if nuevo_cp is not None else None,
                     )
                     sincronizar_proveedor_activo(
                         conn,
                         id_producto=p_id,
                         fecha_act=fecha_utc,
                         costo_anterior_override=c_viejo,
+                        costo_normal_anterior_override=cn_viejo,
+                        costo_promo_anterior_override=cp_viejo,
                     )
 
-                valores_ant = json.dumps({"costo": c_viejo, "precio_dia": p_viejo})
-                valores_nuev = json.dumps({"costo": nuevo_costo, "precio_dia": nuevo_precio, "margen_ratio": nuevo_margen})
+                valores_ant = json.dumps({"costo": c_viejo, "costo_normal": cn_viejo, "costo_promo": cp_viejo, "precio_dia": p_viejo})
+                valores_nuev = json.dumps({"costo": nuevo_costo_val, "costo_normal": nuevo_cn, "costo_promo": nuevo_cp, "precio_dia": nuevo_precio, "margen_ratio": nuevo_margen})
 
                 conn.execute(
                     """

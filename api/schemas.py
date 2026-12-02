@@ -21,24 +21,53 @@ class HealthResponse(BaseModel):
     db_connectivity: str
 
 
+def _normalizar_costo_promo_input(v: Any) -> Any:
+    """Convierte cadena vacía o espacios en None para interpretar como sin promoción."""
+    if v is None:
+        return None
+    if isinstance(v, str) and not v.strip():
+        return None
+    return v
+
+
+def _normalizar_monto_schema(val: Any) -> Union[int, float]:
+    num = round(float(val), 2)
+    return int(num) if num.is_integer() else num
+
+
 class ProductoProveedorOut(BaseModel):
     """Cotización de un preventista/proveedor asociada a un producto."""
 
     id: int
     proveedor: str
     costo: Union[int, float]
+    costo_normal: Optional[Union[int, float]] = None
+    costo_promo: Optional[Union[int, float]] = None
     nota: Optional[str] = None
     fecha_actualizacion_costo: Optional[str] = None
     es_principal: bool = False
+
+    @model_validator(mode="after")
+    def completar_costo_normal(self) -> "ProductoProveedorOut":
+        if self.costo_normal is None:
+            object.__setattr__(self, "costo_normal", self.costo)
+        return self
 
 
 class ProductoProveedorCreateIn(BaseModel):
     """Payload para agregar o actualizar (upsert) un preventista de un producto."""
 
     proveedor: str = Field(..., min_length=1)
-    costo: float = Field(..., ge=0)
+    costo: Optional[Union[int, float]] = Field(default=None, ge=0)
+    costo_normal: Optional[Union[int, float]] = Field(default=None, ge=0)
+    costo_promo: Optional[Union[int, float]] = None
     nota: Optional[str] = None
     activar: bool = False
+
+    @field_validator("costo_promo", mode="before")
+    @classmethod
+    def limpiar_costo_promo(cls, v: Any) -> Any:
+        return _normalizar_costo_promo_input(v)
 
     @field_validator("proveedor")
     @classmethod
@@ -53,9 +82,16 @@ class ProductoProveedorUpdateIn(BaseModel):
     """Payload para editar una cotización de preventista existente."""
 
     proveedor: Optional[str] = None
-    costo: Optional[float] = Field(default=None, ge=0)
+    costo: Optional[Union[int, float]] = Field(default=None, ge=0)
+    costo_normal: Optional[Union[int, float]] = Field(default=None, ge=0)
+    costo_promo: Optional[Union[int, float]] = None
     nota: Optional[str] = None
     activar: bool = False
+
+    @field_validator("costo_promo", mode="before")
+    @classmethod
+    def limpiar_costo_promo_upd(cls, v: Any) -> Any:
+        return _normalizar_costo_promo_input(v)
 
     @field_validator("proveedor")
     @classmethod
@@ -77,6 +113,8 @@ class ProductoCatalogo(BaseModel):
     proveedor: str
     unidad: str
     costo: Union[int, float]
+    costo_normal: Union[int, float]
+    costo_promo: Optional[Union[int, float]] = None
     margen_porcentaje: float
     precio_venta: int = Field(
         ...,
@@ -101,8 +139,18 @@ class ProductoCatalogo(BaseModel):
         # La fuente canónica única del precio de venta es PRECIO_DIA
         p_canonico = int(data.get("PRECIO_DIA", data.get("precio_dia", 0)))
         raw_costo = data.get("COSTO", data.get("costo", 0))
-        costo_num = float(raw_costo) if raw_costo is not None else 0.0
-        costo_val: Union[int, float] = int(costo_num) if costo_num.is_integer() else round(costo_num, 2)
+        costo_val: Union[int, float] = _normalizar_monto_schema(raw_costo if raw_costo is not None else 0.0)
+
+        raw_cn = data.get("costo_normal")
+        costo_normal_val: Union[int, float] = (
+            _normalizar_monto_schema(raw_cn) if raw_cn is not None else costo_val
+        )
+        raw_cp = data.get("costo_promo")
+        costo_promo_val: Optional[Union[int, float]] = (
+            _normalizar_monto_schema(raw_cp)
+            if raw_cp is not None and not (isinstance(raw_cp, str) and not raw_cp.strip())
+            else None
+        )
 
         raw_provs = data.get("proveedores") or []
         provs_out = [
@@ -122,6 +170,8 @@ class ProductoCatalogo(BaseModel):
             proveedor=str(data.get("PROVEEDOR", data.get("proveedor", "General"))).strip(),
             unidad=str(data.get("UNIDAD", data.get("unidad", "Unidad"))).strip(),
             costo=costo_val,
+            costo_normal=costo_normal_val,
+            costo_promo=costo_promo_val,
             margen_porcentaje=float(data.get("MARGEN_%", data.get("margen_porcentaje", 0.0))),
             precio_venta=p_canonico,
             precio_dia=p_canonico,
@@ -141,9 +191,16 @@ class ProductoCreateIn(BaseModel):
     categoria: str = Field(default="Otro")
     proveedor: str = Field(default="General")
     unidad: str = Field(default="Unidad")
-    costo: int = Field(default=0, ge=0)
+    costo: Optional[Union[int, float]] = Field(default=None, ge=0)
+    costo_normal: Optional[Union[int, float]] = Field(default=None, ge=0)
+    costo_promo: Optional[Union[int, float]] = None
     precio_venta: int = Field(..., gt=0)
     activo: bool = Field(default=True)
+
+    @field_validator("costo_promo", mode="before")
+    @classmethod
+    def limpiar_costo_promo_create(cls, v: Any) -> Any:
+        return _normalizar_costo_promo_input(v)
 
     @field_validator("nombre")
     @classmethod
@@ -162,8 +219,15 @@ class ProductoUpdateIn(BaseModel):
     proveedor: Optional[str] = None
     unidad: Optional[str] = None
     costo: Optional[Union[int, float]] = Field(default=None, ge=0)
+    costo_normal: Optional[Union[int, float]] = Field(default=None, ge=0)
+    costo_promo: Optional[Union[int, float]] = None
     precio_venta: Optional[int] = Field(default=None, gt=0)
     activo: Optional[bool] = None
+
+    @field_validator("costo_promo", mode="before")
+    @classmethod
+    def limpiar_costo_promo_update(cls, v: Any) -> Any:
+        return _normalizar_costo_promo_input(v)
 
     @field_validator("nombre")
     @classmethod
@@ -233,7 +297,7 @@ class ItemVentaInput(BaseModel):
         default=None,
         validation_alias=AliasChoices("metodo_pago", "METODO_PAGO"),
     )
-    costo_unitario: Optional[int] = Field(
+    costo_unitario: Optional[Union[int, float]] = Field(
         default=None,
         ge=0,
         validation_alias=AliasChoices("costo_unitario", "COSTO_UNITARIO"),
@@ -401,7 +465,7 @@ class ItemVentaOut(BaseModel):
     precio_unitario: int
     subtotal: int
     metodo_pago: str
-    costo_unitario: Optional[int] = None
+    costo_unitario: Optional[Union[int, float]] = None
 
 
 class VentaAuditoriaOut(BaseModel):
@@ -781,7 +845,9 @@ class CambioPrecioPreventistaIn(BaseModel):
     """Ítem para actualización de costo y precio de venta."""
 
     id_producto: int = Field(..., gt=0, description="ID del producto en catálogo")
-    costo: float = Field(..., ge=0, description="Costo de compra unitario")
+    costo: Optional[float] = Field(default=None, ge=0, description="Costo de compra unitario")
+    costo_normal: Optional[float] = Field(default=None, ge=0, description="Costo normal sin descuento")
+    costo_promo: Optional[float] = Field(default=None, description="Costo promocional opcional")
     precio_venta: float = Field(..., gt=0, description="Precio de venta unitario")
 
 

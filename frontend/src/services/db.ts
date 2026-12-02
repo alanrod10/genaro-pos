@@ -954,12 +954,33 @@ function asegurarProveedoresInicialesDemo(prod: Producto): Producto {
       : [];
   }
 
+  const costoNormalBase =
+    prod.costo_normal !== undefined && prod.costo_normal !== null
+      ? Number(prod.costo_normal)
+      : Number(prod.costo || 0);
+  const costoPromoBase =
+    prod.costo_promo !== undefined && prod.costo_promo !== null
+      ? Number(prod.costo_promo)
+      : null;
+
   return {
     ...prod,
+    costo_normal: costoNormalBase,
+    costo_promo: costoPromoBase,
     activo: prod.activo !== undefined ? prod.activo : true,
     fecha_costo_actualizado: prod.fecha_costo_actualizado ?? null,
     fecha_precio_actualizado: prod.fecha_precio_actualizado ?? null,
-    proveedores,
+    proveedores: proveedores.map((s) => ({
+      ...s,
+      costo_normal:
+        s.costo_normal !== undefined && s.costo_normal !== null
+          ? Number(s.costo_normal)
+          : Number(s.costo || 0),
+      costo_promo:
+        s.costo_promo !== undefined && s.costo_promo !== null
+          ? Number(s.costo_promo)
+          : null,
+    })),
   };
 }
 
@@ -1013,6 +1034,69 @@ export async function listarProductosDemo(
   });
 }
 
+function normalizarMontoDemo(val: number): number {
+  const rounded = Number(Number(val).toFixed(2));
+  return Number.isInteger(rounded) ? rounded : rounded;
+}
+
+function validarParCostosDemo(
+  costoNormalRaw: number | string | undefined,
+  costoPromoRaw: number | string | null | undefined
+): { costoNormal: number; costoPromo: number | null; costo: number } {
+  const cnNum = Number(costoNormalRaw ?? 0);
+  if (!Number.isFinite(cnNum) || cnNum < 0) {
+    throw new Error("El costo normal debe ser un número mayor o igual a cero.");
+  }
+  const costoNormal = normalizarMontoDemo(cnNum);
+
+  let costoPromo: number | null = null;
+  const hasPromo =
+    costoPromoRaw !== null &&
+    costoPromoRaw !== undefined &&
+    !(typeof costoPromoRaw === "string" && !costoPromoRaw.trim());
+
+  if (hasPromo) {
+    const cpNum = Number(costoPromoRaw);
+    if (!Number.isFinite(cpNum)) {
+      throw new Error("El costo con descuento (promo) debe ser un número válido.");
+    }
+    const cpRounded = normalizarMontoDemo(cpNum);
+    if (costoNormal <= 0) {
+      throw new Error("Para cargar un costo con descuento (promo), el costo normal debe ser mayor a cero.");
+    }
+    if (cpRounded <= 0) {
+      throw new Error("El costo con descuento (promo) debe ser mayor a cero.");
+    }
+    if (cpRounded >= costoNormal) {
+      throw new Error("El costo con descuento (promo) debe ser estrictamente menor al costo normal.");
+    }
+    costoPromo = cpRounded;
+  }
+
+  return {
+    costoNormal,
+    costoPromo,
+    costo: costoPromo !== null ? costoPromo : costoNormal,
+  };
+}
+
+function huboCambioCostosDemo(
+  cnAnt: number,
+  cpAnt: number | null | undefined,
+  cAnt: number,
+  cnNuev: number,
+  cpNuev: number | null | undefined,
+  cNuev: number
+): boolean {
+  if (Math.abs(Number(cnAnt || 0) - Number(cnNuev || 0)) > 1e-6) return true;
+  if (Math.abs(Number(cAnt || 0) - Number(cNuev || 0)) > 1e-6) return true;
+  const antNull = cpAnt === null || cpAnt === undefined;
+  const nuevNull = cpNuev === null || cpNuev === undefined;
+  if (antNull !== nuevNull) return true;
+  if (!antNull && !nuevNull && Math.abs(Number(cpAnt) - Number(cpNuev)) > 1e-6) return true;
+  return false;
+}
+
 export async function crearProductoDemo(
   datos: ProductoInput
 ): Promise<Producto> {
@@ -1029,7 +1113,8 @@ export async function crearProductoDemo(
 
   const maxId = productos.reduce((max, p) => Math.max(max, p.id_producto), 0);
   const nuevoId = maxId + 1;
-  const costo = Math.round(Number(datos.costo) || 0);
+  const cnIn = datos.costo_normal !== undefined ? datos.costo_normal : (datos.costo ?? 0);
+  const { costoNormal, costoPromo, costo } = validarParCostosDemo(cnIn, datos.costo_promo);
   const precio = Math.round(Number(datos.precio_venta) || 0);
   const margen = costo > 0 ? parseFloat(((precio - costo) / costo).toFixed(4)) : 0.0;
   const nowIso = new Date().toISOString();
@@ -1043,6 +1128,8 @@ export async function crearProductoDemo(
           producto_id: nuevoId,
           proveedor: provLimpio,
           costo,
+          costo_normal: costoNormal,
+          costo_promo: costoPromo,
           nota: null,
           fecha_actualizacion_costo: nowIso,
           es_principal: true,
@@ -1057,6 +1144,8 @@ export async function crearProductoDemo(
     proveedor: provLimpio,
     unidad: datos.unidad.trim() || "Unidad",
     costo,
+    costo_normal: costoNormal,
+    costo_promo: costoPromo,
     precio_venta: precio,
     precio_dia: precio,
     precio_noche: precio,
@@ -1101,11 +1190,40 @@ export async function editarProductoDemo(
 
   const nowIso = new Date().toISOString();
   const costoAnterior = Number(actual.costo || 0);
+  const cnAnterior = Number(actual.costo_normal ?? costoAnterior);
+  const cpAnterior = actual.costo_promo ?? null;
   const precioAnterior = Number(actual.precio_venta ?? actual.precio_dia ?? 0);
   const provAnterior = (actual.proveedor || "General").trim();
 
-  let costoFinal =
-    cambios.costo !== undefined ? Math.round(Number(cambios.costo) || 0) : costoAnterior;
+  let costoFinal = costoAnterior;
+  let cnFinal = cnAnterior;
+  let cpFinal: number | null = cpAnterior;
+  let cambioCostoReal = false;
+
+  const hasCnKey = cambios.costo_normal !== undefined && cambios.costo_normal !== null;
+  const hasCpKey = Object.prototype.hasOwnProperty.call(cambios, "costo_promo");
+  const hasCKey = cambios.costo !== undefined && cambios.costo !== null;
+
+  if (hasCnKey || hasCpKey || hasCKey) {
+    let cnIn: number;
+    let cpIn: number | null | undefined;
+    if (hasCnKey) {
+      cnIn = Number(cambios.costo_normal);
+      cpIn = hasCpKey ? cambios.costo_promo : cpAnterior;
+    } else if (hasCKey) {
+      cnIn = Number(cambios.costo);
+      cpIn = hasCpKey ? cambios.costo_promo : null;
+    } else {
+      cnIn = cnAnterior;
+      cpIn = cambios.costo_promo;
+    }
+    const res = validarParCostosDemo(cnIn, cpIn);
+    cnFinal = res.costoNormal;
+    cpFinal = res.costoPromo;
+    costoFinal = res.costo;
+    cambioCostoReal = huboCambioCostosDemo(cnAnterior, cpAnterior, costoAnterior, cnFinal, cpFinal, costoFinal);
+  }
+
   const precioFinal =
     cambios.precio_venta !== undefined
       ? Math.round(Number(cambios.precio_venta) || 0)
@@ -1114,7 +1232,6 @@ export async function editarProductoDemo(
     cambios.proveedor !== undefined ? cambios.proveedor.trim() || "General" : provAnterior;
 
   const cambioPrecioReal = Math.abs(precioFinal - precioAnterior) > 1e-6;
-  const cambioCostoReal = cambios.costo !== undefined && Math.abs(costoFinal - costoAnterior) > 1e-6;
   const cambioProvReal =
     cambios.proveedor !== undefined && provFinal.toLowerCase() !== provAnterior.toLowerCase();
 
@@ -1129,11 +1246,20 @@ export async function editarProductoDemo(
     );
     if (idx >= 0) {
       const prev = proveedores[idx];
-      const cambioCotCosto = Math.abs(costoFinal - Number(prev.costo || 0)) > 1e-6;
+      const cambioCotCosto = huboCambioCostosDemo(
+        Number(prev.costo_normal ?? prev.costo ?? 0),
+        prev.costo_promo ?? null,
+        Number(prev.costo || 0),
+        cnFinal,
+        cpFinal,
+        costoFinal
+      );
       proveedores[idx] = {
         ...prev,
         proveedor: provFinal,
         costo: costoFinal,
+        costo_normal: cnFinal,
+        costo_promo: cpFinal,
         fecha_actualizacion_costo: cambioCotCosto ? nowIso : (prev.fecha_actualizacion_costo ?? null),
         es_principal: true,
       };
@@ -1144,6 +1270,8 @@ export async function editarProductoDemo(
         producto_id: id_producto,
         proveedor: provFinal,
         costo: costoFinal,
+        costo_normal: cnFinal,
+        costo_promo: cpFinal,
         nota: null,
         fecha_actualizacion_costo: nowIso,
         es_principal: true,
@@ -1154,10 +1282,14 @@ export async function editarProductoDemo(
     if (sync.activo) {
       provFinal = sync.activo.proveedor;
       costoFinal = sync.activo.costo;
-      if (Math.abs(costoFinal - costoAnterior) > 1e-6) {
+      cnFinal = sync.activo.costo_normal ?? sync.activo.costo;
+      cpFinal = sync.activo.costo_promo ?? null;
+      if (huboCambioCostosDemo(cnAnterior, cpAnterior, costoAnterior, cnFinal, cpFinal, costoFinal)) {
         fechaCosto = nowIso;
       }
     }
+  } else if (cambioCostoReal) {
+    fechaCosto = nowIso;
   }
 
   const margen = costoFinal > 0 ? parseFloat(((precioFinal - costoFinal) / costoFinal).toFixed(4)) : 0.0;
@@ -1170,6 +1302,8 @@ export async function editarProductoDemo(
     proveedor: provFinal,
     unidad: cambios.unidad !== undefined ? cambios.unidad.trim() : actual.unidad,
     costo: costoFinal,
+    costo_normal: cnFinal,
+    costo_promo: cpFinal,
     precio_venta: precioFinal,
     precio_dia: precioFinal,
     precio_noche: precioFinal,
@@ -1205,10 +1339,11 @@ export async function agregarProveedorProductoDemo(
   if (!provLimpio) {
     throw new Error("El nombre del preventista es obligatorio.");
   }
-  const costoNum = Number(datos.costo);
-  if (!Number.isFinite(costoNum) || costoNum < 0) {
-    throw new Error("El costo del preventista debe ser mayor o igual a cero.");
+  const cnIn = datos.costo_normal !== undefined ? datos.costo_normal : datos.costo;
+  if (cnIn === undefined || cnIn === null) {
+    throw new Error("El costo del preventista es obligatorio.");
   }
+  const { costoNormal, costoPromo, costo: costoNum } = validarParCostosDemo(cnIn, datos.costo_promo);
 
   const nowIso = new Date().toISOString();
   const tieneNota = Object.prototype.hasOwnProperty.call(datos, "nota");
@@ -1228,11 +1363,20 @@ export async function agregarProveedorProductoDemo(
 
   if (idx >= 0) {
     const prev = proveedores[idx];
-    const cambioCosto = Math.abs(costoNum - Number(prev.costo || 0)) > 1e-6;
+    const cambioCosto = huboCambioCostosDemo(
+      Number(prev.costo_normal ?? prev.costo ?? 0),
+      prev.costo_promo ?? null,
+      Number(prev.costo || 0),
+      costoNormal,
+      costoPromo,
+      costoNum
+    );
     proveedores[idx] = {
       ...prev,
       proveedor: provLimpio,
       costo: costoNum,
+      costo_normal: costoNormal,
+      costo_promo: costoPromo,
       nota: tieneNota ? notaLimpia : (prev.nota ?? null),
       fecha_actualizacion_costo: cambioCosto ? nowIso : (prev.fecha_actualizacion_costo ?? null),
       es_principal: activar ? true : Boolean(prev.es_principal),
@@ -1244,6 +1388,8 @@ export async function agregarProveedorProductoDemo(
       producto_id: id_producto,
       proveedor: provLimpio,
       costo: costoNum,
+      costo_normal: costoNormal,
+      costo_promo: costoPromo,
       nota: notaLimpia,
       fecha_actualizacion_costo: nowIso,
       es_principal: activar,
@@ -1254,9 +1400,13 @@ export async function agregarProveedorProductoDemo(
   proveedores = sync.proveedores;
   const ganador = sync.activo;
   const costoAnterior = Number(actual.costo || 0);
+  const cnAnterior = Number(actual.costo_normal ?? costoAnterior);
+  const cpAnterior = actual.costo_promo ?? null;
   const nuevoProv = ganador ? ganador.proveedor : actual.proveedor;
   const nuevoCosto = ganador ? ganador.costo : actual.costo;
-  const cambioCostoProd = Math.abs(nuevoCosto - costoAnterior) > 1e-6;
+  const nuevoCn = ganador ? (ganador.costo_normal ?? ganador.costo) : cnAnterior;
+  const nuevoCp = ganador ? (ganador.costo_promo ?? null) : cpAnterior;
+  const cambioCostoProd = huboCambioCostosDemo(cnAnterior, cpAnterior, costoAnterior, nuevoCn, nuevoCp, nuevoCosto);
   const precio = Number(actual.precio_venta ?? actual.precio_dia ?? 0);
   const margen = nuevoCosto > 0 ? parseFloat(((precio - nuevoCosto) / nuevoCosto).toFixed(4)) : 0.0;
 
@@ -1264,6 +1414,8 @@ export async function agregarProveedorProductoDemo(
     ...actual,
     proveedor: nuevoProv,
     costo: nuevoCosto,
+    costo_normal: nuevoCn,
+    costo_promo: nuevoCp,
     margen_porcentaje: margen,
     fecha_costo_actualizado: cambioCostoProd ? nowIso : (actual.fecha_costo_actualizado ?? null),
     proveedores,
@@ -1313,14 +1465,37 @@ export async function actualizarProveedorProductoDemo(
     }
   }
 
-  let nuevoCosto = Number(prev.costo || 0);
+  const prevCosto = Number(prev.costo || 0);
+  const prevCn = Number(prev.costo_normal ?? prevCosto);
+  const prevCp = prev.costo_promo ?? null;
+
+  let nuevoCosto = prevCosto;
+  let nuevoCn = prevCn;
+  let nuevoCp: number | null = prevCp;
   let cambioCosto = false;
-  if (cambios.costo !== undefined) {
-    nuevoCosto = Number(cambios.costo);
-    if (!Number.isFinite(nuevoCosto) || nuevoCosto < 0) {
-      throw new Error("El costo debe ser mayor o igual a cero.");
+
+  const hasCnKey = cambios.costo_normal !== undefined && cambios.costo_normal !== null;
+  const hasCpKey = Object.prototype.hasOwnProperty.call(cambios, "costo_promo");
+  const hasCKey = cambios.costo !== undefined && cambios.costo !== null;
+
+  if (hasCnKey || hasCpKey || hasCKey) {
+    let cnIn: number;
+    let cpIn: number | null | undefined;
+    if (hasCnKey) {
+      cnIn = Number(cambios.costo_normal);
+      cpIn = hasCpKey ? cambios.costo_promo : prevCp;
+    } else if (hasCKey) {
+      cnIn = Number(cambios.costo);
+      cpIn = hasCpKey ? cambios.costo_promo : null;
+    } else {
+      cnIn = prevCn;
+      cpIn = cambios.costo_promo;
     }
-    cambioCosto = Math.abs(nuevoCosto - Number(prev.costo || 0)) > 1e-6;
+    const res = validarParCostosDemo(cnIn, cpIn);
+    nuevoCn = res.costoNormal;
+    nuevoCp = res.costoPromo;
+    nuevoCosto = res.costo;
+    cambioCosto = huboCambioCostosDemo(prevCn, prevCp, prevCosto, nuevoCn, nuevoCp, nuevoCosto);
   }
 
   let nuevaNota = prev.nota ?? null;
@@ -1340,6 +1515,8 @@ export async function actualizarProveedorProductoDemo(
     ...prev,
     proveedor: nuevoProv,
     costo: nuevoCosto,
+    costo_normal: nuevoCn,
+    costo_promo: nuevoCp,
     nota: nuevaNota,
     fecha_actualizacion_costo: cambioCosto ? nowIso : (prev.fecha_actualizacion_costo ?? null),
     es_principal: activar ? true : Boolean(prev.es_principal),
@@ -1349,9 +1526,13 @@ export async function actualizarProveedorProductoDemo(
   proveedores = sync.proveedores;
   const ganador = sync.activo;
   const costoAnterior = Number(actual.costo || 0);
+  const cnAnterior = Number(actual.costo_normal ?? costoAnterior);
+  const cpAnterior = actual.costo_promo ?? null;
   const ganadorProv = ganador ? ganador.proveedor : actual.proveedor;
   const ganadorCosto = ganador ? ganador.costo : actual.costo;
-  const cambioCostoProd = Math.abs(ganadorCosto - costoAnterior) > 1e-6;
+  const ganadorCn = ganador ? (ganador.costo_normal ?? ganador.costo) : cnAnterior;
+  const ganadorCp = ganador ? (ganador.costo_promo ?? null) : cpAnterior;
+  const cambioCostoProd = huboCambioCostosDemo(cnAnterior, cpAnterior, costoAnterior, ganadorCn, ganadorCp, ganadorCosto);
   const precio = Number(actual.precio_venta ?? actual.precio_dia ?? 0);
   const margen = ganadorCosto > 0 ? parseFloat(((precio - ganadorCosto) / ganadorCosto).toFixed(4)) : 0.0;
 
@@ -1359,6 +1540,8 @@ export async function actualizarProveedorProductoDemo(
     ...actual,
     proveedor: ganadorProv,
     costo: ganadorCosto,
+    costo_normal: ganadorCn,
+    costo_promo: ganadorCp,
     margen_porcentaje: margen,
     fecha_costo_actualizado: cambioCostoProd ? nowIso : (actual.fecha_costo_actualizado ?? null),
     proveedores,
@@ -1394,7 +1577,11 @@ export async function activarProveedorProductoDemo(
   const ganador = sync.activo!;
   const nowIso = new Date().toISOString();
   const costoAnterior = Number(actual.costo || 0);
-  const cambioCostoProd = Math.abs(ganador.costo - costoAnterior) > 1e-6;
+  const cnAnterior = Number(actual.costo_normal ?? costoAnterior);
+  const cpAnterior = actual.costo_promo ?? null;
+  const ganadorCn = ganador.costo_normal ?? ganador.costo;
+  const ganadorCp = ganador.costo_promo ?? null;
+  const cambioCostoProd = huboCambioCostosDemo(cnAnterior, cpAnterior, costoAnterior, ganadorCn, ganadorCp, ganador.costo);
   const precio = Number(actual.precio_venta ?? actual.precio_dia ?? 0);
   const margen = ganador.costo > 0 ? parseFloat(((precio - ganador.costo) / ganador.costo).toFixed(4)) : 0.0;
 
@@ -1402,6 +1589,8 @@ export async function activarProveedorProductoDemo(
     ...actual,
     proveedor: ganador.proveedor,
     costo: ganador.costo,
+    costo_normal: ganadorCn,
+    costo_promo: ganadorCp,
     margen_porcentaje: margen,
     fecha_costo_actualizado: cambioCostoProd ? nowIso : (actual.fecha_costo_actualizado ?? null),
     proveedores: sync.proveedores,
@@ -1445,7 +1634,11 @@ export async function eliminarProveedorProductoDemo(
   } else {
     const ganador = sync.activo!;
     const costoAnterior = Number(actual.costo || 0);
-    const cambioCostoProd = Math.abs(ganador.costo - costoAnterior) > 1e-6;
+    const cnAnterior = Number(actual.costo_normal ?? costoAnterior);
+    const cpAnterior = actual.costo_promo ?? null;
+    const ganadorCn = ganador.costo_normal ?? ganador.costo;
+    const ganadorCp = ganador.costo_promo ?? null;
+    const cambioCostoProd = huboCambioCostosDemo(cnAnterior, cpAnterior, costoAnterior, ganadorCn, ganadorCp, ganador.costo);
     const precio = Number(actual.precio_venta ?? actual.precio_dia ?? 0);
     const margen = ganador.costo > 0 ? parseFloat(((precio - ganador.costo) / ganador.costo).toFixed(4)) : 0.0;
 
@@ -1453,6 +1646,8 @@ export async function eliminarProveedorProductoDemo(
       ...actual,
       proveedor: ganador.proveedor,
       costo: ganador.costo,
+      costo_normal: ganadorCn,
+      costo_promo: ganadorCp,
       margen_porcentaje: margen,
       fecha_costo_actualizado: cambioCostoProd ? nowIso : (actual.fecha_costo_actualizado ?? null),
       proveedores: restantes,

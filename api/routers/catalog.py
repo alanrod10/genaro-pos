@@ -125,7 +125,12 @@ def update_product(
     conn: Optional[Any] = Depends(get_db_connection),
 ) -> ProductoCatalogo:
     """Actualiza granularmente campos de un producto por su ID."""
-    cambios = {k: v for k, v in payload.model_dump().items() if v is not None}
+    raw_dump = payload.model_dump(exclude_unset=True)
+    cambios = {
+        k: v
+        for k, v in raw_dump.items()
+        if v is not None or k == "costo_promo"
+    }
     if not cambios:
         # Sin modificaciones
         from db.admin_catalog import obtener_producto_por_id_turso

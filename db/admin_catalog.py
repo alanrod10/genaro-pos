@@ -46,10 +46,77 @@ def _normalizar_monto(valor: Any) -> Union[int, float]:
     """Normaliza un monto numérico a int si es entero exacto, o float redondeado a 2 decimales."""
     if valor is None:
         return 0
-    num = float(valor)
+    num = round(float(valor), 2)
     if num.is_integer():
         return int(num)
-    return round(num, 2)
+    return num
+
+
+def _normalizar_monto_opcional(valor: Any) -> Optional[Union[int, float]]:
+    """Normaliza un monto opcional (None o string vacío -> None; número -> int o float 2 dec)."""
+    if valor is None:
+        return None
+    if isinstance(valor, str) and not valor.strip():
+        return None
+    return _normalizar_monto(valor)
+
+
+def _hubo_cambio_costos(
+    cn_ant: Any,
+    cp_ant: Any,
+    c_ant: Any,
+    cn_nuev: Any,
+    cp_nuev: Any,
+    c_nuev: Any,
+) -> bool:
+    """Retorna True si cambió numéricamente costo_normal, costo_promo o costo efectivo."""
+    if abs(float(cn_ant or 0) - float(cn_nuev or 0)) > 1e-6:
+        return True
+    if abs(float(c_ant or 0) - float(c_nuev or 0)) > 1e-6:
+        return True
+    if (cp_ant is None) != (cp_nuev is None):
+        return True
+    if cp_ant is not None and cp_nuev is not None:
+        if abs(float(cp_ant) - float(cp_nuev)) > 1e-6:
+            return True
+    return False
+
+
+def _validar_par_costos(
+    costo_normal: Union[int, float],
+    costo_promo: Optional[Union[int, float]],
+) -> tuple:
+    """Valida reglas de negocio cerradas para costo_normal y costo_promo y retorna (cn, cp, costo_efectivo)."""
+    try:
+        cn_f = round(float(costo_normal), 2)
+    except (ValueError, TypeError):
+        raise ErrorValidacionProducto("El costo normal debe ser un número mayor o igual a cero.")
+    if cn_f < 0:
+        raise ErrorValidacionProducto("El costo normal no puede ser negativo.")
+    cn = int(cn_f) if cn_f.is_integer() else cn_f
+
+    cp: Optional[Union[int, float]] = None
+    if costo_promo is not None and not (isinstance(costo_promo, str) and not costo_promo.strip()):
+        try:
+            cp_f = round(float(costo_promo), 2)
+        except (ValueError, TypeError):
+            raise ErrorValidacionProducto("El costo con descuento (promo) debe ser un número válido.")
+        if cn_f <= 0:
+            raise ErrorValidacionProducto(
+                "Para cargar un costo con descuento (promo), el costo normal debe ser mayor a cero."
+            )
+        if cp_f <= 0:
+            raise ErrorValidacionProducto(
+                "El costo con descuento (promo) debe ser mayor a cero."
+            )
+        if cp_f >= cn_f:
+            raise ErrorValidacionProducto(
+                "El costo con descuento (promo) debe ser estrictamente menor al costo normal."
+            )
+        cp = int(cp_f) if cp_f.is_integer() else cp_f
+
+    costo_ef = cp if cp is not None else cn
+    return cn, cp, costo_ef
 
 
 def _normalizar_ts_orden(ts: Optional[str]) -> str:
@@ -63,6 +130,19 @@ def _columnas_productos(conn: Any) -> Set[str]:
     """Inspecciona en solo lectura las columnas disponibles en la tabla productos."""
     try:
         return {str(r[1]).lower() for r in conn.execute("PRAGMA table_info(productos);").fetchall()}
+    except Exception:
+        return set()
+
+
+def _columnas_producto_proveedores(conn: Any) -> Set[str]:
+    """Inspecciona en solo lectura las columnas disponibles en la tabla producto_proveedores."""
+    if not _tiene_tabla_producto_proveedores(conn):
+        return set()
+    try:
+        return {
+            str(r[1]).lower()
+            for r in conn.execute("PRAGMA table_info(producto_proveedores);").fetchall()
+        }
     except Exception:
         return set()
 
@@ -211,12 +291,15 @@ def _cargar_proveedores_mapa(
     if not _tiene_tabla_producto_proveedores(conn):
         return {}
 
-    col_ep = "es_principal" if _tiene_columna_es_principal(conn) else "0 AS es_principal"
+    cols_pp = _columnas_producto_proveedores(conn)
+    col_ep = "es_principal" if "es_principal" in cols_pp else "0 AS es_principal"
+    col_cn = "COALESCE(costo_normal, costo) AS costo_normal" if "costo_normal" in cols_pp else "costo AS costo_normal"
+    col_cp = "costo_promo" if "costo_promo" in cols_pp else "NULL AS costo_promo"
 
     if id_producto is not None:
         cur = conn.execute(
             f"""
-            SELECT id, producto_id, proveedor, costo, nota, fecha_actualizacion_costo, {col_ep}
+            SELECT id, producto_id, proveedor, costo, nota, fecha_actualizacion_costo, {col_ep}, {col_cn}, {col_cp}
             FROM producto_proveedores
             WHERE producto_id = ?;
             """,
@@ -225,7 +308,7 @@ def _cargar_proveedores_mapa(
     else:
         cur = conn.execute(
             f"""
-            SELECT id, producto_id, proveedor, costo, nota, fecha_actualizacion_costo, {col_ep}
+            SELECT id, producto_id, proveedor, costo, nota, fecha_actualizacion_costo, {col_ep}, {col_cn}, {col_cp}
             FROM producto_proveedores;
             """
         )
@@ -233,11 +316,16 @@ def _cargar_proveedores_mapa(
     mapa: Dict[int, List[Dict[str, Any]]] = {}
     for row in cur.fetchall():
         pid = int(row[1])
+        c_ef = _normalizar_monto(row[3])
+        c_norm = _normalizar_monto(row[7]) if len(row) > 7 and row[7] is not None else c_ef
+        c_promo = _normalizar_monto_opcional(row[8]) if len(row) > 8 else None
         mapa.setdefault(pid, []).append(
             {
                 "id": int(row[0]),
                 "proveedor": str(row[2]).strip(),
-                "costo": _normalizar_monto(row[3]),
+                "costo": c_ef,
+                "costo_normal": c_norm,
+                "costo_promo": c_promo,
                 "nota": str(row[4]) if row[4] is not None and str(row[4]).strip() != "" else None,
                 "fecha_actualizacion_costo": (
                     str(row[5]).strip()
@@ -263,6 +351,8 @@ def _upsert_cotizacion_interna(
     nota: Any = None,
     actualizar_nota: bool = False,
     activar: bool = False,
+    costo_normal: Optional[float] = None,
+    costo_promo: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Inserta o actualiza (case-insensitive) una cotización en producto_proveedores.
 
@@ -272,21 +362,26 @@ def _upsert_cotizacion_interna(
     prov_limpio = str(proveedor or "").strip()
     if not prov_limpio:
         raise ErrorValidacionProducto("El nombre del preventista/proveedor es obligatorio.")
-    costo_num = float(costo)
-    if costo_num < 0:
-        raise ErrorValidacionProducto("El costo del preventista no puede ser negativo.")
+
+    cn_in = costo_normal if costo_normal is not None else costo
+    cn_val, cp_val, costo_ef = _validar_par_costos(cn_in, costo_promo)
 
     nota_limpia: Optional[str] = None
     if nota is not None:
         s_nota = str(nota).strip()
         nota_limpia = s_nota if s_nota else None
 
-    tiene_ep = _tiene_columna_es_principal(conn)
+    cols_pp = _columnas_producto_proveedores(conn)
+    tiene_ep = "es_principal" in cols_pp
+    tiene_cn = "costo_normal" in cols_pp
+    tiene_cp = "costo_promo" in cols_pp
     col_ep = "es_principal" if tiene_ep else "0 AS es_principal"
+    col_cn = "COALESCE(costo_normal, costo) AS costo_normal" if tiene_cn else "costo AS costo_normal"
+    col_cp = "costo_promo" if tiene_cp else "NULL AS costo_promo"
 
     cur = conn.execute(
         f"""
-        SELECT id, proveedor, costo, nota, fecha_actualizacion_costo, {col_ep}
+        SELECT id, proveedor, costo, nota, fecha_actualizacion_costo, {col_ep}, {col_cn}, {col_cp}
         FROM producto_proveedores
         WHERE producto_id = ? AND proveedor = ? COLLATE NOCASE;
         """,
@@ -300,30 +395,28 @@ def _upsert_cotizacion_interna(
                 "UPDATE producto_proveedores SET es_principal = 0 WHERE producto_id = ?;",
                 (id_producto,),
             )
+        ins_cols = ["producto_id", "proveedor", "costo", "nota", "fecha_actualizacion_costo"]
+        ins_vals: List[Any] = [id_producto, prov_limpio, float(costo_ef), nota_limpia, fecha_act]
         if tiene_ep:
-            cur_ins = conn.execute(
-                """
-                INSERT INTO producto_proveedores (
-                    producto_id, proveedor, costo, nota, fecha_actualizacion_costo, es_principal
-                )
-                VALUES (?, ?, ?, ?, ?, ?);
-                """,
-                (id_producto, prov_limpio, costo_num, nota_limpia, fecha_act, 1 if activar else 0),
-            )
-        else:
-            cur_ins = conn.execute(
-                """
-                INSERT INTO producto_proveedores (
-                    producto_id, proveedor, costo, nota, fecha_actualizacion_costo
-                )
-                VALUES (?, ?, ?, ?, ?);
-                """,
-                (id_producto, prov_limpio, costo_num, nota_limpia, fecha_act),
-            )
+            ins_cols.append("es_principal")
+            ins_vals.append(1 if activar else 0)
+        if tiene_cn:
+            ins_cols.append("costo_normal")
+            ins_vals.append(float(cn_val))
+        if tiene_cp:
+            ins_cols.append("costo_promo")
+            ins_vals.append(float(cp_val) if cp_val is not None else None)
+        ph = ", ".join(["?"] * len(ins_cols))
+        cur_ins = conn.execute(
+            f"INSERT INTO producto_proveedores ({', '.join(ins_cols)}) VALUES ({ph});",
+            tuple(ins_vals),
+        )
         return {
             "id": int(cur_ins.lastrowid),
             "proveedor": prov_limpio,
-            "costo": _normalizar_monto(costo_num),
+            "costo": costo_ef,
+            "costo_normal": cn_val,
+            "costo_promo": cp_val,
             "nota": nota_limpia,
             "fecha_actualizacion_costo": fecha_act,
             "es_principal": bool(activar),
@@ -334,18 +427,26 @@ def _upsert_cotizacion_interna(
     nota_ant = existente[3]
     fecha_ant = existente[4]
     ep_ant = bool(int(existente[5] or 0) == 1) if len(existente) > 5 else False
+    cn_ant = float(existente[6]) if len(existente) > 6 and existente[6] is not None else costo_ant
+    cp_ant = _normalizar_monto_opcional(existente[7]) if len(existente) > 7 else None
 
-    cambio_costo = abs(costo_num - costo_ant) > 1e-6
+    cambio_costo = _hubo_cambio_costos(cn_ant, cp_ant, costo_ant, cn_val, cp_val, costo_ef)
     nueva_fecha = fecha_act if cambio_costo else fecha_ant
     nueva_nota = nota_limpia if actualizar_nota else nota_ant
 
+    upd_sets = ["proveedor = ?", "costo = ?", "nota = ?", "fecha_actualizacion_costo = ?"]
+    upd_vals: List[Any] = [prov_limpio, float(costo_ef), nueva_nota, nueva_fecha]
+    if tiene_cn:
+        upd_sets.append("costo_normal = ?")
+        upd_vals.append(float(cn_val))
+    if tiene_cp:
+        upd_sets.append("costo_promo = ?")
+        upd_vals.append(float(cp_val) if cp_val is not None else None)
+    upd_vals.append(sup_id)
+
     conn.execute(
-        """
-        UPDATE producto_proveedores
-        SET proveedor = ?, costo = ?, nota = ?, fecha_actualizacion_costo = ?
-        WHERE id = ?;
-        """,
-        (prov_limpio, costo_num, nueva_nota, nueva_fecha, sup_id),
+        f"UPDATE producto_proveedores SET {', '.join(upd_sets)} WHERE id = ?;",
+        tuple(upd_vals),
     )
     ep_final = ep_ant
     if activar and tiene_ep:
@@ -362,7 +463,9 @@ def _upsert_cotizacion_interna(
     return {
         "id": sup_id,
         "proveedor": prov_limpio,
-        "costo": _normalizar_monto(costo_num),
+        "costo": costo_ef,
+        "costo_normal": cn_val,
+        "costo_promo": cp_val,
         "nota": str(nueva_nota) if nueva_nota is not None and str(nueva_nota).strip() else None,
         "fecha_actualizacion_costo": (
             str(nueva_fecha).strip() if nueva_fecha is not None and str(nueva_fecha).strip() else None
@@ -376,14 +479,16 @@ def sincronizar_proveedor_activo(
     id_producto: int,
     fecha_act: str,
     costo_anterior_override: Optional[float] = None,
+    costo_normal_anterior_override: Optional[float] = None,
+    costo_promo_anterior_override: Any = ...,
 ) -> Optional[Dict[str, Any]]:
-    """Sincroniza productos.proveedor y productos.costo con el proveedor activo (es_principal = 1).
+    """Sincroniza productos.proveedor, costo, costo_normal y costo_promo con el proveedor activo (es_principal = 1).
 
     - Si existe un único es_principal = 1, lo respeta sin pisarlo por otro más barato.
     - Si no existe ninguno (o hubiera más de uno por inconsistencia previa), aplica fallback
       al más recientemente actualizado (fecha DESC -> costo > 0 -> costo ASC -> id ASC)
       y persiste exactamente un es_principal = 1.
-    - Actualiza productos.fecha_costo_actualizado ÚNICAMENTE si el valor numérico de productos.costo cambió.
+    - Actualiza productos.fecha_costo_actualizado si cambió numéricamente costo_normal, costo_promo o costo efectivo.
     - Si no quedan cotizaciones en producto_proveedores, conserva el producto intacto.
     """
     if not _tiene_tabla_producto_proveedores(conn):
@@ -427,8 +532,12 @@ def sincronizar_proveedor_activo(
         if not ganador:
             return None
 
+    cols_prod = _columnas_productos(conn)
+    col_cn = "COALESCE(costo_normal, costo) AS costo_normal" if "costo_normal" in cols_prod else "costo AS costo_normal"
+    col_cp = "costo_promo" if "costo_promo" in cols_prod else "NULL AS costo_promo"
+
     cur_p = conn.execute(
-        "SELECT costo, precio_dia, proveedor FROM productos WHERE id = ?;",
+        f"SELECT costo, precio_dia, proveedor, {col_cn}, {col_cp} FROM productos WHERE id = ?;",
         (id_producto,),
     )
     fila_p = cur_p.fetchone()
@@ -436,21 +545,36 @@ def sincronizar_proveedor_activo(
         return None
 
     costo_actual_db = float(fila_p[0]) if fila_p[0] is not None else 0.0
-    costo_ref = costo_anterior_override if costo_anterior_override is not None else costo_actual_db
     precio_actual_db = float(fila_p[1]) if fila_p[1] is not None else 0.0
     prov_actual_db = str(fila_p[2]).strip() if fila_p[2] is not None else ""
+    cn_actual_db = float(fila_p[3]) if len(fila_p) > 3 and fila_p[3] is not None else costo_actual_db
+    cp_actual_db = _normalizar_monto_opcional(fila_p[4]) if len(fila_p) > 4 else None
+
+    costo_ref = costo_anterior_override if costo_anterior_override is not None else costo_actual_db
+    cn_ref = costo_normal_anterior_override if costo_normal_anterior_override is not None else cn_actual_db
+    cp_ref = cp_actual_db if costo_promo_anterior_override is ... else _normalizar_monto_opcional(costo_promo_anterior_override)
 
     costo_ganador = _normalizar_monto(ganador["costo"])
+    cn_ganador = _normalizar_monto(ganador.get("costo_normal", costo_ganador))
+    cp_ganador = _normalizar_monto_opcional(ganador.get("costo_promo"))
     prov_ganador = str(ganador["proveedor"]).strip()
-    cambio_costo_real = abs(float(costo_ganador) - float(costo_ref)) > 1e-6
+
+    cambio_costo_real = _hubo_cambio_costos(cn_ref, cp_ref, costo_ref, cn_ganador, cp_ganador, costo_ganador)
+    cambio_db_costo = _hubo_cambio_costos(cn_actual_db, cp_actual_db, costo_actual_db, cn_ganador, cp_ganador, costo_ganador)
     cambio_prov_real = prov_ganador != prov_actual_db
 
-    if not cambio_costo_real and not cambio_prov_real:
+    if not cambio_costo_real and not cambio_db_costo and not cambio_prov_real:
         return ganador
 
-    cols_prod = _columnas_productos(conn)
     sets = ["proveedor = ?", "costo = ?", "fecha_actualizacion = ?"]
     params: List[Any] = [prov_ganador, costo_ganador, fecha_act]
+
+    if "costo_normal" in cols_prod:
+        sets.append("costo_normal = ?")
+        params.append(cn_ganador)
+    if "costo_promo" in cols_prod:
+        sets.append("costo_promo = ?")
+        params.append(cp_ganador)
 
     if _tiene_columna_margen_ratio(conn):
         nuevo_margen = (
@@ -497,6 +621,16 @@ def _mapear_fila_producto(
         if len(fila) > 10 and fila[10] is not None and str(fila[10]).strip()
         else None
     )
+    p_costo_normal = (
+        _normalizar_monto(fila[11])
+        if len(fila) > 11 and fila[11] is not None
+        else p_costo
+    )
+    p_costo_promo = (
+        _normalizar_monto_opcional(fila[12])
+        if len(fila) > 12
+        else None
+    )
 
     p_margen = (
         round((p_dia - float(p_costo)) / float(p_costo), 4) if float(p_costo) > 0 else 0.0
@@ -515,6 +649,8 @@ def _mapear_fila_producto(
         "unidad": p_uni,
         "COSTO": p_costo,
         "costo": p_costo,
+        "costo_normal": p_costo_normal,
+        "costo_promo": p_costo_promo,
         "PRECIO_DIA": p_dia,
         "PRECIO_NOCHE": p_dia,
         "precio_venta": p_dia,
@@ -537,9 +673,11 @@ def _select_columnas_productos_sql(conn: Any) -> str:
     cols = _columnas_productos(conn)
     col_fc = "fecha_costo_actualizado" if "fecha_costo_actualizado" in cols else "NULL AS fecha_costo_actualizado"
     col_fp = "fecha_precio_actualizado" if "fecha_precio_actualizado" in cols else "NULL AS fecha_precio_actualizado"
+    col_cn = "COALESCE(costo_normal, costo) AS costo_normal" if "costo_normal" in cols else "costo AS costo_normal"
+    col_cp = "costo_promo" if "costo_promo" in cols else "NULL AS costo_promo"
     return (
         f"id, nombre, categoria, proveedor, unidad, costo, precio_dia, activo, "
-        f"fecha_actualizacion, {col_fc}, {col_fp}"
+        f"fecha_actualizacion, {col_fc}, {col_fp}, {col_cn}, {col_cp}"
     )
 
 
@@ -645,12 +783,18 @@ def crear_producto_turso(
     proveedor = str(datos.get("proveedor") or datos.get("PROVEEDOR") or "General").strip()
     unidad = str(datos.get("unidad") or datos.get("UNIDAD") or "Unidad").strip()
 
-    try:
-        costo = int(datos.get("costo") if datos.get("costo") is not None else datos.get("COSTO", 0))
-        if costo < 0:
-            raise ValueError
-    except (ValueError, TypeError):
-        raise ErrorValidacionProducto("El costo debe ser un número entero mayor o igual a cero.")
+    raw_cn = datos.get("costo_normal")
+    raw_c = datos.get("costo") if datos.get("costo") is not None else datos.get("COSTO")
+    raw_cp = datos.get("costo_promo")
+
+    if raw_cn is not None and not (isinstance(raw_cn, str) and not raw_cn.strip()):
+        cn_input = raw_cn
+    elif raw_c is not None and not (isinstance(raw_c, str) and not raw_c.strip()):
+        cn_input = raw_c
+    else:
+        cn_input = 0
+
+    costo_normal, costo_promo, costo = _validar_par_costos(cn_input, raw_cp)
 
     raw_precio = datos.get("precio_venta")
     if raw_precio is None:
@@ -681,11 +825,13 @@ def crear_producto_turso(
         if cur_check.fetchone():
             raise ErrorDuplicadoProducto(f"Ya existe un producto con el nombre '{nombre}'.")
 
-        # Inserción parametrizada incluyendo margen_ratio y fechas independientes cuando existan
-        margen_ratio = round((precio_venta - costo) / costo, 4) if costo > 0 else 0.0
+        # Inserción parametrizada incluyendo margen_ratio, costo_normal, costo_promo y fechas independientes
+        margen_ratio = round((precio_venta - float(costo)) / float(costo), 4) if float(costo) > 0 else 0.0
         cols_prod = _columnas_productos(conn)
         has_fc = "fecha_costo_actualizado" in cols_prod
         has_fp = "fecha_precio_actualizado" in cols_prod
+        has_cn = "costo_normal" in cols_prod
+        has_cp = "costo_promo" in cols_prod
 
         insert_cols = [
             "nombre",
@@ -705,6 +851,12 @@ def crear_producto_turso(
             precio_venta,
             precio_venta,  # precio_noche alineado
         ]
+        if has_cn:
+            insert_cols.append("costo_normal")
+            insert_vals.append(costo_normal)
+        if has_cp:
+            insert_cols.append("costo_promo")
+            insert_vals.append(costo_promo)
         if _tiene_columna_margen_ratio(conn):
             insert_cols.append("margen_ratio")
             insert_vals.append(margen_ratio)
@@ -726,26 +878,23 @@ def crear_producto_turso(
 
         # Crear cotización inicial en producto_proveedores marcada como principal (es_principal = 1)
         if _tiene_tabla_producto_proveedores(conn) and proveedor.strip():
-            if _tiene_columna_es_principal(conn):
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO producto_proveedores (
-                        producto_id, proveedor, costo, nota, fecha_actualizacion_costo, es_principal
-                    )
-                    VALUES (?, ?, ?, NULL, ?, 1);
-                    """,
-                    (nuevo_id, proveedor.strip(), float(costo), fecha_act),
-                )
-            else:
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO producto_proveedores (
-                        producto_id, proveedor, costo, nota, fecha_actualizacion_costo
-                    )
-                    VALUES (?, ?, ?, NULL, ?);
-                    """,
-                    (nuevo_id, proveedor.strip(), float(costo), fecha_act),
-                )
+            cols_pp = _columnas_producto_proveedores(conn)
+            pp_cols = ["producto_id", "proveedor", "costo", "nota", "fecha_actualizacion_costo"]
+            pp_vals: List[Any] = [nuevo_id, proveedor.strip(), float(costo), None, fecha_act]
+            if "es_principal" in cols_pp:
+                pp_cols.append("es_principal")
+                pp_vals.append(1)
+            if "costo_normal" in cols_pp:
+                pp_cols.append("costo_normal")
+                pp_vals.append(float(costo_normal))
+            if "costo_promo" in cols_pp:
+                pp_cols.append("costo_promo")
+                pp_vals.append(float(costo_promo) if costo_promo is not None else None)
+            pp_ph = ", ".join(["?"] * len(pp_cols))
+            conn.execute(
+                f"INSERT OR IGNORE INTO producto_proveedores ({', '.join(pp_cols)}) VALUES ({pp_ph});",
+                tuple(pp_vals),
+            )
 
         producto_creado = obtener_producto_por_id_turso(nuevo_id, conn=conn)
         if not producto_creado:
@@ -865,28 +1014,55 @@ def editar_producto_turso(
             sets.append("unidad = ?")
             params.append(nueva_uni)
 
-        # 5. Costo
-        costo_anterior = float(anterior.get("costo", 0))
+        # 5. Costo (costo_normal + costo_promo opcional + retrocompatibilidad con costo legacy)
+        costo_anterior = _normalizar_monto(anterior.get("costo", 0))
+        cn_anterior = _normalizar_monto(anterior.get("costo_normal", costo_anterior))
+        cp_anterior = _normalizar_monto_opcional(anterior.get("costo_promo"))
+
         costo_efectivo = costo_anterior
+        cn_efectivo = cn_anterior
+        cp_efectivo = cp_anterior
         cambio_costo_real = False
         actualizo_costo_o_precio = False
-        if "costo" in cambios or "COSTO" in cambios:
-            try:
-                raw_c = cambios.get("costo") if cambios.get("costo") is not None else cambios.get("COSTO", 0)
-                nuevo_costo_num = float(raw_c)
-                if nuevo_costo_num < 0:
-                    raise ValueError
-                costo_efectivo = _normalizar_monto(nuevo_costo_num)
-                cambio_costo_real = abs(float(costo_efectivo) - costo_anterior) > 1e-6
-                if not tiene_pp or not prov_efectivo:
-                    sets.append("costo = ?")
-                    params.append(costo_efectivo)
-                    if cambio_costo_real and "fecha_costo_actualizado" in cols_prod:
-                        sets.append("fecha_costo_actualizado = ?")
-                        params.append(fecha_act)
-                    actualizo_costo_o_precio = True
-            except (ValueError, TypeError):
-                raise ErrorValidacionProducto("El costo debe ser un número no negativo.")
+
+        has_cn_key = "costo_normal" in cambios and cambios["costo_normal"] is not None
+        has_cp_key = "costo_promo" in cambios
+        has_c_key = (
+            ("costo" in cambios and cambios["costo"] is not None)
+            or ("COSTO" in cambios and cambios["COSTO"] is not None)
+        )
+
+        if has_cn_key or has_cp_key or has_c_key:
+            if has_cn_key:
+                cn_in = cambios["costo_normal"]
+                cp_in = cambios["costo_promo"] if has_cp_key else cp_anterior
+            elif has_c_key:
+                # Retrocompatibilidad legacy: solo { costo } -> costo_normal = costo, costo_promo = None salvo explícito
+                cn_in = cambios.get("costo") if cambios.get("costo") is not None else cambios.get("COSTO")
+                cp_in = cambios["costo_promo"] if has_cp_key else None
+            else:
+                # Solo se informó costo_promo (activar, modificar o quitar promo con None/"")
+                cn_in = cn_anterior
+                cp_in = cambios["costo_promo"]
+
+            cn_efectivo, cp_efectivo, costo_efectivo = _validar_par_costos(cn_in, cp_in)
+            cambio_costo_real = _hubo_cambio_costos(
+                cn_anterior, cp_anterior, costo_anterior,
+                cn_efectivo, cp_efectivo, costo_efectivo,
+            )
+            if not tiene_pp or not prov_efectivo:
+                sets.append("costo = ?")
+                params.append(costo_efectivo)
+                if "costo_normal" in cols_prod:
+                    sets.append("costo_normal = ?")
+                    params.append(cn_efectivo)
+                if "costo_promo" in cols_prod:
+                    sets.append("costo_promo = ?")
+                    params.append(cp_efectivo)
+                if cambio_costo_real and "fecha_costo_actualizado" in cols_prod:
+                    sets.append("fecha_costo_actualizado = ?")
+                    params.append(fecha_act)
+                actualizo_costo_o_precio = True
 
         # 6. Precio de venta
         precio_anterior = int(anterior.get("precio_venta", anterior.get("precio_dia", 0)))
@@ -953,12 +1129,16 @@ def editar_producto_turso(
                 fecha_act=fecha_act,
                 actualizar_nota=False,
                 activar=True,
+                costo_normal=float(cn_efectivo),
+                costo_promo=float(cp_efectivo) if cp_efectivo is not None else None,
             )
             sincronizar_proveedor_activo(
                 conn,
                 id_producto=id_producto,
                 fecha_act=fecha_act,
-                costo_anterior_override=costo_anterior,
+                costo_anterior_override=float(costo_anterior),
+                costo_normal_anterior_override=float(cn_anterior),
+                costo_promo_anterior_override=cp_anterior,
             )
 
         posterior = obtener_producto_por_id_turso(id_producto, conn=conn)
@@ -1179,17 +1359,23 @@ def upsert_proveedor_producto_turso(
     conn: Optional[Any] = None,
     actor: str = "sistema",
 ) -> Dict[str, Any]:
-    """Hace upsert case-insensitive en producto_proveedores, recalcula el más barato y retorna el producto."""
+    """Hace upsert case-insensitive en producto_proveedores, sincroniza el activo y retorna el producto."""
     proveedor = str(datos.get("proveedor") or "").strip()
     if not proveedor:
         raise ErrorValidacionProducto("El nombre del preventista/proveedor es obligatorio.")
 
-    try:
-        costo = float(datos.get("costo"))
-        if costo < 0:
-            raise ValueError
-    except (ValueError, TypeError):
-        raise ErrorValidacionProducto("El costo debe ser un número mayor o igual a cero.")
+    raw_cn = datos.get("costo_normal")
+    raw_c = datos.get("costo")
+    raw_cp = datos.get("costo_promo")
+
+    if raw_cn is not None and not (isinstance(raw_cn, str) and not raw_cn.strip()):
+        cn_in = raw_cn
+    elif raw_c is not None and not (isinstance(raw_c, str) and not raw_c.strip()):
+        cn_in = raw_c
+    else:
+        raise ErrorValidacionProducto("Debe informar el costo normal (o costo) del preventista.")
+
+    costo_normal, costo_promo, costo_ef = _validar_par_costos(cn_in, raw_cp)
 
     actualizar_nota = "nota" in datos
     nota = datos.get("nota") if actualizar_nota else None
@@ -1213,17 +1399,21 @@ def upsert_proveedor_producto_turso(
             conn,
             id_producto=id_producto,
             proveedor=proveedor,
-            costo=costo,
+            costo=float(costo_ef),
             fecha_act=fecha_act,
             nota=nota,
             actualizar_nota=actualizar_nota,
             activar=activar,
+            costo_normal=float(costo_normal),
+            costo_promo=float(costo_promo) if costo_promo is not None else None,
         )
         sincronizar_proveedor_activo(
             conn,
             id_producto=id_producto,
             fecha_act=fecha_act,
             costo_anterior_override=float(anterior.get("costo", 0)),
+            costo_normal_anterior_override=float(anterior.get("costo_normal", anterior.get("costo", 0))),
+            costo_promo_anterior_override=anterior.get("costo_promo"),
         )
 
         posterior = obtener_producto_por_id_turso(id_producto, conn=conn)
@@ -1300,9 +1490,15 @@ def actualizar_proveedor_producto_turso(
         if not anterior:
             raise ProductoNoEncontrado(f"No existe ningún producto con ID {id_producto}.")
 
+        cols_pp = _columnas_producto_proveedores(conn)
+        tiene_cn = "costo_normal" in cols_pp
+        tiene_cp = "costo_promo" in cols_pp
+        col_cn = "COALESCE(costo_normal, costo) AS costo_normal" if tiene_cn else "costo AS costo_normal"
+        col_cp = "costo_promo" if tiene_cp else "NULL AS costo_promo"
+
         cur_sup = conn.execute(
-            """
-            SELECT id, proveedor, costo, nota, fecha_actualizacion_costo
+            f"""
+            SELECT id, proveedor, costo, nota, fecha_actualizacion_costo, {col_cn}, {col_cp}
             FROM producto_proveedores
             WHERE id = ? AND producto_id = ?;
             """,
@@ -1315,9 +1511,11 @@ def actualizar_proveedor_producto_turso(
             )
 
         prov_actual = str(sup_row[1]).strip()
-        costo_actual = float(sup_row[2]) if sup_row[2] is not None else 0.0
+        costo_actual = _normalizar_monto(sup_row[2])
         nota_actual = sup_row[3]
         fecha_costo_actual = sup_row[4]
+        cn_actual = _normalizar_monto(sup_row[5]) if len(sup_row) > 5 and sup_row[5] is not None else costo_actual
+        cp_actual = _normalizar_monto_opcional(sup_row[6]) if len(sup_row) > 6 else None
 
         nuevo_prov = prov_actual
         if "proveedor" in cambios and cambios["proveedor"] is not None:
@@ -1336,16 +1534,31 @@ def actualizar_proveedor_producto_turso(
                     f"El producto ya posee una cotización registrada para '{nuevo_prov}'."
                 )
 
+        nuevo_cn = cn_actual
+        nuevo_cp = cp_actual
         nuevo_costo = costo_actual
         cambio_costo = False
-        if "costo" in cambios and cambios["costo"] is not None:
-            try:
-                nuevo_costo = float(cambios["costo"])
-                if nuevo_costo < 0:
-                    raise ValueError
-            except (ValueError, TypeError):
-                raise ErrorValidacionProducto("El costo debe ser un número mayor o igual a cero.")
-            cambio_costo = abs(nuevo_costo - costo_actual) > 1e-6
+
+        has_cn_key = "costo_normal" in cambios and cambios["costo_normal"] is not None
+        has_cp_key = "costo_promo" in cambios
+        has_c_key = "costo" in cambios and cambios["costo"] is not None
+
+        if has_cn_key or has_cp_key or has_c_key:
+            if has_cn_key:
+                cn_in = cambios["costo_normal"]
+                cp_in = cambios["costo_promo"] if has_cp_key else cp_actual
+            elif has_c_key:
+                cn_in = cambios["costo"]
+                cp_in = cambios["costo_promo"] if has_cp_key else None
+            else:
+                cn_in = cn_actual
+                cp_in = cambios["costo_promo"]
+
+            nuevo_cn, nuevo_cp, nuevo_costo = _validar_par_costos(cn_in, cp_in)
+            cambio_costo = _hubo_cambio_costos(
+                cn_actual, cp_actual, costo_actual,
+                nuevo_cn, nuevo_cp, nuevo_costo,
+            )
 
         nueva_nota = nota_actual
         if "nota" in cambios:
@@ -1360,13 +1573,19 @@ def actualizar_proveedor_producto_turso(
         nueva_fecha_costo = fecha_act if cambio_costo else fecha_costo_actual
         activar = bool(cambios.get("activar", False))
 
+        upd_sets = ["proveedor = ?", "costo = ?", "nota = ?", "fecha_actualizacion_costo = ?"]
+        upd_vals: List[Any] = [nuevo_prov, float(nuevo_costo), nueva_nota, nueva_fecha_costo]
+        if tiene_cn:
+            upd_sets.append("costo_normal = ?")
+            upd_vals.append(float(nuevo_cn))
+        if tiene_cp:
+            upd_sets.append("costo_promo = ?")
+            upd_vals.append(float(nuevo_cp) if nuevo_cp is not None else None)
+        upd_vals.extend([supplier_id, id_producto])
+
         conn.execute(
-            """
-            UPDATE producto_proveedores
-            SET proveedor = ?, costo = ?, nota = ?, fecha_actualizacion_costo = ?
-            WHERE id = ? AND producto_id = ?;
-            """,
-            (nuevo_prov, nuevo_costo, nueva_nota, nueva_fecha_costo, supplier_id, id_producto),
+            f"UPDATE producto_proveedores SET {', '.join(upd_sets)} WHERE id = ? AND producto_id = ?;",
+            tuple(upd_vals),
         )
 
         if activar and _tiene_columna_es_principal(conn):
@@ -1384,6 +1603,8 @@ def actualizar_proveedor_producto_turso(
             id_producto=id_producto,
             fecha_act=fecha_act,
             costo_anterior_override=float(anterior.get("costo", 0)),
+            costo_normal_anterior_override=float(anterior.get("costo_normal", anterior.get("costo", 0))),
+            costo_promo_anterior_override=anterior.get("costo_promo"),
         )
 
         posterior = obtener_producto_por_id_turso(id_producto, conn=conn)
@@ -1489,6 +1710,8 @@ def activar_proveedor_producto_turso(
             id_producto=id_producto,
             fecha_act=fecha_act,
             costo_anterior_override=float(anterior.get("costo", 0)),
+            costo_normal_anterior_override=float(anterior.get("costo_normal", anterior.get("costo", 0))),
+            costo_promo_anterior_override=anterior.get("costo_promo"),
         )
 
         posterior = obtener_producto_por_id_turso(id_producto, conn=conn)
@@ -1584,6 +1807,8 @@ def eliminar_proveedor_producto_turso(
             id_producto=id_producto,
             fecha_act=fecha_act,
             costo_anterior_override=float(anterior.get("costo", 0)),
+            costo_normal_anterior_override=float(anterior.get("costo_normal", anterior.get("costo", 0))),
+            costo_promo_anterior_override=anterior.get("costo_promo"),
         )
 
         posterior = obtener_producto_por_id_turso(id_producto, conn=conn)

@@ -240,6 +240,40 @@ def _verificar_consistencia_previa(conn: Any, version: int, path_archivo: Path, 
                 "Se detiene la ejecución para prevenir alteraciones destructivas o fallos de columna duplicada."
             )
 
+    if version == 17 and 17 not in versiones_aplicadas:
+        problemas_17 = []
+        cur_p = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='productos';"
+        )
+        if cur_p.fetchone() is not None:
+            cols_p = {
+                row[1] for row in conn.execute("PRAGMA table_info(productos);").fetchall()
+            }
+            if "costo_normal" in cols_p:
+                problemas_17.append("columna 'costo_normal' ya existe en 'productos'")
+            if "costo_promo" in cols_p:
+                problemas_17.append("columna 'costo_promo' ya existe en 'productos'")
+
+        cur_pp = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='producto_proveedores';"
+        )
+        if cur_pp.fetchone() is not None:
+            cols_pp = {
+                row[1] for row in conn.execute("PRAGMA table_info(producto_proveedores);").fetchall()
+            }
+            if "costo_normal" in cols_pp:
+                problemas_17.append("columna 'costo_normal' ya existe en 'producto_proveedores'")
+            if "costo_promo" in cols_pp:
+                problemas_17.append("columna 'costo_promo' ya existe en 'producto_proveedores'")
+
+        if problemas_17:
+            detalles_17 = "; ".join(problemas_17)
+            raise ErrorInconsistenciaEsquema(
+                f"Inconsistencia crítica de esquema: la versión 17 no figura registrada en _schema_migrations, "
+                f"pero se detectaron estructuras preexistentes ({detalles_17}). "
+                "Se detiene la ejecución para prevenir alteraciones destructivas o fallos de columna duplicada."
+            )
+
 
 def ejecutar_migraciones(
     conn: Any,

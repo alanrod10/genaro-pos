@@ -106,7 +106,67 @@ function normalizarMontoWorker(valor) {
   if (valor === null || valor === undefined) return 0;
   const num = Number(valor);
   if (!Number.isFinite(num)) return 0;
-  return Number.isInteger(num) ? num : Number(num.toFixed(2));
+  const rounded = Number(num.toFixed(2));
+  return Number.isInteger(rounded) ? rounded : rounded;
+}
+
+function normalizarMontoOpcionalWorker(valor) {
+  if (valor === null || valor === undefined) return null;
+  if (typeof valor === "string" && !valor.trim()) return null;
+  const num = Number(valor);
+  if (!Number.isFinite(num)) return null;
+  return Number(num.toFixed(2));
+}
+
+function huboCambioCostosWorker(cnAnt, cpAnt, cAnt, cnNuev, cpNuev, cNuev) {
+  if (Math.abs(Number(cnAnt || 0) - Number(cnNuev || 0)) > 1e-6) return true;
+  if (Math.abs(Number(cAnt || 0) - Number(cNuev || 0)) > 1e-6) return true;
+  const antNull = cpAnt === null || cpAnt === undefined;
+  const nuevNull = cpNuev === null || cpNuev === undefined;
+  if (antNull !== nuevNull) return true;
+  if (!antNull && !nuevNull && Math.abs(Number(cpAnt) - Number(cpNuev)) > 1e-6) return true;
+  return false;
+}
+
+function validarParCostosWorker(costoNormalRaw, costoPromoRaw) {
+  const cnNum = Number(costoNormalRaw);
+  if (
+    costoNormalRaw === null ||
+    costoNormalRaw === undefined ||
+    (typeof costoNormalRaw === "string" && !costoNormalRaw.trim()) ||
+    !Number.isFinite(cnNum) ||
+    cnNum < 0
+  ) {
+    throw new Error("INVALID_INPUT: El costo normal debe ser un número mayor o igual a cero.");
+  }
+  const costoNormal = Number(cnNum.toFixed(2));
+
+  let costoPromo = null;
+  const promoPresent =
+    costoPromoRaw !== null &&
+    costoPromoRaw !== undefined &&
+    !(typeof costoPromoRaw === "string" && !costoPromoRaw.trim());
+
+  if (promoPresent) {
+    const cpNum = Number(costoPromoRaw);
+    if (!Number.isFinite(cpNum)) {
+      throw new Error("INVALID_INPUT: El costo con descuento (promo) debe ser un número válido.");
+    }
+    const cpRounded = Number(cpNum.toFixed(2));
+    if (costoNormal <= 0) {
+      throw new Error("INVALID_INPUT: Para cargar un costo con descuento (promo), el costo normal debe ser mayor a cero.");
+    }
+    if (cpRounded <= 0) {
+      throw new Error("INVALID_INPUT: El costo con descuento (promo) debe ser mayor a cero.");
+    }
+    if (cpRounded >= costoNormal) {
+      throw new Error("INVALID_INPUT: El costo con descuento (promo) debe ser estrictamente menor al costo normal.");
+    }
+    costoPromo = cpRounded;
+  }
+
+  const costo = costoPromo !== null ? costoPromo : costoNormal;
+  return { costoNormal, costoPromo, costo };
 }
 
 function normalizarTsOrdenWorker(ts) {
@@ -179,35 +239,44 @@ async function tieneTablaProductoProveedoresWorker(client) {
   }
 }
 
-async function tieneColumnaEsPrincipalWorker(client) {
+async function columnasProductoProveedoresWorker(client) {
   const tieneTabla = await tieneTablaProductoProveedoresWorker(client);
-  if (!tieneTabla) return false;
+  if (!tieneTabla) return new Set();
   try {
     const rs = await client.execute("PRAGMA table_info('producto_proveedores');");
-    return rs.rows.some((r) => String(r.name).toLowerCase() === "es_principal");
+    return new Set(rs.rows.map((r) => String(r.name).toLowerCase()));
   } catch {
-    return false;
+    return new Set();
   }
+}
+
+async function tieneColumnaEsPrincipalWorker(client) {
+  const cols = await columnasProductoProveedoresWorker(client);
+  return cols.has("es_principal");
 }
 
 async function cargarProveedoresMapaWorker(client, prodId = null) {
   const tieneTabla = await tieneTablaProductoProveedoresWorker(client);
   if (!tieneTabla) return new Map();
 
-  const tieneEp = await tieneColumnaEsPrincipalWorker(client);
-  const colEp = tieneEp ? "es_principal" : "0 as es_principal";
+  const colsPp = await columnasProductoProveedoresWorker(client);
+  const colEp = colsPp.has("es_principal") ? "es_principal" : "0 as es_principal";
+  const colCn = colsPp.has("costo_normal")
+    ? "COALESCE(costo_normal, costo) as costo_normal"
+    : "costo as costo_normal";
+  const colCp = colsPp.has("costo_promo") ? "costo_promo" : "NULL as costo_promo";
 
   let rs;
   if (prodId !== null && prodId !== undefined) {
     rs = await client.execute({
-      sql: `SELECT id, producto_id, proveedor, costo, nota, fecha_actualizacion_costo, ${colEp}
+      sql: `SELECT id, producto_id, proveedor, costo, nota, fecha_actualizacion_costo, ${colEp}, ${colCn}, ${colCp}
             FROM producto_proveedores
             WHERE producto_id = ?;`,
       args: [Number(prodId)],
     });
   } else {
     rs = await client.execute(
-      `SELECT id, producto_id, proveedor, costo, nota, fecha_actualizacion_costo, ${colEp}
+      `SELECT id, producto_id, proveedor, costo, nota, fecha_actualizacion_costo, ${colEp}, ${colCn}, ${colCp}
        FROM producto_proveedores;`
     );
   }
@@ -221,10 +290,18 @@ async function cargarProveedoresMapaWorker(client, prodId = null) {
       row.fecha_actualizacion_costo !== null && row.fecha_actualizacion_costo !== undefined
         ? String(row.fecha_actualizacion_costo).trim()
         : "";
+    const costoEf = normalizarMontoWorker(row.costo);
+    const costoNormal =
+      row.costo_normal !== null && row.costo_normal !== undefined
+        ? normalizarMontoWorker(row.costo_normal)
+        : costoEf;
+    const costoPromo = normalizarMontoOpcionalWorker(row.costo_promo);
     mapa.get(pid).push({
       id: Number(row.id),
       proveedor: String(row.proveedor || "").trim(),
-      costo: normalizarMontoWorker(row.costo),
+      costo: costoEf,
+      costo_normal: costoNormal,
+      costo_promo: costoPromo,
       nota: notaStr ? notaStr : null,
       fecha_actualizacion_costo: fechaStr ? fechaStr : null,
       es_principal: Number(row.es_principal || 0) === 1,
@@ -240,6 +317,12 @@ async function cargarProveedoresMapaWorker(client, prodId = null) {
 function mapearProductoWorker(p, proveedores = []) {
   const idNum = Number(p.id ?? p.id_producto);
   const costoVal = normalizarMontoWorker(p.costo ?? p.costo_unitario ?? 0);
+  const costoNormalVal =
+    p.costo_normal !== undefined && p.costo_normal !== null
+      ? normalizarMontoWorker(p.costo_normal)
+      : costoVal;
+  const costoPromoVal =
+    p.costo_promo !== undefined ? normalizarMontoOpcionalWorker(p.costo_promo) : null;
   const precioVal = Number(p.precio_dia ?? p.precio_venta ?? p.precio ?? 0);
   const margenRatio = costoVal > 0 ? Number(((precioVal - costoVal) / costoVal).toFixed(4)) : 0;
   const margenPct = costoVal > 0 ? Number((((precioVal - costoVal) / costoVal) * 100).toFixed(2)) : 0;
@@ -262,6 +345,8 @@ function mapearProductoWorker(p, proveedores = []) {
     unidad: String(p.unidad || "Unidad").trim(),
     costo: costoVal,
     costo_unitario: costoVal,
+    costo_normal: costoNormalVal,
+    costo_promo: costoPromoVal,
     precio: precioVal,
     precio_dia: precioVal,
     precio_noche: precioVal,
@@ -283,16 +368,15 @@ async function upsertCotizacionInternaWorker(
   proveedor,
   costo,
   nowUtc,
-  { nota = undefined, actualizarNota = false, activar = false } = {}
+  { nota = undefined, actualizarNota = false, activar = false, costoNormal = undefined, costoPromo = null } = {}
 ) {
   const provLimpio = String(proveedor || "").trim();
   if (!provLimpio) {
     throw new Error("INVALID_INPUT: El nombre del preventista/proveedor es obligatorio.");
   }
-  const costoNum = Number(costo);
-  if (!Number.isFinite(costoNum) || costoNum < 0) {
-    throw new Error("INVALID_INPUT: El costo del preventista debe ser mayor o igual a cero.");
-  }
+
+  const cnIn = costoNormal !== undefined && costoNormal !== null ? costoNormal : costo;
+  const { costoNormal: cnVal, costoPromo: cpVal, costo: costoEf } = validarParCostosWorker(cnIn, costoPromo);
 
   let notaLimpia = null;
   if (nota !== undefined && nota !== null) {
@@ -300,11 +384,16 @@ async function upsertCotizacionInternaWorker(
     notaLimpia = s ? s : null;
   }
 
-  const tieneEp = await tieneColumnaEsPrincipalWorker(client);
+  const colsPp = await columnasProductoProveedoresWorker(client);
+  const tieneEp = colsPp.has("es_principal");
+  const tieneCn = colsPp.has("costo_normal");
+  const tieneCp = colsPp.has("costo_promo");
   const colEp = tieneEp ? "es_principal" : "0 as es_principal";
+  const colCn = tieneCn ? "COALESCE(costo_normal, costo) as costo_normal" : "costo as costo_normal";
+  const colCp = tieneCp ? "costo_promo" : "NULL as costo_promo";
 
   const existingRs = await client.execute({
-    sql: `SELECT id, proveedor, costo, nota, fecha_actualizacion_costo, ${colEp}
+    sql: `SELECT id, proveedor, costo, nota, fecha_actualizacion_costo, ${colEp}, ${colCn}, ${colCp}
           FROM producto_proveedores
           WHERE producto_id = ? AND proveedor = ? COLLATE NOCASE;`,
     args: [Number(prodId), provLimpio],
@@ -317,36 +406,51 @@ async function upsertCotizacionInternaWorker(
         args: [Number(prodId)],
       });
     }
+    const insCols = ["producto_id", "proveedor", "costo", "nota", "fecha_actualizacion_costo"];
+    const insArgs = [Number(prodId), provLimpio, costoEf, notaLimpia, nowUtc];
     if (tieneEp) {
-      await client.execute({
-        sql: `INSERT INTO producto_proveedores (
-                producto_id, proveedor, costo, nota, fecha_actualizacion_costo, es_principal
-              ) VALUES (?, ?, ?, ?, ?, ?);`,
-        args: [Number(prodId), provLimpio, costoNum, notaLimpia, nowUtc, activar ? 1 : 0],
-      });
-    } else {
-      await client.execute({
-        sql: `INSERT INTO producto_proveedores (
-                producto_id, proveedor, costo, nota, fecha_actualizacion_costo
-              ) VALUES (?, ?, ?, ?, ?);`,
-        args: [Number(prodId), provLimpio, costoNum, notaLimpia, nowUtc],
-      });
+      insCols.push("es_principal");
+      insArgs.push(activar ? 1 : 0);
     }
+    if (tieneCn) {
+      insCols.push("costo_normal");
+      insArgs.push(cnVal);
+    }
+    if (tieneCp) {
+      insCols.push("costo_promo");
+      insArgs.push(cpVal);
+    }
+    await client.execute({
+      sql: `INSERT INTO producto_proveedores (${insCols.join(", ")}) VALUES (${insCols.map(() => "?").join(", ")});`,
+      args: insArgs,
+    });
     return;
   }
 
   const row = existingRs.rows[0];
   const supId = Number(row.id);
   const costoAnt = Number(row.costo || 0);
-  const cambioCosto = Math.abs(costoNum - costoAnt) > 1e-6;
+  const cnAnt = row.costo_normal !== undefined && row.costo_normal !== null ? Number(row.costo_normal) : costoAnt;
+  const cpAnt = normalizarMontoOpcionalWorker(row.costo_promo);
+  const cambioCosto = huboCambioCostosWorker(cnAnt, cpAnt, costoAnt, cnVal, cpVal, costoEf);
   const nuevaFecha = cambioCosto ? nowUtc : (row.fecha_actualizacion_costo ?? null);
   const nuevaNota = actualizarNota ? notaLimpia : (row.nota ?? null);
 
+  const updSets = ["proveedor = ?", "costo = ?", "nota = ?", "fecha_actualizacion_costo = ?"];
+  const updArgs = [provLimpio, costoEf, nuevaNota, nuevaFecha];
+  if (tieneCn) {
+    updSets.push("costo_normal = ?");
+    updArgs.push(cnVal);
+  }
+  if (tieneCp) {
+    updSets.push("costo_promo = ?");
+    updArgs.push(cpVal);
+  }
+  updArgs.push(supId);
+
   await client.execute({
-    sql: `UPDATE producto_proveedores
-          SET proveedor = ?, costo = ?, nota = ?, fecha_actualizacion_costo = ?
-          WHERE id = ?;`,
-    args: [provLimpio, costoNum, nuevaNota, nuevaFecha, supId],
+    sql: `UPDATE producto_proveedores SET ${updSets.join(", ")} WHERE id = ?;`,
+    args: updArgs,
   });
 
   if (activar && tieneEp) {
@@ -363,7 +467,8 @@ export async function sincronizarProveedorActivoWorker(
   client,
   prodId,
   nowUtc,
-  costoAnteriorOverride = null
+  costoAnteriorOverride = null,
+  { costoNormalAnterior = undefined, costoPromoAnterior = undefined } = {}
 ) {
   const tieneTabla = await tieneTablaProductoProveedoresWorker(client);
   if (!tieneTabla) return null;
@@ -405,28 +510,57 @@ export async function sincronizarProveedorActivoWorker(
   }
   if (!ganador) return null;
 
+  const cols = await columnasProductosWorker(client);
+  const cnCol = cols.has("costo_normal") ? "COALESCE(costo_normal, costo) as costo_normal" : "costo as costo_normal";
+  const cpCol = cols.has("costo_promo") ? "costo_promo" : "NULL as costo_promo";
+
   const pRs = await client.execute({
-    sql: "SELECT costo, precio_dia, proveedor FROM productos WHERE id = ?;",
+    sql: `SELECT costo, precio_dia, proveedor, ${cnCol}, ${cpCol} FROM productos WHERE id = ?;`,
     args: [Number(prodId)],
   });
   if (pRs.rows.length === 0) return null;
 
   const costoActualDb = Number(pRs.rows[0].costo || 0);
   const provActualDb = String(pRs.rows[0].proveedor || "").trim();
-  const costoRef = costoAnteriorOverride !== null ? Number(costoAnteriorOverride) : costoActualDb;
+  const cnActualDb = pRs.rows[0].costo_normal !== null && pRs.rows[0].costo_normal !== undefined
+    ? Number(pRs.rows[0].costo_normal)
+    : costoActualDb;
+  const cpActualDb = normalizarMontoOpcionalWorker(pRs.rows[0].costo_promo);
+
+  const costoRef = costoAnteriorOverride !== null && costoAnteriorOverride !== undefined
+    ? Number(costoAnteriorOverride)
+    : costoActualDb;
+  const cnRef = costoNormalAnterior !== undefined && costoNormalAnterior !== null
+    ? Number(costoNormalAnterior)
+    : cnActualDb;
+  const cpRef = costoPromoAnterior !== undefined
+    ? normalizarMontoOpcionalWorker(costoPromoAnterior)
+    : cpActualDb;
+
   const ganadorCosto = normalizarMontoWorker(ganador.costo);
+  const ganadorCn = normalizarMontoWorker(ganador.costo_normal ?? ganadorCosto);
+  const ganadorCp = normalizarMontoOpcionalWorker(ganador.costo_promo);
   const ganadorProv = String(ganador.proveedor || "").trim();
-  const cambioCostoReal = Math.abs(Number(ganadorCosto) - costoRef) > 1e-6;
+
+  const cambioCostoReal = huboCambioCostosWorker(cnRef, cpRef, costoRef, ganadorCn, ganadorCp, ganadorCosto);
+  const cambioDbCosto = huboCambioCostosWorker(cnActualDb, cpActualDb, costoActualDb, ganadorCn, ganadorCp, ganadorCosto);
   const cambioProvReal = ganadorProv !== provActualDb;
 
-  if (!cambioCostoReal && !cambioProvReal) {
+  if (!cambioCostoReal && !cambioDbCosto && !cambioProvReal) {
     return ganador;
   }
 
-  const cols = await columnasProductosWorker(client);
   const updates = ["proveedor = ?", "costo = ?", "fecha_actualizacion = ?"];
   const args = [ganadorProv, ganadorCosto, nowUtc];
 
+  if (cols.has("costo_normal")) {
+    updates.push("costo_normal = ?");
+    args.push(ganadorCn);
+  }
+  if (cols.has("costo_promo")) {
+    updates.push("costo_promo = ?");
+    args.push(ganadorCp);
+  }
   if (cambioCostoReal && cols.has("fecha_costo_actualizado")) {
     updates.push("fecha_costo_actualizado = ?");
     args.push(nowUtc);
@@ -449,6 +583,12 @@ export async function obtenerProductoDetalle(client, id) {
   const fpCol = cols.has("fecha_precio_actualizado")
     ? "fecha_precio_actualizado"
     : "NULL as fecha_precio_actualizado";
+  const cnCol = cols.has("costo_normal")
+    ? "COALESCE(costo_normal, costo) as costo_normal"
+    : "costo as costo_normal";
+  const cpCol = cols.has("costo_promo")
+    ? "costo_promo"
+    : "NULL as costo_promo";
 
   const prodIdNum = Number(id);
   const isNumeric = /^\d+$/.test(String(id));
@@ -461,7 +601,9 @@ export async function obtenerProductoDetalle(client, id) {
                  activo,
                  COALESCE(fecha_actualizacion, '') as fecha_actualizacion,
                  ${fcCol},
-                 ${fpCol}
+                 ${fpCol},
+                 ${cnCol},
+                 ${cpCol}
           FROM productos
           WHERE ${isNumeric ? "id = ?" : "id = ? OR nombre = ?"};`,
     args: isNumeric ? [prodIdNum] : [id, String(id)],
@@ -482,6 +624,12 @@ export async function listarProductos(client, { includeInactive = false, search 
   const fpCol = cols.has("fecha_precio_actualizado")
     ? "fecha_precio_actualizado"
     : "NULL as fecha_precio_actualizado";
+  const cnCol = cols.has("costo_normal")
+    ? "COALESCE(costo_normal, costo) as costo_normal"
+    : "costo as costo_normal";
+  const cpCol = cols.has("costo_promo")
+    ? "costo_promo"
+    : "NULL as costo_promo";
 
   let sql = `
     SELECT id,
@@ -494,7 +642,9 @@ export async function listarProductos(client, { includeInactive = false, search 
            activo,
            COALESCE(fecha_actualizacion, '') as fecha_actualizacion,
            ${fcCol},
-           ${fpCol}
+           ${fpCol},
+           ${cnCol},
+           ${cpCol}
     FROM productos
     WHERE 1=1
   `;
@@ -538,6 +688,8 @@ export async function crearProducto(
     precio_venta,
     costo,
     costo_unitario,
+    costo_normal,
+    costo_promo,
     activo,
     usuario,
   }
@@ -545,7 +697,13 @@ export async function crearProducto(
   const cat = categoria || categoria_id || "Otro";
   const prov = String(proveedor || "General").trim() || "General";
   const uni = unidad || "Unidad";
-  const cost = normalizarMontoWorker(costo !== undefined ? costo : (costo_unitario || 0));
+
+  const cnIn =
+    costo_normal !== undefined && costo_normal !== null && !(typeof costo_normal === "string" && !costo_normal.trim())
+      ? costo_normal
+      : (costo !== undefined && costo !== null ? costo : (costo_unitario ?? 0));
+  const { costoNormal: cnVal, costoPromo: cpVal, costo: cost } = validarParCostosWorker(cnIn, costo_promo);
+
   const pr = Number(
     precio_venta !== undefined ? precio_venta : (precio !== undefined ? precio : (precio_dia || 0))
   );
@@ -555,6 +713,8 @@ export async function crearProducto(
   const cols = await columnasProductosWorker(client);
   const hasFc = cols.has("fecha_costo_actualizado");
   const hasFp = cols.has("fecha_precio_actualizado");
+  const hasCn = cols.has("costo_normal");
+  const hasCp = cols.has("costo_promo");
 
   const isNumericId = id !== undefined && id !== null && /^\d+$/.test(String(id));
   const insertCols = [];
@@ -565,6 +725,14 @@ export async function crearProducto(
   }
   insertCols.push("nombre", "categoria", "proveedor", "unidad", "costo", "precio_dia", "activo", "fecha_actualizacion");
   insertArgs.push(nombre, cat, prov, uni, cost, pr, actVal, nowUtc);
+  if (hasCn) {
+    insertCols.push("costo_normal");
+    insertArgs.push(cnVal);
+  }
+  if (hasCp) {
+    insertCols.push("costo_promo");
+    insertArgs.push(cpVal);
+  }
   if (hasFc) {
     insertCols.push("fecha_costo_actualizado");
     insertArgs.push(nowUtc);
@@ -583,22 +751,25 @@ export async function crearProducto(
 
   const tienePP = await tieneTablaProductoProveedoresWorker(client);
   if (tienePP && prov.trim()) {
-    const tieneEp = await tieneColumnaEsPrincipalWorker(client);
-    if (tieneEp) {
-      await client.execute({
-        sql: `INSERT OR IGNORE INTO producto_proveedores (
-                producto_id, proveedor, costo, nota, fecha_actualizacion_costo, es_principal
-              ) VALUES (?, ?, ?, NULL, ?, 1);`,
-        args: [prodId, prov.trim(), cost, nowUtc],
-      });
-    } else {
-      await client.execute({
-        sql: `INSERT OR IGNORE INTO producto_proveedores (
-                producto_id, proveedor, costo, nota, fecha_actualizacion_costo
-              ) VALUES (?, ?, ?, NULL, ?);`,
-        args: [prodId, prov.trim(), cost, nowUtc],
-      });
+    const colsPp = await columnasProductoProveedoresWorker(client);
+    const ppCols = ["producto_id", "proveedor", "costo", "nota", "fecha_actualizacion_costo"];
+    const ppArgs = [prodId, prov.trim(), cost, null, nowUtc];
+    if (colsPp.has("es_principal")) {
+      ppCols.push("es_principal");
+      ppArgs.push(1);
     }
+    if (colsPp.has("costo_normal")) {
+      ppCols.push("costo_normal");
+      ppArgs.push(cnVal);
+    }
+    if (colsPp.has("costo_promo")) {
+      ppCols.push("costo_promo");
+      ppArgs.push(cpVal);
+    }
+    await client.execute({
+      sql: `INSERT OR IGNORE INTO producto_proveedores (${ppCols.join(", ")}) VALUES (${ppCols.map(() => "?").join(", ")});`,
+      args: ppArgs,
+    });
   }
 
   const productoCreado = await obtenerProductoDetalle(client, prodId);
@@ -606,7 +777,7 @@ export async function crearProducto(
   await client.execute({
     sql: `INSERT INTO productos_auditoria (producto_id, accion, valores_anteriores, valores_nuevos, fecha_utc, actor)
           VALUES (?, 'CREAR', NULL, ?, ?, ?);`,
-    args: [prodId, JSON.stringify(productoCreado || { nombre, categoria: cat, proveedor: prov, unidad: uni, costo: cost, precio_dia: pr, activo: actVal }), nowUtc, usuario || "sistema"],
+    args: [prodId, JSON.stringify(productoCreado || { nombre, categoria: cat, proveedor: prov, unidad: uni, costo: cost, costo_normal: cnVal, costo_promo: cpVal, precio_dia: pr, activo: actVal }), nowUtc, usuario || "sistema"],
   }).catch(() => {});
 
   return productoCreado || {
@@ -618,6 +789,8 @@ export async function crearProducto(
     unidad: uni,
     costo: cost,
     costo_unitario: cost,
+    costo_normal: cnVal,
+    costo_promo: cpVal,
     precio: pr,
     precio_dia: pr,
     precio_venta: pr,
@@ -666,20 +839,59 @@ export async function actualizarProducto(client, id, datos, usuario) {
     }
   }
 
-  const costoAnterior = Number(anterior.costo || 0);
+  const costoAnterior = normalizarMontoWorker(anterior.costo || 0);
+  const cnAnterior = normalizarMontoWorker(anterior.costo_normal ?? costoAnterior);
+  const cpAnterior = normalizarMontoOpcionalWorker(anterior.costo_promo);
+
   let costoEfectivo = costoAnterior;
+  let cnEfectivo = cnAnterior;
+  let cpEfectivo = cpAnterior;
   let cambioCostoReal = false;
-  if (datos.costo !== undefined || datos.costo_unitario !== undefined) {
-    const rawCosto = datos.costo !== undefined ? datos.costo : datos.costo_unitario;
-    const nuevoCosto = normalizarMontoWorker(rawCosto);
-    if (!Number.isFinite(nuevoCosto) || nuevoCosto < 0) {
-      throw new Error("INVALID_INPUT: El costo debe ser un número mayor o igual a cero.");
+
+  const hasCnKey = datos.costo_normal !== undefined && datos.costo_normal !== null;
+  const hasCpKey = Object.prototype.hasOwnProperty.call(datos || {}, "costo_promo");
+  const hasCKey =
+    (datos.costo !== undefined && datos.costo !== null) ||
+    (datos.costo_unitario !== undefined && datos.costo_unitario !== null);
+
+  if (hasCnKey || hasCpKey || hasCKey) {
+    let cnIn;
+    let cpIn;
+    if (hasCnKey) {
+      cnIn = datos.costo_normal;
+      cpIn = hasCpKey ? datos.costo_promo : cpAnterior;
+    } else if (hasCKey) {
+      cnIn = datos.costo !== undefined && datos.costo !== null ? datos.costo : datos.costo_unitario;
+      cpIn = hasCpKey ? datos.costo_promo : null;
+    } else {
+      cnIn = cnAnterior;
+      cpIn = datos.costo_promo;
     }
-    costoEfectivo = nuevoCosto;
-    cambioCostoReal = Math.abs(nuevoCosto - costoAnterior) > 1e-6;
+
+    const resCostos = validarParCostosWorker(cnIn, cpIn);
+    cnEfectivo = resCostos.costoNormal;
+    cpEfectivo = resCostos.costoPromo;
+    costoEfectivo = resCostos.costo;
+    cambioCostoReal = huboCambioCostosWorker(
+      cnAnterior,
+      cpAnterior,
+      costoAnterior,
+      cnEfectivo,
+      cpEfectivo,
+      costoEfectivo
+    );
+
     if (!tienePP || !provEfectivo) {
       updates.push("costo = ?");
-      args.push(nuevoCosto);
+      args.push(costoEfectivo);
+      if (cols.has("costo_normal")) {
+        updates.push("costo_normal = ?");
+        args.push(cnEfectivo);
+      }
+      if (cols.has("costo_promo")) {
+        updates.push("costo_promo = ?");
+        args.push(cpEfectivo);
+      }
       if (cambioCostoReal && cols.has("fecha_costo_actualizado")) {
         updates.push("fecha_costo_actualizado = ?");
         args.push(nowUtc);
@@ -728,8 +940,13 @@ export async function actualizarProducto(client, id, datos, usuario) {
     await upsertCotizacionInternaWorker(client, realId, provEfectivo, costoEfectivo, nowUtc, {
       actualizarNota: false,
       activar: true,
+      costoNormal: cnEfectivo,
+      costoPromo: cpEfectivo,
     });
-    await sincronizarProveedorActivoWorker(client, realId, nowUtc, costoAnterior);
+    await sincronizarProveedorActivoWorker(client, realId, nowUtc, costoAnterior, {
+      costoNormalAnterior: cnAnterior,
+      costoPromoAnterior: cpAnterior,
+    });
   }
 
   const posterior = await obtenerProductoDetalle(client, realId);
@@ -764,10 +981,15 @@ export async function upsertProveedorProducto(client, id, body, usuario) {
   if (!proveedor) {
     throw new Error("INVALID_INPUT: El nombre del preventista/proveedor es obligatorio.");
   }
-  const costo = Number(body?.costo);
-  if (!Number.isFinite(costo) || costo < 0) {
-    throw new Error("INVALID_INPUT: El costo debe ser un número mayor o igual a cero.");
+
+  const hasCn = body?.costo_normal !== undefined && body?.costo_normal !== null && !(typeof body.costo_normal === "string" && !body.costo_normal.trim());
+  const hasC = body?.costo !== undefined && body?.costo !== null && !(typeof body.costo === "string" && !body.costo.trim());
+  if (!hasCn && !hasC) {
+    throw new Error("INVALID_INPUT: Debe informar el costo normal (o costo) del preventista.");
   }
+  const cnIn = hasCn ? body.costo_normal : body.costo;
+  const { costoNormal, costoPromo, costo } = validarParCostosWorker(cnIn, body?.costo_promo);
+
   const actualizarNota = Object.prototype.hasOwnProperty.call(body || {}, "nota");
   const nota = actualizarNota ? body.nota : undefined;
   const activar = Boolean(body?.activar);
@@ -776,8 +998,13 @@ export async function upsertProveedorProducto(client, id, body, usuario) {
     nota,
     actualizarNota,
     activar,
+    costoNormal,
+    costoPromo,
   });
-  await sincronizarProveedorActivoWorker(client, realId, nowUtc, anterior.costo);
+  await sincronizarProveedorActivoWorker(client, realId, nowUtc, anterior.costo, {
+    costoNormalAnterior: anterior.costo_normal,
+    costoPromoAnterior: anterior.costo_promo,
+  });
 
   const posterior = await obtenerProductoDetalle(client, realId);
   await client.execute({
@@ -800,8 +1027,14 @@ export async function actualizarProveedorProductoWorker(client, id, supplierId, 
     throw new Error(`NOT_FOUND: Cotización ID ${supplierId} inválida.`);
   }
 
+  const colsPp = await columnasProductoProveedoresWorker(client);
+  const tieneCn = colsPp.has("costo_normal");
+  const tieneCp = colsPp.has("costo_promo");
+  const colCn = tieneCn ? "COALESCE(costo_normal, costo) as costo_normal" : "costo as costo_normal";
+  const colCp = tieneCp ? "costo_promo" : "NULL as costo_promo";
+
   const supRs = await client.execute({
-    sql: `SELECT id, proveedor, costo, nota, fecha_actualizacion_costo
+    sql: `SELECT id, proveedor, costo, nota, fecha_actualizacion_costo, ${colCn}, ${colCp}
           FROM producto_proveedores
           WHERE id = ? AND producto_id = ?;`,
     args: [supId, realId],
@@ -829,15 +1062,38 @@ export async function actualizarProveedorProductoWorker(client, id, supplierId, 
     }
   }
 
-  const costoActual = Number(sup.costo || 0);
+  const costoActual = normalizarMontoWorker(sup.costo || 0);
+  const cnActual = sup.costo_normal !== undefined && sup.costo_normal !== null ? normalizarMontoWorker(sup.costo_normal) : costoActual;
+  const cpActual = normalizarMontoOpcionalWorker(sup.costo_promo);
+
+  let nuevoCn = cnActual;
+  let nuevoCp = cpActual;
   let nuevoCosto = costoActual;
   let cambioCosto = false;
-  if (body && body.costo !== undefined && body.costo !== null) {
-    nuevoCosto = Number(body.costo);
-    if (!Number.isFinite(nuevoCosto) || nuevoCosto < 0) {
-      throw new Error("INVALID_INPUT: El costo debe ser un número mayor o igual a cero.");
+
+  const hasCnKey = body && body.costo_normal !== undefined && body.costo_normal !== null;
+  const hasCpKey = Boolean(body && Object.prototype.hasOwnProperty.call(body, "costo_promo"));
+  const hasCKey = body && body.costo !== undefined && body.costo !== null;
+
+  if (hasCnKey || hasCpKey || hasCKey) {
+    let cnIn;
+    let cpIn;
+    if (hasCnKey) {
+      cnIn = body.costo_normal;
+      cpIn = hasCpKey ? body.costo_promo : cpActual;
+    } else if (hasCKey) {
+      cnIn = body.costo;
+      cpIn = hasCpKey ? body.costo_promo : null;
+    } else {
+      cnIn = cnActual;
+      cpIn = body.costo_promo;
     }
-    cambioCosto = Math.abs(nuevoCosto - costoActual) > 1e-6;
+
+    const resCostos = validarParCostosWorker(cnIn, cpIn);
+    nuevoCn = resCostos.costoNormal;
+    nuevoCp = resCostos.costoPromo;
+    nuevoCosto = resCostos.costo;
+    cambioCosto = huboCambioCostosWorker(cnActual, cpActual, costoActual, nuevoCn, nuevoCp, nuevoCosto);
   }
 
   let nuevaNota = sup.nota ?? null;
@@ -853,11 +1109,23 @@ export async function actualizarProveedorProductoWorker(client, id, supplierId, 
   const nuevaFechaCosto = cambioCosto ? nowUtc : (sup.fecha_actualizacion_costo ?? null);
   const activar = Boolean(body?.activar);
 
+  const updSets = ["proveedor = ?", "costo = ?", "nota = ?", "fecha_actualizacion_costo = ?"];
+  const updArgs = [nuevoProv, nuevoCosto, nuevaNota, nuevaFechaCosto];
+  if (tieneCn) {
+    updSets.push("costo_normal = ?");
+    updArgs.push(nuevoCn);
+  }
+  if (tieneCp) {
+    updSets.push("costo_promo = ?");
+    updArgs.push(nuevoCp);
+  }
+  updArgs.push(supId, realId);
+
   await client.execute({
     sql: `UPDATE producto_proveedores
-          SET proveedor = ?, costo = ?, nota = ?, fecha_actualizacion_costo = ?
+          SET ${updSets.join(", ")}
           WHERE id = ? AND producto_id = ?;`,
-    args: [nuevoProv, nuevoCosto, nuevaNota, nuevaFechaCosto, supId, realId],
+    args: updArgs,
   });
 
   if (activar && (await tieneColumnaEsPrincipalWorker(client))) {
@@ -869,7 +1137,10 @@ export async function actualizarProveedorProductoWorker(client, id, supplierId, 
     });
   }
 
-  await sincronizarProveedorActivoWorker(client, realId, nowUtc, anterior.costo);
+  await sincronizarProveedorActivoWorker(client, realId, nowUtc, anterior.costo, {
+    costoNormalAnterior: anterior.costo_normal,
+    costoPromoAnterior: anterior.costo_promo,
+  });
 
   const posterior = await obtenerProductoDetalle(client, realId);
   await client.execute({
@@ -913,7 +1184,10 @@ export async function activarProveedorProductoWorker(client, id, supplierId, usu
     args: [supId, realId],
   });
 
-  await sincronizarProveedorActivoWorker(client, realId, nowUtc, anterior.costo);
+  await sincronizarProveedorActivoWorker(client, realId, nowUtc, anterior.costo, {
+    costoNormalAnterior: anterior.costo_normal,
+    costoPromoAnterior: anterior.costo_promo,
+  });
 
   const posterior = await obtenerProductoDetalle(client, realId);
   await client.execute({
@@ -950,7 +1224,10 @@ export async function eliminarProveedorProductoWorker(client, id, supplierId, us
     args: [supId, realId],
   });
 
-  await sincronizarProveedorActivoWorker(client, realId, nowUtc, anterior.costo);
+  await sincronizarProveedorActivoWorker(client, realId, nowUtc, anterior.costo, {
+    costoNormalAnterior: anterior.costo_normal,
+    costoPromoAnterior: anterior.costo_promo,
+  });
 
   const posterior = await obtenerProductoDetalle(client, realId);
   await client.execute({
@@ -2933,9 +3210,13 @@ export async function listarProductosPorProveedor(client, proveedorNombre, inclu
   }));
 }
 
-export async function altaRapidaProductoPreventista(client, { proveedor, nombre, categoria, unidad, costo, costo_unitario, precio_venta, precio }, usuario) {
+export async function altaRapidaProductoPreventista(client, { proveedor, nombre, categoria, unidad, costo, costo_unitario, costo_normal, costo_promo, precio_venta, precio }, usuario) {
   const nowUtc = new Date().toISOString();
-  const costoFinal = normalizarMontoWorker(costo !== undefined ? costo : (costo_unitario || 0));
+  const cnIn =
+    costo_normal !== undefined && costo_normal !== null && !(typeof costo_normal === "string" && !costo_normal.trim())
+      ? costo_normal
+      : (costo !== undefined && costo !== null ? costo : (costo_unitario ?? 0));
+  const { costoNormal: cnVal, costoPromo: cpVal, costo: costoFinal } = validarParCostosWorker(cnIn, costo_promo);
   const precioFinal = Number(precio_venta !== undefined ? precio_venta : (precio || 0));
   const catFinal = categoria || "Otro";
   const unidadFinal = unidad || "Unidad";
@@ -2944,9 +3225,19 @@ export async function altaRapidaProductoPreventista(client, { proveedor, nombre,
   const cols = await columnasProductosWorker(client);
   const hasFc = cols.has("fecha_costo_actualizado");
   const hasFp = cols.has("fecha_precio_actualizado");
+  const hasCn = cols.has("costo_normal");
+  const hasCp = cols.has("costo_promo");
 
   const insertCols = ["nombre", "categoria", "proveedor", "unidad", "costo", "precio_dia", "activo", "fecha_actualizacion"];
   const insertArgs = [nombre, catFinal, provFinal, unidadFinal, costoFinal, precioFinal, 1, nowUtc];
+  if (hasCn) {
+    insertCols.push("costo_normal");
+    insertArgs.push(cnVal);
+  }
+  if (hasCp) {
+    insertCols.push("costo_promo");
+    insertArgs.push(cpVal);
+  }
   if (hasFc) {
     insertCols.push("fecha_costo_actualizado");
     insertArgs.push(nowUtc);
@@ -2965,28 +3256,32 @@ export async function altaRapidaProductoPreventista(client, { proveedor, nombre,
 
   const tienePP = await tieneTablaProductoProveedoresWorker(client);
   if (tienePP && provFinal) {
-    const tieneEp = await tieneColumnaEsPrincipalWorker(client);
-    if (tieneEp) {
-      await client.execute({
-        sql: `INSERT OR IGNORE INTO producto_proveedores (
-                producto_id, proveedor, costo, nota, fecha_actualizacion_costo, es_principal
-              ) VALUES (?, ?, ?, NULL, ?, 1);`,
-        args: [prodId, provFinal, costoFinal, nowUtc],
-      });
-    } else {
-      await client.execute({
-        sql: `INSERT OR IGNORE INTO producto_proveedores (
-                producto_id, proveedor, costo, nota, fecha_actualizacion_costo
-              ) VALUES (?, ?, ?, NULL, ?);`,
-        args: [prodId, provFinal, costoFinal, nowUtc],
-      });
+    const colsPp = await columnasProductoProveedoresWorker(client);
+    const ppCols = ["producto_id", "proveedor", "costo", "nota", "fecha_actualizacion_costo"];
+    const ppArgs = [prodId, provFinal, costoFinal, null, nowUtc];
+    if (colsPp.has("es_principal")) {
+      ppCols.push("es_principal");
+      ppArgs.push(1);
     }
+    if (colsPp.has("costo_normal")) {
+      ppCols.push("costo_normal");
+      ppArgs.push(cnVal);
+    }
+    if (colsPp.has("costo_promo")) {
+      ppCols.push("costo_promo");
+      ppArgs.push(cpVal);
+    }
+    await client.execute({
+      sql: `INSERT OR IGNORE INTO producto_proveedores (${ppCols.join(", ")})
+            VALUES (${ppCols.map(() => "?").join(", ")});`,
+      args: ppArgs,
+    });
   }
 
   await client.execute({
     sql: `INSERT INTO productos_auditoria (producto_id, accion, valores_nuevos, fecha_utc, actor)
           VALUES (?, 'CREAR', ?, ?, ?);`,
-    args: [prodId, JSON.stringify({ nombre, proveedor: provFinal, costo: costoFinal, precio_dia: precioFinal }), nowUtc, usuario || "sistema"],
+    args: [prodId, JSON.stringify({ nombre, proveedor: provFinal, costo: costoFinal, costo_normal: cnVal, costo_promo: cpVal, precio_dia: precioFinal }), nowUtc, usuario || "sistema"],
   }).catch(() => {});
 
   return {
@@ -3001,6 +3296,8 @@ export async function altaRapidaProductoPreventista(client, { proveedor, nombre,
     precio_venta: precioFinal,
     costo: costoFinal,
     costo_unitario: costoFinal,
+    costo_normal: cnVal,
+    costo_promo: cpVal,
     margen_ratio: costoFinal > 0 ? Number(((precioFinal - costoFinal) / costoFinal).toFixed(4)) : 0,
     activo: 1,
     fecha_costo_actualizado: nowUtc,
@@ -3010,19 +3307,40 @@ export async function altaRapidaProductoPreventista(client, { proveedor, nombre,
 
 export async function actualizarPreciosPreventista(client, proveedor, cambios, usuario) {
   const nowUtc = new Date().toISOString();
+  const cols = await columnasProductosWorker(client);
+  const hasCn = cols.has("costo_normal");
+  const hasCp = cols.has("costo_promo");
   const stmts = [];
 
   for (const c of cambios) {
     const updates = ["fecha_actualizacion = ?"];
     const args = [nowUtc];
 
-    if (c.nuevo_costo !== undefined || c.costo !== undefined || c.costo_unitario !== undefined) {
+    const hasCostInput =
+      c.costo_normal !== undefined ||
+      c.costo_promo !== undefined ||
+      c.nuevo_costo !== undefined ||
+      c.costo !== undefined ||
+      c.costo_unitario !== undefined;
+
+    if (hasCostInput) {
+      const cnRaw =
+        c.costo_normal !== undefined
+          ? c.costo_normal
+          : (c.nuevo_costo !== undefined
+              ? c.nuevo_costo
+              : (c.costo !== undefined ? c.costo : c.costo_unitario));
+      const { costoNormal: cnVal, costoPromo: cpVal, costo: costoEf } = validarParCostosWorker(cnRaw, c.costo_promo);
       updates.push("costo = ?");
-      args.push(
-        c.nuevo_costo !== undefined
-          ? c.nuevo_costo
-          : (c.costo !== undefined ? c.costo : c.costo_unitario)
-      );
+      args.push(costoEf);
+      if (hasCn) {
+        updates.push("costo_normal = ?");
+        args.push(cnVal);
+      }
+      if (hasCp) {
+        updates.push("costo_promo = ?");
+        args.push(cpVal);
+      }
     }
     if (c.nuevo_precio !== undefined || c.precio_venta !== undefined || c.precio !== undefined) {
       updates.push("precio_dia = ?");
@@ -3824,7 +4142,9 @@ export async function inicializarEsquemaCompleto(client) {
       categoria TEXT NOT NULL DEFAULT 'Otro',
       proveedor TEXT NOT NULL DEFAULT 'General',
       unidad TEXT NOT NULL DEFAULT 'Unidad',
-      costo INTEGER NOT NULL DEFAULT 0 CHECK (costo >= 0),
+      costo REAL NOT NULL DEFAULT 0 CHECK (costo >= 0),
+      costo_normal REAL,
+      costo_promo REAL,
       precio_dia INTEGER NOT NULL CHECK (precio_dia >= 0),
       precio_noche INTEGER NOT NULL DEFAULT 0,
       margen_ratio REAL AS (CASE WHEN costo > 0 THEN ROUND ((CAST (precio_dia AS REAL) - costo) / costo, 4) ELSE 0.0 END) VIRTUAL,
@@ -3838,6 +4158,8 @@ export async function inicializarEsquemaCompleto(client) {
       producto_id INTEGER NOT NULL REFERENCES productos(id) ON DELETE CASCADE,
       proveedor TEXT NOT NULL,
       costo REAL NOT NULL CHECK(costo >= 0),
+      costo_normal REAL,
+      costo_promo REAL,
       nota TEXT,
       fecha_actualizacion_costo TEXT,
       es_principal INTEGER NOT NULL DEFAULT 0,
@@ -4464,28 +4786,28 @@ export async function inicializarEsquemaCompleto(client) {
 export async function poblarDatosPrueba(client) {
   await client.batch([
     {
-      sql: `INSERT OR IGNORE INTO productos (id, nombre, categoria, proveedor, unidad, costo, precio_dia, activo)
-            VALUES (1, 'Alfajor Chocolate', 'Kiosco', 'Distribuidora San Salvador', 'Unidad', 950, 1500, 1);`,
+      sql: `INSERT OR IGNORE INTO productos (id, nombre, categoria, proveedor, unidad, costo, costo_normal, costo_promo, precio_dia, activo)
+            VALUES (1, 'Alfajor Chocolate', 'Kiosco', 'Distribuidora San Salvador', 'Unidad', 950, 950, NULL, 1500, 1);`,
     },
     {
-      sql: `INSERT OR IGNORE INTO productos (id, nombre, categoria, proveedor, unidad, costo, precio_dia, activo)
-            VALUES (2, 'Paracetamol 500mg', 'Farmacia', 'Droguería del Sur', 'Unidad', 1400, 2200, 1);`,
+      sql: `INSERT OR IGNORE INTO productos (id, nombre, categoria, proveedor, unidad, costo, costo_normal, costo_promo, precio_dia, activo)
+            VALUES (2, 'Paracetamol 500mg', 'Farmacia', 'Droguería del Sur', 'Unidad', 1400, 1400, NULL, 2200, 1);`,
     },
     {
-      sql: `INSERT OR IGNORE INTO productos (id, nombre, categoria, proveedor, unidad, costo, precio_dia, activo)
-            VALUES (3, 'Producto Descontinuado', 'Kiosco', 'Distribuidora San Salvador', 'Unidad', 300, 500, 0);`,
+      sql: `INSERT OR IGNORE INTO productos (id, nombre, categoria, proveedor, unidad, costo, costo_normal, costo_promo, precio_dia, activo)
+            VALUES (3, 'Producto Descontinuado', 'Kiosco', 'Distribuidora San Salvador', 'Unidad', 300, 300, NULL, 500, 0);`,
     },
     {
-      sql: `INSERT OR IGNORE INTO producto_proveedores (producto_id, proveedor, costo, nota, fecha_actualizacion_costo, es_principal)
-            VALUES (1, 'Distribuidora San Salvador', 950, NULL, NULL, 1);`,
+      sql: `INSERT OR IGNORE INTO producto_proveedores (producto_id, proveedor, costo, costo_normal, costo_promo, nota, fecha_actualizacion_costo, es_principal)
+            VALUES (1, 'Distribuidora San Salvador', 950, 950, NULL, NULL, NULL, 1);`,
     },
     {
-      sql: `INSERT OR IGNORE INTO producto_proveedores (producto_id, proveedor, costo, nota, fecha_actualizacion_costo, es_principal)
-            VALUES (2, 'Droguería del Sur', 1400, NULL, NULL, 1);`,
+      sql: `INSERT OR IGNORE INTO producto_proveedores (producto_id, proveedor, costo, costo_normal, costo_promo, nota, fecha_actualizacion_costo, es_principal)
+            VALUES (2, 'Droguería del Sur', 1400, 1400, NULL, NULL, NULL, 1);`,
     },
     {
-      sql: `INSERT OR IGNORE INTO producto_proveedores (producto_id, proveedor, costo, nota, fecha_actualizacion_costo, es_principal)
-            VALUES (3, 'Distribuidora San Salvador', 300, NULL, NULL, 1);`,
+      sql: `INSERT OR IGNORE INTO producto_proveedores (producto_id, proveedor, costo, costo_normal, costo_promo, nota, fecha_actualizacion_costo, es_principal)
+            VALUES (3, 'Distribuidora San Salvador', 300, 300, NULL, NULL, NULL, 1);`,
     }
   ], "write");
 }
