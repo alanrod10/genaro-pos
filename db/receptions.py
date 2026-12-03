@@ -948,6 +948,7 @@ def extraer_comprobante_recepcion(
             "fecha_recepcion": fecha_hoy_argentina(),
             "preventista_sugerido": preventista_sugerido,
             "alias_criterio": criterio_alias,
+            "alias_encontrado": criterio_alias is not None,
             "emisor_razon_social": emisor_rs,
             "emisor_cuit": emisor_cuit,
             "tipo_comprobante": tipo_comp,
@@ -1114,46 +1115,246 @@ def _upsert_memoria_codigo_en_tx(
         )
 
 
-def _registrar_alias_si_nuevo_en_tx(
+def _upsert_alias_preventista_en_tx(
     conn: Any,
     preventista: str,
     emisor_cuit: Optional[str],
     emisor_razon_social: Optional[str],
-) -> None:
-    """Memoriza un nuevo alias emisor -> preventista en proveedor_aliases si no existía."""
+    palabras_clave: Optional[str] = None,
+    forzar_patron: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Inserta o actualiza de forma idempotente un alias emisor -> preventista en proveedor_aliases."""
+    prev = str(preventista or "").strip()
     cuit = normalizar_cuit(emisor_cuit)
-    rs = str(emisor_razon_social or "").strip().upper() or None
-    if not preventista.strip() or (not cuit and not rs):
-        return
+    rs = re.sub(r"\s+", " ", str(emisor_razon_social or "").strip().upper()) or None
+    kw = re.sub(r"\s+", " ", str(palabras_clave or "").strip()) or None
+
+    if not prev or prev.lower() == PROVEEDOR_SIN_BOLETA.lower() or (not cuit and not rs and not kw):
+        return None
+
+    target_id: Optional[int] = None
 
     if cuit:
-        ya_cuit = conn.execute(
-            "SELECT id FROM proveedor_aliases WHERE REPLACE(REPLACE(COALESCE(cuit, ''), '-', ''), ' ', '') = ? LIMIT 1;",
+        row_cuit = conn.execute(
+            """
+            SELECT id, preventista_real, cuit, razon_social_patron, palabras_clave
+            FROM proveedor_aliases
+            WHERE REPLACE(REPLACE(COALESCE(cuit, ''), '-', ''), ' ', '') = ?
+            ORDER BY id ASC
+            LIMIT 1;
+            """,
             (cuit,),
         ).fetchone()
-        if ya_cuit:
-            return
+        if row_cuit:
+            eid = int(row_cuit[0])
+            old_prev = str(row_cuit[1] or "").strip()
+            old_rs = str(row_cuit[3]).strip() if row_cuit[3] is not None and str(row_cuit[3]).strip() else None
+            old_kw = str(row_cuit[4]).strip() if row_cuit[4] is not None and str(row_cuit[4]).strip() else None
+            if forzar_patron and rs:
+                new_rs = rs
+            elif old_prev.lower() == prev.lower() and old_rs:
+                new_rs = old_rs
+            else:
+                new_rs = rs or old_rs
+            new_kw = kw if kw is not None else old_kw
+            conn.execute(
+                """
+                DELETE FROM proveedor_aliases
+                WHERE id != ?
+                  AND preventista_real = ?
+                  AND COALESCE(cuit, '') = COALESCE(?, '')
+                  AND COALESCE(razon_social_patron, '') = COALESCE(?, '');
+                """,
+                (eid, prev, cuit, new_rs),
+            )
+            conn.execute(
+                """
+                UPDATE proveedor_aliases
+                SET preventista_real = ?, cuit = ?, razon_social_patron = ?, palabras_clave = ?
+                WHERE id = ?;
+                """,
+                (prev, cuit, new_rs, new_kw, eid),
+            )
+            target_id = eid
 
-    ya_exacto = conn.execute(
-        """
-        SELECT id FROM proveedor_aliases
-        WHERE LOWER(TRIM(preventista_real)) = LOWER(TRIM(?))
-          AND COALESCE(cuit, '') = COALESCE(?, '')
-          AND LOWER(TRIM(COALESCE(razon_social_patron, ''))) = LOWER(TRIM(COALESCE(?, '')))
-        LIMIT 1;
-        """,
-        (preventista.strip(), cuit, rs),
+    if target_id is None and not cuit and rs:
+        row_rs = conn.execute(
+            """
+            SELECT id, cuit, palabras_clave
+            FROM proveedor_aliases
+            WHERE LOWER(TRIM(COALESCE(razon_social_patron, ''))) = LOWER(TRIM(?))
+            ORDER BY id ASC
+            LIMIT 1;
+            """,
+            (rs,),
+        ).fetchone()
+        if row_rs:
+            eid = int(row_rs[0])
+            old_cuit = normalizar_cuit(row_rs[1])
+            old_kw = str(row_rs[2]).strip() if row_rs[2] is not None and str(row_rs[2]).strip() else None
+            new_kw = kw if kw is not None else old_kw
+            conn.execute(
+                """
+                DELETE FROM proveedor_aliases
+                WHERE id != ?
+                  AND preventista_real = ?
+                  AND COALESCE(cuit, '') = COALESCE(?, '')
+                  AND COALESCE(razon_social_patron, '') = COALESCE(?, '');
+                """,
+                (eid, prev, old_cuit, rs),
+            )
+            conn.execute(
+                """
+                UPDATE proveedor_aliases
+                SET preventista_real = ?, razon_social_patron = ?, palabras_clave = ?
+                WHERE id = ?;
+                """,
+                (prev, rs, new_kw, eid),
+            )
+            target_id = eid
+
+    if target_id is None:
+        row_ex = conn.execute(
+            """
+            SELECT id, palabras_clave
+            FROM proveedor_aliases
+            WHERE LOWER(TRIM(preventista_real)) = LOWER(TRIM(?))
+              AND COALESCE(cuit, '') = COALESCE(?, '')
+              AND LOWER(TRIM(COALESCE(razon_social_patron, ''))) = LOWER(TRIM(COALESCE(?, '')))
+            LIMIT 1;
+            """,
+            (prev, cuit, rs),
+        ).fetchone()
+        if row_ex:
+            eid = int(row_ex[0])
+            old_kw = str(row_ex[1]).strip() if row_ex[1] is not None and str(row_ex[1]).strip() else None
+            new_kw = kw if kw is not None else old_kw
+            conn.execute(
+                "UPDATE proveedor_aliases SET preventista_real = ?, palabras_clave = ? WHERE id = ?;",
+                (prev, new_kw, eid),
+            )
+            target_id = eid
+        else:
+            cur_ins = conn.execute(
+                """
+                INSERT INTO proveedor_aliases (preventista_real, cuit, razon_social_patron, palabras_clave)
+                VALUES (?, ?, ?, ?);
+                """,
+                (prev, cuit, rs, kw),
+            )
+            target_id = int(cur_ins.lastrowid)
+
+    saved_row = conn.execute(
+        "SELECT id, preventista_real, cuit, razon_social_patron, palabras_clave, created_at FROM proveedor_aliases WHERE id = ?;",
+        (target_id,),
     ).fetchone()
-    if ya_exacto:
-        return
+    if not saved_row:
+        return None
+    return {
+        "id": int(saved_row[0]),
+        "preventista_real": str(saved_row[1]),
+        "cuit": str(saved_row[2]) if saved_row[2] is not None else None,
+        "razon_social_patron": str(saved_row[3]) if saved_row[3] is not None else None,
+        "palabras_clave": str(saved_row[4]) if saved_row[4] is not None else None,
+        "created_at": str(saved_row[5]) if saved_row[5] is not None else None,
+    }
 
-    conn.execute(
-        """
-        INSERT OR IGNORE INTO proveedor_aliases (preventista_real, cuit, razon_social_patron, palabras_clave)
-        VALUES (?, ?, ?, NULL);
-        """,
-        (preventista.strip(), cuit, rs),
-    )
+
+def listar_aliases_preventistas_turso(conn: Optional[Any] = None) -> List[Dict[str, Any]]:
+    """Lista todos los aliases de preventistas registrados en proveedor_aliases."""
+    cerrar = False
+    if conn is None:
+        conn = _obtener_conexion_turso()
+        cerrar = True
+    try:
+        _verificar_tablas_recepcion(conn)
+        rows = conn.execute(
+            """
+            SELECT id, preventista_real, cuit, razon_social_patron, palabras_clave, created_at
+            FROM proveedor_aliases
+            ORDER BY preventista_real COLLATE NOCASE ASC, id ASC;
+            """
+        ).fetchall()
+        return [
+            {
+                "id": int(r[0]),
+                "preventista_real": str(r[1]),
+                "cuit": str(r[2]) if r[2] is not None else None,
+                "razon_social_patron": str(r[3]) if r[3] is not None else None,
+                "palabras_clave": str(r[4]) if r[4] is not None else None,
+                "created_at": str(r[5]) if r[5] is not None else None,
+            }
+            for r in rows
+        ]
+    finally:
+        if cerrar:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def guardar_alias_preventista_turso(
+    payload: Dict[str, Any],
+    conn: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Crea o actualiza inmediatamente un alias de preventista en proveedor_aliases."""
+    prev = str(payload.get("preventista_real") or "").strip()
+    if not prev:
+        raise ErrorValidacionRecepcion("El campo 'preventista_real' es obligatorio.")
+    if prev.lower() == PROVEEDOR_SIN_BOLETA.lower():
+        raise ErrorValidacionRecepcion(f"No se puede registrar un alias hacia '{PROVEEDOR_SIN_BOLETA}'.")
+
+    cuit = normalizar_cuit(payload.get("cuit"))
+    rs = re.sub(r"\s+", " ", str(payload.get("razon_social_patron") or "").strip().upper()) or None
+    kw = re.sub(r"\s+", " ", str(payload.get("palabras_clave") or "").strip()) or None
+    if not cuit and not rs and not kw:
+        raise ErrorValidacionRecepcion(
+            "Debe indicar al menos CUIT, razón social o palabras clave para asociar el alias."
+        )
+
+    cerrar = False
+    if conn is None:
+        conn = _obtener_conexion_turso()
+        cerrar = True
+    try:
+        _verificar_tablas_recepcion(conn)
+        alias_out = _upsert_alias_preventista_en_tx(
+            conn,
+            preventista=prev,
+            emisor_cuit=cuit,
+            emisor_razon_social=rs,
+            palabras_clave=kw,
+            forzar_patron=True,
+        )
+        try:
+            conn.commit()
+        except Exception:
+            pass
+        if not alias_out:
+            raise ErrorValidacionRecepcion("No se pudo guardar el alias de preventista.")
+        return {
+            "alias": alias_out,
+            "mensaje": f"Alias asociado correctamente a '{prev}'.",
+        }
+    except (ErrorValidacionRecepcion, ErrorEsquemaNoPreparado):
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    except Exception as exc:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise ErrorRecepcion(f"Error al guardar alias de preventista: {exc}") from exc
+    finally:
+        if cerrar:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def guardar_recepcion_turso(
@@ -1629,7 +1830,8 @@ def guardar_recepcion_turso(
                     fecha_act=fecha_act,
                 )
 
-            _registrar_alias_si_nuevo_en_tx(conn, preventista, emisor_cuit, emisor_rs)
+            if payload.get("recordar_alias", True) is not False:
+                _upsert_alias_preventista_en_tx(conn, preventista, emisor_cuit, emisor_rs)
 
         try:
             conn.commit()

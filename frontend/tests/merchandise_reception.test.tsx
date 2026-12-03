@@ -395,4 +395,176 @@ describe("ProductAdmin + MerchandiseReception — Sub-pestañas, Gemini multipar
     expect(sent.observaciones).toBe("Pedro - Panadería artesanal");
     expect(sent.total_final).toBe(6000);
   });
+
+  it("3. Combobox buscador en vivo, asociación de alias de preventista (DISTRIBUIDORA DON PEDRO -> Secco) y pago Mixto", async () => {
+    const mockApi = {
+      isDemo: () => false,
+      extraerRecepcion: vi.fn(async () => ({
+        status: 200,
+        data: {
+          fecha_recepcion: "2026-12-03",
+          preventista_sugerido: "DISTRIBUIDORA DON PEDRO S.R.L.",
+          alias_criterio: null,
+          alias_encontrado: false,
+          emisor_razon_social: "DISTRIBUIDORA DON PEDRO S.R.L.",
+          emisor_cuit: "30709654183",
+          tipo_comprobante: "FACTURA B",
+          numero_comprobante: "0002-00019999",
+          condicion_pago: "CONTADO",
+          subtotal_items: 30000,
+          impuestos_percepciones: 0,
+          total_final: 30000,
+          factor_prorrateo: 1,
+          diferencia_prorrateo: 0,
+          porcentaje_prorrateo: 0,
+          diferencia_matematica: 0,
+          posible_duplicado: false,
+          recepcion_duplicada_id: null,
+          observaciones_extraccion: null,
+          items: [
+            {
+              incluido: true,
+              codigo_proveedor: "200090",
+              descripcion: "SECCO POMELO 1500X6",
+              cantidad: 4,
+              unidades_por_bulto: 6,
+              importe_linea_raw: 30000,
+              importe_prorrateado: 30000,
+              costo_unitario_final: 1250,
+              es_informativo_cero: false,
+              producto_id: null,
+              producto_nombre: null,
+              vinculo_memorizado: false,
+              es_desglose: false,
+              desglose_sugerido: null,
+            },
+          ],
+        },
+      })),
+      listarAliasesPreventistas: vi.fn(async () => ({
+        status: 200,
+        data: { aliases: [] },
+      })),
+      guardarAliasPreventista: vi.fn(async (payload) => ({
+        status: 200,
+        data: {
+          alias: {
+            id: 15,
+            preventista_real: payload.preventista_real,
+            cuit: payload.cuit ?? null,
+            razon_social_patron: payload.razon_social_patron ?? null,
+          },
+          mensaje: "Alias guardado",
+        },
+      })),
+      guardarRecepcion: vi.fn(async (payload) => ({
+        status: 201,
+        data: {
+          recepcion: {
+            id: 105,
+            fecha_recepcion: payload.fecha_recepcion,
+            preventista: payload.preventista,
+            es_sin_boleta: false,
+            condicion_pago: payload.condicion_pago,
+            subtotal_raw: 30000,
+            impuestos_percepciones: 0,
+            total_final: payload.total_final,
+            cantidad_items: payload.items.length,
+            items: [],
+          },
+          productos_creados: 0,
+          costos_actualizados: 1,
+          items_guardados: 1,
+          posible_duplicado: false,
+          mensaje: "Recepción guardada",
+        },
+      })),
+      listarRecepciones: vi.fn(async () => ({
+        status: 200,
+        data: { total: 0, recepciones: [] },
+      })),
+    } as unknown as IApiClient;
+
+    setApiClient(mockApi);
+    const onRefresh = vi.fn(async () => {});
+    const onAddToast = vi.fn();
+
+    render(
+      <ProductAdmin
+        productos={PRODUCTOS_BASE}
+        onRefresh={onRefresh}
+        onAddToast={onAddToast}
+        isDemo={false}
+      />
+    );
+
+    await userEvent.click(screen.getByTestId("subtab-recepcion"));
+    const fileInput = screen.getByTestId("input-reception-files") as HTMLInputElement;
+    const pdfFile = new File(["pdf"], "secco.pdf", { type: "application/pdf" });
+    fireEvent.change(fileInput, { target: { files: [pdfFile] } });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("pending-file-item-0")).toBeInTheDocument();
+    });
+    await userEvent.click(screen.getByTestId("btn-analyze-gemini"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("reception-review-panel")).toBeInTheDocument();
+    });
+
+    // 1. Pista clara del emisor detectado + checkbox Recordar alias tildado por defecto
+    const issuerHint = screen.getByTestId("detected-issuer-hint");
+    expect(issuerHint).toHaveTextContent("Detectado en boleta:");
+    expect(issuerHint).toHaveTextContent("DISTRIBUIDORA DON PEDRO S.R.L.");
+    expect(issuerHint).toHaveTextContent("CUIT 30709654183");
+    expect((screen.getByTestId("chk-rec-recordar-alias") as HTMLInputElement).checked).toBe(true);
+
+    // Asociar preventista "Secco" y guardar alias ahora
+    const prevInput = screen.getByTestId("input-rec-preventista") as HTMLInputElement;
+    fireEvent.change(prevInput, { target: { value: "Secco" } });
+    await userEvent.click(screen.getByTestId("btn-save-alias-now"));
+    await waitFor(() => {
+      expect(mockApi.guardarAliasPreventista).toHaveBeenCalledWith({
+        preventista_real: "Secco",
+        cuit: "30709654183",
+        razon_social_patron: "DISTRIBUIDORA DON PEDRO S.R.L.",
+      });
+    });
+
+    // 2. Condición de pago normalizada a Efectivo ("CONTADO") -> cambiar a Mixto y autocompletar split
+    const condSelect = screen.getByTestId("select-rec-condicion") as HTMLSelectElement;
+    expect(condSelect.value).toBe("Efectivo");
+    fireEvent.change(condSelect, { target: { value: "Mixto" } });
+
+    const mixtoEf = screen.getByTestId("input-rec-mixto-efectivo") as HTMLInputElement;
+    const mixtoTr = screen.getByTestId("input-rec-mixto-transferencia") as HTMLInputElement;
+    fireEvent.change(mixtoEf, { target: { value: "20000" } });
+    expect(mixtoTr.value).toBe("10000");
+
+    // 3. CatalogProductCombobox filtra en vivo y al elegir vincula + tilda Actualizar catálogo
+    expect((screen.getByTestId("chk-rec-update-cat-0") as HTMLInputElement).checked).toBe(false);
+    const comboInput = screen.getByTestId("combobox-input-prod-0") as HTMLInputElement;
+    await userEvent.click(comboInput);
+    fireEvent.change(comboInput, { target: { value: "coca" } });
+
+    const listBox = screen.getByTestId("combobox-list-prod-0");
+    expect(listBox).toHaveTextContent("Coca Cola 2.25L");
+    expect(listBox).not.toHaveTextContent("Cerveza Norte 1L");
+
+    fireEvent.mouseDown(screen.getByTestId("combobox-option-0-11"));
+    expect(screen.getByTestId("linked-prod-chip-0")).toHaveTextContent("Coca Cola 2.25L");
+    expect((screen.getByTestId("chk-rec-update-cat-0") as HTMLInputElement).checked).toBe(true);
+
+    // 4. Confirmar y guardar recepción envía preventista Secco, condicion_pago Mixto formateado y recordar_alias=true
+    await userEvent.click(screen.getByTestId("btn-save-reception"));
+    await waitFor(() => {
+      expect(mockApi.guardarRecepcion).toHaveBeenCalledTimes(1);
+    });
+    const savedPayload = (mockApi.guardarRecepcion as any).mock.calls[0][0];
+    expect(savedPayload.preventista).toBe("Secco");
+    expect(savedPayload.recordar_alias).toBe(true);
+    expect(savedPayload.condicion_pago).toBe("Mixto (Efectivo $20.000 + Transf. $10.000)");
+    expect(savedPayload.items[0].producto_id).toBe(11);
+    expect(savedPayload.items[0].actualizar_catalogo).toBe(true);
+  });
 });

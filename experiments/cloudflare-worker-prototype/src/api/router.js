@@ -67,6 +67,8 @@ import {
   listarRecepcionesWorker,
   obtenerRecepcionPorIdWorker,
   eliminarRecepcionWorker,
+  listarAliasesPreventistasWorker,
+  guardarAliasPreventistaWorker,
 } from "../db/receptions.js";
 import {
   obtenerEstadoLaboratorioWorker,
@@ -550,6 +552,21 @@ export async function handleRequest(request, env, dbClient, scramServer) {
       const limit = url.searchParams.get("limit") ? parseInt(url.searchParams.get("limit"), 10) : 50;
       const offset = url.searchParams.get("offset") ? parseInt(url.searchParams.get("offset"), 10) : 0;
       const res = await listarRecepcionesWorker(dbClient, { preventista, busqueda, desde, hasta, limit, offset });
+      return jsonResponse(res);
+    }
+
+    // GET / POST /api/receptions/aliases
+    if (method === "GET" && path === "/api/receptions/aliases") {
+      const authErr = requireRole(["admin", "socio", "administrador"], "consultar aliases de preventistas");
+      if (authErr) return authErr;
+      const res = await listarAliasesPreventistasWorker(dbClient);
+      return jsonResponse(res);
+    }
+    if (method === "POST" && path === "/api/receptions/aliases") {
+      const authErr = requireRole(["admin", "socio", "administrador"], "asociar aliases de preventistas");
+      if (authErr) return authErr;
+      const body = await request.json();
+      const res = await guardarAliasPreventistaWorker(dbClient, body);
       return jsonResponse(res);
     }
 

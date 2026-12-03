@@ -893,6 +893,7 @@ export async function extraerComprobanteRecepcionWorker(client, body, env) {
     fecha_recepcion: normalizarFechaIsoJujuy(null),
     preventista_sugerido: preventistaSugerido,
     alias_criterio: aliasCriterio,
+    alias_encontrado: Boolean(aliasCriterio),
     emisor_razon_social: emisorRs,
     emisor_cuit: emisorCuit,
     tipo_comprobante: tipoComp,
@@ -1085,28 +1086,18 @@ export async function guardarRecepcionWorker(client, body, usuario = "sistema") 
     }
   }
 
-  // Cargar memoria existente de códigos y aliases para upsert determinístico en batch
+  // Cargar memoria existente de códigos y preparar upsert limpio de alias para el batch
   const { porCodigo: memPorCod, porDesc: memPorDesc } = await cargarMemoriaCodigosWorker(client, preventista);
-  let aliasYaExiste = false;
-  if (!esSinBoleta && (emisorCuit || emisorRs)) {
-    if (emisorCuit) {
-      const aRs = await client.execute({
-        sql: "SELECT id FROM proveedor_aliases WHERE REPLACE(REPLACE(COALESCE(cuit, ''), '-', ''), ' ', '') = ? LIMIT 1;",
-        args: [emisorCuit],
-      });
-      if (aRs.rows.length > 0) aliasYaExiste = true;
-    }
-    if (!aliasYaExiste) {
-      const aRs2 = await client.execute({
-        sql: `SELECT id FROM proveedor_aliases
-              WHERE LOWER(TRIM(preventista_real)) = LOWER(TRIM(?))
-                AND COALESCE(cuit, '') = COALESCE(?, '')
-                AND LOWER(TRIM(COALESCE(razon_social_patron, ''))) = LOWER(TRIM(COALESCE(?, '')))
-              LIMIT 1;`,
-        args: [preventista, emisorCuit, emisorRs ? emisorRs.toUpperCase() : null],
-      });
-      if (aRs2.rows.length > 0) aliasYaExiste = true;
-    }
+  const recordarAlias = body?.recordar_alias !== false;
+  let aliasUpsertStmts = [];
+  if (!esSinBoleta && recordarAlias && (emisorCuit || emisorRs)) {
+    aliasUpsertStmts = await prepararStatementsUpsertAliasWorker(client, {
+      preventista,
+      cuit: emisorCuit,
+      razon_social_patron: emisorRs,
+      palabras_clave: null,
+      forzarPatron: false,
+    });
   }
 
   // CONSTRUIR LOTE ATÓMICO ÚNICO (client.batch(..., "write"))
@@ -1502,13 +1493,8 @@ export async function guardarRecepcionWorker(client, body, usuario = "sistema") 
       pushUpsertMemoriaStmt(memItem);
     }
 
-    // Memorizar alias si es emisor nuevo
-    if (!aliasYaExiste && (emisorCuit || emisorRs)) {
-      statements.push({
-        sql: `INSERT OR IGNORE INTO proveedor_aliases (preventista_real, cuit, razon_social_patron, palabras_clave)
-              VALUES (?, ?, ?, NULL);`,
-        args: [preventista, emisorCuit, emisorRs ? emisorRs.toUpperCase() : null],
-      });
+    for (const aliasStmt of aliasUpsertStmts) {
+      statements.push(aliasStmt);
     }
   }
 
@@ -1757,5 +1743,242 @@ export async function eliminarRecepcionWorker(client, recepcionId) {
     status: "eliminada",
     id: idNum,
     mensaje: `Recepción #${idNum} eliminada correctamente.`,
+  };
+}
+
+async function prepararStatementsUpsertAliasWorker(
+  client,
+  { preventista, cuit, razon_social_patron, palabras_clave, forzarPatron = false }
+) {
+  const prev = String(preventista || "").trim();
+  const cuitNorm = normalizarCuitWorker(cuit);
+  const rsNorm = razon_social_patron
+    ? String(razon_social_patron).trim().replace(/\s+/g, " ").toUpperCase() || null
+    : null;
+  const kwNorm = palabras_clave
+    ? String(palabras_clave).trim().replace(/\s+/g, " ") || null
+    : null;
+
+  if (!prev || prev.toLowerCase() === PROVEEDOR_SIN_BOLETA.toLowerCase() || (!cuitNorm && !rsNorm && !kwNorm)) {
+    return [];
+  }
+
+  if (cuitNorm) {
+    const rsCuit = await client.execute({
+      sql: `SELECT id, preventista_real, cuit, razon_social_patron, palabras_clave
+            FROM proveedor_aliases
+            WHERE REPLACE(REPLACE(COALESCE(cuit, ''), '-', ''), ' ', '') = ?
+            ORDER BY id ASC
+            LIMIT 1;`,
+      args: [cuitNorm],
+    });
+    if (rsCuit.rows.length > 0) {
+      const row = rsCuit.rows[0];
+      const eid = Number(row.id);
+      const oldPrev = String(row.preventista_real || "").trim();
+      const oldRs = row.razon_social_patron && String(row.razon_social_patron).trim()
+        ? String(row.razon_social_patron).trim()
+        : null;
+      const oldKw = row.palabras_clave && String(row.palabras_clave).trim()
+        ? String(row.palabras_clave).trim()
+        : null;
+      let newRs;
+      if (forzarPatron && rsNorm) {
+        newRs = rsNorm;
+      } else if (oldPrev.toLowerCase() === prev.toLowerCase() && oldRs) {
+        newRs = oldRs;
+      } else {
+        newRs = rsNorm || oldRs;
+      }
+      const newKw = kwNorm !== null ? kwNorm : oldKw;
+      return [
+        {
+          sql: `DELETE FROM proveedor_aliases
+                WHERE id != ?
+                  AND preventista_real = ?
+                  AND COALESCE(cuit, '') = COALESCE(?, '')
+                  AND COALESCE(razon_social_patron, '') = COALESCE(?, '');`,
+          args: [eid, prev, cuitNorm, newRs],
+        },
+        {
+          sql: `UPDATE proveedor_aliases
+                SET preventista_real = ?, cuit = ?, razon_social_patron = ?, palabras_clave = ?
+                WHERE id = ?;`,
+          args: [prev, cuitNorm, newRs, newKw, eid],
+        },
+      ];
+    }
+  }
+
+  if (!cuitNorm && rsNorm) {
+    const rsPat = await client.execute({
+      sql: `SELECT id, cuit, palabras_clave
+            FROM proveedor_aliases
+            WHERE LOWER(TRIM(COALESCE(razon_social_patron, ''))) = LOWER(TRIM(?))
+            ORDER BY id ASC
+            LIMIT 1;`,
+      args: [rsNorm],
+    });
+    if (rsPat.rows.length > 0) {
+      const row = rsPat.rows[0];
+      const eid = Number(row.id);
+      const oldCuit = normalizarCuitWorker(row.cuit);
+      const oldKw = row.palabras_clave && String(row.palabras_clave).trim()
+        ? String(row.palabras_clave).trim()
+        : null;
+      const newKw = kwNorm !== null ? kwNorm : oldKw;
+      return [
+        {
+          sql: `DELETE FROM proveedor_aliases
+                WHERE id != ?
+                  AND preventista_real = ?
+                  AND COALESCE(cuit, '') = COALESCE(?, '')
+                  AND COALESCE(razon_social_patron, '') = COALESCE(?, '');`,
+          args: [eid, prev, oldCuit, rsNorm],
+        },
+        {
+          sql: `UPDATE proveedor_aliases
+                SET preventista_real = ?, razon_social_patron = ?, palabras_clave = ?
+                WHERE id = ?;`,
+          args: [prev, rsNorm, newKw, eid],
+        },
+      ];
+    }
+  }
+
+  const rsEx = await client.execute({
+    sql: `SELECT id, palabras_clave
+          FROM proveedor_aliases
+          WHERE LOWER(TRIM(preventista_real)) = LOWER(TRIM(?))
+            AND COALESCE(cuit, '') = COALESCE(?, '')
+            AND LOWER(TRIM(COALESCE(razon_social_patron, ''))) = LOWER(TRIM(COALESCE(?, '')))
+          LIMIT 1;`,
+    args: [prev, cuitNorm, rsNorm],
+  });
+  if (rsEx.rows.length > 0) {
+    const eid = Number(rsEx.rows[0].id);
+    const oldKw = rsEx.rows[0].palabras_clave && String(rsEx.rows[0].palabras_clave).trim()
+      ? String(rsEx.rows[0].palabras_clave).trim()
+      : null;
+    const newKw = kwNorm !== null ? kwNorm : oldKw;
+    return [
+      {
+        sql: "UPDATE proveedor_aliases SET preventista_real = ?, palabras_clave = ? WHERE id = ?;",
+        args: [prev, newKw, eid],
+      },
+    ];
+  }
+
+  return [
+    {
+      sql: `INSERT INTO proveedor_aliases (preventista_real, cuit, razon_social_patron, palabras_clave)
+            VALUES (?, ?, ?, ?);`,
+      args: [prev, cuitNorm, rsNorm, kwNorm],
+    },
+  ];
+}
+
+export async function listarAliasesPreventistasWorker(client) {
+  await verificarTablasRecepcionWorker(client);
+  const rs = await client.execute(
+    `SELECT id, preventista_real, cuit, razon_social_patron, palabras_clave, created_at
+     FROM proveedor_aliases
+     ORDER BY preventista_real COLLATE NOCASE ASC, id ASC;`
+  );
+  return {
+    aliases: rs.rows.map((r) => ({
+      id: Number(r.id),
+      preventista_real: String(r.preventista_real),
+      cuit: r.cuit !== null && r.cuit !== undefined ? String(r.cuit) : null,
+      razon_social_patron:
+        r.razon_social_patron !== null && r.razon_social_patron !== undefined
+          ? String(r.razon_social_patron)
+          : null,
+      palabras_clave:
+        r.palabras_clave !== null && r.palabras_clave !== undefined
+          ? String(r.palabras_clave)
+          : null,
+      created_at: r.created_at ? String(r.created_at) : null,
+    })),
+  };
+}
+
+export async function guardarAliasPreventistaWorker(client, body) {
+  await verificarTablasRecepcionWorker(client);
+  const prev = String(body?.preventista_real || "").trim();
+  if (!prev) {
+    throw new Error("INVALID_INPUT: El campo 'preventista_real' es obligatorio.");
+  }
+  if (prev.toLowerCase() === PROVEEDOR_SIN_BOLETA.toLowerCase()) {
+    throw new Error(`INVALID_INPUT: No se puede registrar un alias hacia '${PROVEEDOR_SIN_BOLETA}'.`);
+  }
+
+  const cuitNorm = normalizarCuitWorker(body?.cuit);
+  const rsNorm = body?.razon_social_patron
+    ? String(body.razon_social_patron).trim().replace(/\s+/g, " ").toUpperCase() || null
+    : null;
+  const kwNorm = body?.palabras_clave
+    ? String(body.palabras_clave).trim().replace(/\s+/g, " ") || null
+    : null;
+
+  if (!cuitNorm && !rsNorm && !kwNorm) {
+    throw new Error(
+      "INVALID_INPUT: Debe indicar al menos CUIT, razón social o palabras clave para asociar el alias."
+    );
+  }
+
+  const stmts = await prepararStatementsUpsertAliasWorker(client, {
+    preventista: prev,
+    cuit: cuitNorm,
+    razon_social_patron: rsNorm,
+    palabras_clave: kwNorm,
+    forzarPatron: true,
+  });
+  if (stmts.length === 0) {
+    throw new Error("INVALID_INPUT: No se pudo guardar el alias de preventista.");
+  }
+
+  await client.batch(stmts, "write");
+
+  let findSql;
+  let findArgs;
+  if (cuitNorm) {
+    findSql = `SELECT id, preventista_real, cuit, razon_social_patron, palabras_clave, created_at
+               FROM proveedor_aliases
+               WHERE REPLACE(REPLACE(COALESCE(cuit, ''), '-', ''), ' ', '') = ?
+               ORDER BY id DESC LIMIT 1;`;
+    findArgs = [cuitNorm];
+  } else if (rsNorm) {
+    findSql = `SELECT id, preventista_real, cuit, razon_social_patron, palabras_clave, created_at
+               FROM proveedor_aliases
+               WHERE LOWER(TRIM(COALESCE(razon_social_patron, ''))) = LOWER(TRIM(?))
+               ORDER BY id DESC LIMIT 1;`;
+    findArgs = [rsNorm];
+  } else {
+    findSql = `SELECT id, preventista_real, cuit, razon_social_patron, palabras_clave, created_at
+               FROM proveedor_aliases
+               WHERE LOWER(TRIM(preventista_real)) = LOWER(TRIM(?))
+               ORDER BY id DESC LIMIT 1;`;
+    findArgs = [prev];
+  }
+
+  const savedRs = await client.execute({ sql: findSql, args: findArgs });
+  const r = savedRs.rows[0];
+  return {
+    alias: {
+      id: Number(r.id),
+      preventista_real: String(r.preventista_real),
+      cuit: r.cuit !== null && r.cuit !== undefined ? String(r.cuit) : null,
+      razon_social_patron:
+        r.razon_social_patron !== null && r.razon_social_patron !== undefined
+          ? String(r.razon_social_patron)
+          : null,
+      palabras_clave:
+        r.palabras_clave !== null && r.palabras_clave !== undefined
+          ? String(r.palabras_clave)
+          : null,
+      created_at: r.created_at ? String(r.created_at) : null,
+    },
+    mensaje: `Alias asociado correctamente a '${prev}'.`,
   };
 }

@@ -843,3 +843,98 @@ def test_8_gemini_retry_corto_503_mismo_modelo_y_fallback_al_siguiente():
     assert "HTTP 401" in str(exc_401.value)
 
 
+def test_9_alias_preventista_post_aliases_upsert_y_reextraccion(db_y_cliente, monkeypatch):
+    """Verifica GET/POST /api/receptions/aliases, upsert de corrección en POST /api/receptions y alias_encontrado."""
+    conn, client = db_y_cliente
+    monkeypatch.setenv("GEMINI_API_KEY", "test-fake-key-only")
+
+    # 1. GET /api/receptions/aliases lista los 9 precargados
+    res_list = client.get("/api/receptions/aliases/")
+    assert res_list.status_code == 200
+    assert len(res_list.json()["aliases"]) == 9
+
+    # 2. Primera extracción de DISTRIBUIDORA DON PEDRO S.R.L. -> alias_encontrado = False
+    mock_don_pedro = {
+        "emisor_razon_social": "DISTRIBUIDORA DON PEDRO S.R.L.",
+        "emisor_cuit": "30-70965418-3",
+        "tipo_comprobante": "FACTURA B",
+        "numero_comprobante": "0002-00019999",
+        "condicion_pago": "CONTADO",
+        "subtotal_items": 30000.0,
+        "impuestos_percepciones": 0.0,
+        "total_final": 30000.0,
+        "items": [
+            {
+                "codigo_proveedor": "200090",
+                "descripcion": "SECCO POMELO 1500X6",
+                "cantidad": 4,
+                "importe_linea": 30000.0,
+                "es_informativo_cero": False,
+            }
+        ],
+    }
+
+    with patch("db.receptions.llamar_gemini_extraccion", return_value=mock_don_pedro):
+        ext1 = client.post(
+            "/api/receptions/extract",
+            json={"files": [{"mime_type": "application/pdf", "data_base64": SAMPLE_B64}]},
+        ).json()
+
+    assert ext1["alias_encontrado"] is False
+    assert ext1["preventista_sugerido"] == "DISTRIBUIDORA DON PEDRO S.R.L."
+    assert ext1["emisor_cuit"] == "30709654183"
+
+    # 3. Guardar recepción inicial con nombre crudo (simula alias viejo) y luego corregirlo a "Secco"
+    res_save_old = client.post(
+        "/api/receptions",
+        json={
+            "fecha_recepcion": "2026-12-03",
+            "preventista": "DISTRIBUIDORA DON PEDRO S.R.L.",
+            "emisor_razon_social": "DISTRIBUIDORA DON PEDRO S.R.L.",
+            "emisor_cuit": "30-70965418-3",
+            "total_final": 30000.0,
+            "recordar_alias": True,
+            "items": [
+                {
+                    "descripcion_comprobante": "SECCO POMELO 1500X6",
+                    "cantidad": 4,
+                    "unidades_por_bulto": 6,
+                    "importe_linea_raw": 30000.0,
+                    "actualizar_catalogo": False,
+                }
+            ],
+        },
+    )
+    assert res_save_old.status_code == 201
+
+    # 4. POST /api/receptions/aliases actualiza limpiamente el mismo CUIT a "Secco" sin duplicar filas
+    res_alias = client.post(
+        "/api/receptions/aliases",
+        json={
+            "preventista_real": "Secco",
+            "cuit": "30-70965418-3",
+            "razon_social_patron": "DISTRIBUIDORA DON PEDRO S.R.L.",
+        },
+    )
+    assert res_alias.status_code == 200
+    assert res_alias.json()["alias"]["preventista_real"] == "Secco"
+    assert res_alias.json()["alias"]["cuit"] == "30709654183"
+
+    cnt_cuit = conn.execute(
+        "SELECT COUNT(*) FROM proveedor_aliases WHERE cuit = '30709654183';"
+    ).fetchone()[0]
+    assert cnt_cuit == 1
+
+    # 5. Segunda extracción reconoce automáticamente "Secco" con alias_encontrado = True
+    with patch("db.receptions.llamar_gemini_extraccion", return_value=mock_don_pedro):
+        ext2 = client.post(
+            "/api/receptions/extract",
+            json={"files": [{"mime_type": "application/pdf", "data_base64": SAMPLE_B64}]},
+        ).json()
+
+    assert ext2["alias_encontrado"] is True
+    assert ext2["alias_criterio"] == "cuit"
+    assert ext2["preventista_sugerido"] == "Secco"
+
+
+

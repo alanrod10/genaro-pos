@@ -482,4 +482,84 @@ test("Worker Paridad Mig 018: Aliases, extracción mockeada, prorrateo exacto, d
   assert.equal(ext403.status, 502);
   assert.equal(calledUrls403.length, 1);
   assert.ok(String(ext403.data.detail).includes("HTTP 403"));
+
+  // 11. GET/POST /api/receptions/aliases + upsert limpio de alias al guardar + alias_encontrado en re-extracción
+  const listAliasesInit = await dispatch("GET", "/api/receptions/aliases/");
+  assert.equal(listAliasesInit.status, 200);
+  assert.ok(listAliasesInit.data.aliases.length >= 9);
+
+  const mockDonPedro = {
+    emisor_razon_social: "DISTRIBUIDORA DON PEDRO S.R.L.",
+    emisor_cuit: "30-70965418-3",
+    tipo_comprobante: "FACTURA B",
+    numero_comprobante: "0002-00019999",
+    condicion_pago: "CONTADO",
+    subtotal_items: 30000,
+    impuestos_percepciones: 0,
+    total_final: 30000,
+    items: [
+      {
+        codigo_proveedor: "200090",
+        descripcion: "SECCO POMELO 1500X6",
+        cantidad: 4,
+        importe_linea: 30000,
+        es_informativo_cero: false,
+      },
+    ],
+  };
+
+  const extDp1 = await dispatch(
+    "POST",
+    "/api/receptions/extract",
+    { files: [{ mime_type: "application/pdf", data_base64: SAMPLE_B64 }] },
+    { envExtra: { GEMINI_API_KEY: "test-key", GEMINI_FETCH: makeGeminiMockFetch(mockDonPedro) } }
+  );
+  assert.equal(extDp1.status, 200);
+  assert.equal(extDp1.data.alias_encontrado, false);
+  assert.equal(extDp1.data.preventista_sugerido, "DISTRIBUIDORA DON PEDRO S.R.L.");
+
+  // POST /api/receptions/aliases guarda alias inicial y guardarRecepcion permite corregirlo sin conflicto UNIQUE
+  const aliasPost1 = await dispatch("POST", "/api/receptions/aliases/", {
+    preventista_real: "Don Pedro Temporal",
+    cuit: "30-70965418-3",
+    razon_social_patron: "DISTRIBUIDORA DON PEDRO S.R.L.",
+  });
+  assert.equal(aliasPost1.status, 200);
+  assert.equal(aliasPost1.data.alias.preventista_real, "Don Pedro Temporal");
+
+  const saveSecco = await dispatch("POST", "/api/receptions", {
+    fecha_recepcion: "2026-12-03",
+    preventista: "Secco",
+    emisor_razon_social: "DISTRIBUIDORA DON PEDRO S.R.L.",
+    emisor_cuit: "30-70965418-3",
+    condicion_pago: "Mixto (Efectivo $20.000 + Transf. $10.000)",
+    total_final: 30000,
+    recordar_alias: true,
+    items: [
+      {
+        codigo_proveedor: "200090",
+        descripcion_comprobante: "SECCO POMELO 1500X6",
+        cantidad: 4,
+        unidades_por_bulto: 6,
+        importe_linea_raw: 30000,
+        actualizar_catalogo: false,
+      },
+    ],
+  });
+  assert.equal(saveSecco.status, 201);
+  assert.equal(
+    saveSecco.data.recepcion.condicion_pago,
+    "Mixto (Efectivo $20.000 + Transf. $10.000)"
+  );
+
+  const extDp2 = await dispatch(
+    "POST",
+    "/api/receptions/extract",
+    { files: [{ mime_type: "application/pdf", data_base64: SAMPLE_B64 }] },
+    { envExtra: { GEMINI_API_KEY: "test-key", GEMINI_FETCH: makeGeminiMockFetch(mockDonPedro) } }
+  );
+  assert.equal(extDp2.status, 200);
+  assert.equal(extDp2.data.alias_encontrado, true);
+  assert.equal(extDp2.data.alias_criterio, "cuit");
+  assert.equal(extDp2.data.preventista_sugerido, "Secco");
 });

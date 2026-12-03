@@ -59,6 +59,7 @@ export interface ReceptionExtractResponse {
   fecha_recepcion: string;
   preventista_sugerido: string;
   alias_criterio?: string | null;
+  alias_encontrado?: boolean;
   emisor_razon_social?: string | null;
   emisor_cuit?: string | null;
   tipo_comprobante?: string | null;
@@ -120,7 +121,126 @@ export interface ReceptionCreateInput {
   impuestos_percepciones?: number;
   total_final: number;
   observaciones?: string | null;
+  recordar_alias?: boolean;
   items: ReceptionItemInput[];
+}
+
+export interface ProveedorAliasInput {
+  preventista_real: string;
+  cuit?: string | null;
+  razon_social_patron?: string | null;
+  palabras_clave?: string | null;
+}
+
+export interface ProveedorAliasRecord {
+  id: number;
+  preventista_real: string;
+  cuit?: string | null;
+  razon_social_patron?: string | null;
+  palabras_clave?: string | null;
+  created_at?: string | null;
+}
+
+export interface ProveedorAliasSaveResponse {
+  alias: ProveedorAliasRecord;
+  mensaje: string;
+}
+
+export interface ProveedorAliasListResponse {
+  aliases: ProveedorAliasRecord[];
+}
+
+export type CondicionPagoSelectValue =
+  | "Efectivo"
+  | "Transferencia"
+  | "Mixto"
+  | "Cuenta Corriente"
+  | "Microcrédito / Cuotas"
+  | "Otro";
+
+export const CONDICIONES_PAGO_OPCIONES: ReadonlyArray<{
+  value: CondicionPagoSelectValue;
+  label: string;
+}> = [
+  { value: "Efectivo", label: "Efectivo" },
+  { value: "Transferencia", label: "Transferencia" },
+  { value: "Mixto", label: "Mixto (Efectivo + Transferencia)" },
+  { value: "Cuenta Corriente", label: "Cuenta Corriente" },
+  { value: "Microcrédito / Cuotas", label: "Microcrédito / Cuotas" },
+  { value: "Otro", label: "Otro" },
+];
+
+function stripAccentsLower(s: string): string {
+  return s
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .trim()
+    .toLowerCase();
+}
+
+export function normalizarCondicionPagoSelect(raw?: string | null): CondicionPagoSelectValue {
+  if (!raw || !String(raw).trim()) return "Efectivo";
+  const norm = stripAccentsLower(String(raw));
+  if (norm.includes("mixto")) return "Mixto";
+  if (
+    norm.includes("transf") ||
+    norm.includes("mercado pago") ||
+    norm === "mp" ||
+    norm.includes("debito") ||
+    norm.includes("banc")
+  ) {
+    return "Transferencia";
+  }
+  if (
+    norm.includes("cta") ||
+    norm.includes("corriente") ||
+    norm === "cc" ||
+    norm.includes("fiado")
+  ) {
+    return "Cuenta Corriente";
+  }
+  if (
+    norm.includes("microcredito") ||
+    norm.includes("cuota") ||
+    norm.includes("credito") ||
+    norm.includes("financi")
+  ) {
+    return "Microcrédito / Cuotas";
+  }
+  if (norm.includes("contado") || norm.includes("efectivo") || norm === "cash") {
+    return "Efectivo";
+  }
+  return "Otro";
+}
+
+function formatMontoArCompact(val: number): string {
+  const num = Number(val || 0);
+  return num.toLocaleString("es-AR", {
+    minimumFractionDigits: Number.isInteger(num) ? 0 : 2,
+    maximumFractionDigits: 2,
+  });
+}
+
+export function formatearCondicionPagoGuardar(
+  seleccion: CondicionPagoSelectValue,
+  efectivoStr: string,
+  transferenciaStr: string
+): string {
+  if (seleccion !== "Mixto") {
+    return seleccion;
+  }
+  const efTrim = String(efectivoStr || "").trim();
+  const trTrim = String(transferenciaStr || "").trim();
+  const efNum = efTrim !== "" ? Number(efTrim) : null;
+  const trNum = trTrim !== "" ? Number(trTrim) : null;
+  const hasEf = efNum !== null && Number.isFinite(efNum) && efNum > 0;
+  const hasTr = trNum !== null && Number.isFinite(trNum) && trNum > 0;
+  if (!hasEf && !hasTr) {
+    return "Mixto";
+  }
+  const efFinal = hasEf ? Number(efNum!.toFixed(2)) : 0;
+  const trFinal = hasTr ? Number(trNum!.toFixed(2)) : 0;
+  return `Mixto (Efectivo $${formatMontoArCompact(efFinal)} + Transf. $${formatMontoArCompact(trFinal)})`;
 }
 
 export interface ReceptionItemRecord {

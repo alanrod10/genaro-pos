@@ -38,6 +38,9 @@ import {
   HistoricalCompare,
 } from "../types/historical";
 import {
+  ProveedorAliasInput,
+  ProveedorAliasListResponse,
+  ProveedorAliasSaveResponse,
   ReceptionCreateInput,
   ReceptionDeleteResponse,
   ReceptionDetail,
@@ -265,6 +268,8 @@ export interface IApiClient {
   }): Promise<ApiResponse<ReceptionListResponse>>;
   obtenerRecepcionDetalle(id: number): Promise<ApiResponse<ReceptionDetail>>;
   eliminarRecepcion(id: number): Promise<ApiResponse<ReceptionDeleteResponse>>;
+  listarAliasesPreventistas?(): Promise<ApiResponse<ProveedorAliasListResponse>>;
+  guardarAliasPreventista?(payload: ProveedorAliasInput): Promise<ApiResponse<ProveedorAliasSaveResponse>>;
 }
 
 export const CATALOGO_DEMO: Producto[] = [
@@ -1378,6 +1383,7 @@ export class MockApiClient implements IApiClient {
         fecha_recepcion: fechaHoyArgentina(),
         preventista_sugerido: "Coca Cola",
         alias_criterio: "cuit",
+        alias_encontrado: true,
         emisor_razon_social: "SALTA REFRESCOS S.A. (DEMO)",
         emisor_cuit: "30518408689",
         tipo_comprobante: "FACTURA B",
@@ -1557,6 +1563,30 @@ export class MockApiClient implements IApiClient {
     if (idx === -1) return { status: 404, error: `No se encontró la recepción #${id}.` };
     this.demoRecepciones.splice(idx, 1);
     return { status: 200, data: { status: "eliminada", id, mensaje: `Recepción #${id} eliminada.` } };
+  }
+
+  async listarAliasesPreventistas(): Promise<ApiResponse<ProveedorAliasListResponse>> {
+    return { status: 200, data: { aliases: [] } };
+  }
+
+  async guardarAliasPreventista(
+    payload: ProveedorAliasInput
+  ): Promise<ApiResponse<ProveedorAliasSaveResponse>> {
+    const prev = (payload.preventista_real || "").trim();
+    if (!prev) return { status: 400, error: "El preventista es obligatorio." };
+    return {
+      status: 200,
+      data: {
+        alias: {
+          id: Date.now(),
+          preventista_real: prev,
+          cuit: payload.cuit ?? null,
+          razon_social_patron: payload.razon_social_patron ?? null,
+          palabras_clave: payload.palabras_clave ?? null,
+        },
+        mensaje: `Alias asociado correctamente a '${prev}'.`,
+      },
+    };
   }
 }
 
@@ -3378,6 +3408,54 @@ export class RealApiClient implements IApiClient {
       }
       const data: ReceptionDeleteResponse = await resp.json();
       return { status: 200, data };
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Error de red";
+      return { status: 0, error: `Error de conexión: ${message}` };
+    }
+  }
+
+  async listarAliasesPreventistas(): Promise<ApiResponse<ProveedorAliasListResponse>> {
+    try {
+      const resp = await this.fetchWithAuth(`${this.getCleanBaseUrl()}/api/receptions/aliases`, {
+        method: "GET",
+        headers: { Accept: "application/json" },
+      });
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}));
+        return {
+          status: resp.status,
+          error: errData.detail || `Error HTTP ${resp.status} al listar aliases.`,
+        };
+      }
+      const data: ProveedorAliasListResponse = await resp.json();
+      return { status: 200, data };
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Error de red";
+      return { status: 0, error: `Error de conexión: ${message}` };
+    }
+  }
+
+  async guardarAliasPreventista(
+    payload: ProveedorAliasInput
+  ): Promise<ApiResponse<ProveedorAliasSaveResponse>> {
+    try {
+      const resp = await this.fetchWithAuth(`${this.getCleanBaseUrl()}/api/receptions/aliases`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify(payload),
+      });
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}));
+        return {
+          status: resp.status,
+          error: errData.detail || `Error HTTP ${resp.status} al guardar alias de preventista.`,
+        };
+      }
+      const data: ProveedorAliasSaveResponse = await resp.json();
+      return { status: resp.status, data };
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "Error de red";
       return { status: 0, error: `Error de conexión: ${message}` };

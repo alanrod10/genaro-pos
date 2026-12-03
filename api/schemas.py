@@ -1163,6 +1163,7 @@ class ReceptionExtractOut(BaseModel):
     fecha_recepcion: str
     preventista_sugerido: str = ""
     alias_criterio: Optional[str] = None
+    alias_encontrado: bool = False
     emisor_razon_social: Optional[str] = None
     emisor_cuit: Optional[str] = None
     tipo_comprobante: Optional[str] = None
@@ -1224,7 +1225,33 @@ class ReceptionCreateIn(BaseModel):
     impuestos_percepciones: Optional[float] = None
     total_final: float = Field(default=0.0, ge=0)
     observaciones: Optional[str] = None
+    recordar_alias: bool = True
     items: List[ReceptionItemIn] = Field(default_factory=list)
+
+
+class ProveedorAliasIn(BaseModel):
+    preventista_real: str = Field(..., min_length=1)
+    cuit: Optional[str] = None
+    razon_social_patron: Optional[str] = None
+    palabras_clave: Optional[str] = None
+
+
+class ProveedorAliasOut(BaseModel):
+    id: int
+    preventista_real: str
+    cuit: Optional[str] = None
+    razon_social_patron: Optional[str] = None
+    palabras_clave: Optional[str] = None
+    created_at: Optional[str] = None
+
+
+class ProveedorAliasSaveOut(BaseModel):
+    alias: ProveedorAliasOut
+    mensaje: str
+
+
+class ProveedorAliasListOut(BaseModel):
+    aliases: List[ProveedorAliasOut] = Field(default_factory=list)
 
 
 class ReceptionItemOut(BaseModel):

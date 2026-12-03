@@ -11,6 +11,9 @@ from api.dependencies import (
     require_admin_or_socio,
 )
 from api.schemas import (
+    ProveedorAliasIn,
+    ProveedorAliasListOut,
+    ProveedorAliasSaveOut,
     ReceptionCreateIn,
     ReceptionDeleteOut,
     ReceptionExtractIn,
@@ -33,7 +36,9 @@ from db.receptions import (
     RecepcionNoEncontrada,
     eliminar_recepcion_turso,
     extraer_comprobante_recepcion,
+    guardar_alias_preventista_turso,
     guardar_recepcion_turso,
+    listar_aliases_preventistas_turso,
     listar_recepciones_turso,
     obtener_recepcion_por_id_turso,
 )
@@ -144,6 +149,49 @@ def list_receptions(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Error interno al consultar recepciones.",
+        ) from exc
+
+
+@router.get("/aliases", response_model=ProveedorAliasListOut)
+@router.get("/aliases/", response_model=ProveedorAliasListOut, include_in_schema=False)
+def list_reception_aliases(
+    current_user: AuthenticatedUser = Depends(require_admin_or_socio),
+    conn: Optional[Any] = Depends(get_db_connection),
+) -> ProveedorAliasListOut:
+    """Lista los aliases de preventistas registrados."""
+    try:
+        aliases = listar_aliases_preventistas_turso(conn=conn)
+        return ProveedorAliasListOut(aliases=aliases)
+    except ErrorEsquemaNoPreparado as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"SCHEMA_NOT_READY: {str(exc)}",
+        ) from exc
+
+
+@router.post("/aliases", response_model=ProveedorAliasSaveOut)
+@router.post("/aliases/", response_model=ProveedorAliasSaveOut, include_in_schema=False)
+def upsert_reception_alias(
+    payload: ProveedorAliasIn,
+    current_user: AuthenticatedUser = Depends(require_admin_or_socio),
+    conn: Optional[Any] = Depends(get_db_connection),
+) -> ProveedorAliasSaveOut:
+    """Guarda o actualiza inmediatamente un alias emisor -> preventista."""
+    try:
+        res = guardar_alias_preventista_turso(payload.model_dump(), conn=conn)
+        return ProveedorAliasSaveOut(**res)
+    except ErrorValidacionRecepcion as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except ErrorEsquemaNoPreparado as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"SCHEMA_NOT_READY: {str(exc)}",
+        ) from exc
+    except ErrorRecepcion as exc:
+        logger.error("Error al guardar alias de preventista: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Error interno al guardar alias de preventista.",
         ) from exc
 
 
