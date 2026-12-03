@@ -66,6 +66,7 @@ GEMINI_FLASH_MODELS: Tuple[str, ...] = (
     "gemini-4-hydrogen",
     "gemini-2.5-flash-lite",
 )
+GEMINI_RETRYABLE_STATUS_CODES = {404, 429, 500, 502, 503, 504}
 GEMINI_API_URL = f"{GEMINI_API_BASE}/{GEMINI_MODEL}:generateContent"
 
 GEMINI_RESPONSE_SCHEMA: Dict[str, Any] = {
@@ -580,8 +581,8 @@ def llamar_gemini_extraccion(
     }
 
     modelos = _construir_cadena_modelos_gemini(modelo_preferido)
-    modelos_404: List[str] = []
-    ultimo_detalle_404 = ""
+    intentos_fallidos: List[str] = []
+    ultimo_detalle_transitorio = ""
     resp: Any = None
 
     for modelo in modelos:
@@ -594,26 +595,31 @@ def llamar_gemini_extraccion(
                     "Content-Type": "application/json",
                 },
                 json=body,
-                timeout=60.0,
+                timeout=30.0,
             )
-        except httpx.TimeoutException as exc:
-            raise ErrorExtraccionGemini(
-                "Tiempo de espera agotado al conectar con Gemini API. Intentá nuevamente o usá Carga Manual."
-            ) from exc
+        except httpx.TimeoutException:
+            logger.warning(
+                "Modelo Gemini '%s' agotó tiempo de espera (timeout); probando siguiente fallback...",
+                modelo,
+            )
+            intentos_fallidos.append(f"{modelo} (timeout)")
+            ultimo_detalle_transitorio = "Tiempo de espera agotado al conectar con Gemini API"
+            continue
         except Exception as exc:
             err_red = _sanitizar_mensaje_gemini(str(exc), api_key)
             raise ErrorExtraccionGemini(f"Error de red al invocar Gemini API: {err_red}") from exc
 
-        if resp.status_code == 404:
-            detalle_404 = _extraer_mensaje_error_google(resp, api_key)
+        if resp.status_code in GEMINI_RETRYABLE_STATUS_CODES:
+            detalle_retry = _extraer_mensaje_error_google(resp, api_key)
             logger.warning(
-                "Modelo Gemini '%s' respondió HTTP 404 (%s); probando siguiente fallback...",
+                "Modelo Gemini '%s' respondió HTTP %d (%s); probando siguiente fallback...",
                 modelo,
-                detalle_404 or "sin detalle",
+                resp.status_code,
+                detalle_retry or "sin detalle",
             )
-            modelos_404.append(modelo)
-            if detalle_404:
-                ultimo_detalle_404 = detalle_404
+            intentos_fallidos.append(f"{modelo} [HTTP {resp.status_code}]")
+            if detalle_retry:
+                ultimo_detalle_transitorio = detalle_retry
             continue
 
         if resp.status_code >= 400:
@@ -632,9 +638,9 @@ def llamar_gemini_extraccion(
         # HTTP 200 OK
         break
     else:
-        sufijo_404 = f": {ultimo_detalle_404}" if ultimo_detalle_404 else "."
+        sufijo_transitorio = f": {ultimo_detalle_transitorio}" if ultimo_detalle_transitorio else "."
         raise ErrorExtraccionGemini(
-            f"Gemini API devolvió error HTTP 404 en los modelos probados ({', '.join(modelos_404)}){sufijo_404}"
+            f"Gemini API no disponible tras probar modelos de respaldo ({', '.join(intentos_fallidos)}){sufijo_transitorio}"
         )
 
     try:

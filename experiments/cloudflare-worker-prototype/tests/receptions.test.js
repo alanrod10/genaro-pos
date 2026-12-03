@@ -365,4 +365,64 @@ test("Worker Paridad Mig 018: Aliases, extracción mockeada, prorrateo exacto, d
   assert.ok(String(extErr400.data.detail).includes("HTTP 400"));
   assert.ok(String(extErr400.data.detail).includes("API key invalid"));
   assert.equal(String(extErr400.data.detail).includes(secretKey), false);
+
+  // 10. Fallback automático ante saturación HTTP 503 en el primer modelo -> salta al segundo y completa
+  const calledUrls503 = [];
+  const fallback503Fetch = async (url) => {
+    calledUrls503.push(url);
+    if (calledUrls503.length === 1) {
+      return new Response(
+        JSON.stringify({
+          error: {
+            code: 503,
+            message: "This model is currently experiencing high demand. Please try again later.",
+          },
+        }),
+        { status: 503, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [{ text: JSON.stringify(mockFacturaA) }],
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+  };
+
+  const ext503 = await dispatch(
+    "POST",
+    "/api/receptions/extract",
+    { files: [{ mime_type: "application/pdf", data_base64: SAMPLE_B64 }] },
+    { envExtra: { GEMINI_API_KEY: "test-key", GEMINI_FETCH: fallback503Fetch } }
+  );
+  assert.equal(ext503.status, 200);
+  assert.equal(calledUrls503.length, 2);
+  assert.ok(calledUrls503[0].includes("gemini-3.8-flash:generateContent"));
+  assert.ok(calledUrls503[1].includes("gemini-3.6-flash:generateContent"));
+  assert.equal(ext503.data.total_final, 4502.59);
+
+  // Error 401/403 sale de inmediato en la primera llamada sin recorrer la cadena
+  const calledUrls403 = [];
+  const fetch403 = async (url) => {
+    calledUrls403.push(url);
+    return new Response(
+      JSON.stringify({ error: { code: 403, message: "Permission denied" } }),
+      { status: 403, headers: { "Content-Type": "application/json" } }
+    );
+  };
+  const ext403 = await dispatch(
+    "POST",
+    "/api/receptions/extract",
+    { files: [{ mime_type: "application/pdf", data_base64: SAMPLE_B64 }] },
+    { envExtra: { GEMINI_API_KEY: "test-key", GEMINI_FETCH: fetch403 } }
+  );
+  assert.equal(ext403.status, 502);
+  assert.equal(calledUrls403.length, 1);
+  assert.ok(String(ext403.data.detail).includes("HTTP 403"));
 });

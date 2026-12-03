@@ -36,6 +36,7 @@ export const GEMINI_FLASH_MODELS = [
   "gemini-4-hydrogen",
   "gemini-2.5-flash-lite",
 ];
+export const GEMINI_RETRYABLE_STATUS_CODES = new Set([404, 429, 500, 502, 503, 504]);
 const GEMINI_API_URL = `${GEMINI_API_BASE}/${GEMINI_MODEL}:generateContent`;
 
 const GEMINI_RESPONSE_SCHEMA = {
@@ -433,31 +434,46 @@ export async function llamarGeminiExtraccionWorker(
   };
 
   const modelos = construirCadenaModelosGeminiWorker(options?.preferredModel);
-  const modelos404 = [];
-  let ultimoDetalle404 = "";
+  const intentosFallidos = [];
+  let ultimoDetalleTransitorio = "";
   let resp = null;
 
   for (const modelo of modelos) {
     const url = `${GEMINI_API_BASE}/${modelo}:generateContent`;
     let currentResp;
     try {
-      currentResp = await fetchFn(url, {
+      const fetchInit = {
         method: "POST",
         headers: {
           "x-goog-api-key": apiKey,
           "Content-Type": "application/json",
         },
         body: JSON.stringify(body),
-      });
+      };
+      if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+        fetchInit.signal = AbortSignal.timeout(30000);
+      }
+      currentResp = await fetchFn(url, fetchInit);
     } catch (err) {
-      const errRed = sanitizarMensajeGeminiWorker(err?.message || String(err), apiKey);
+      const errName = String(err?.name || "");
+      const errMsg = String(err?.message || err || "");
+      const isTimeout =
+        errName === "TimeoutError" ||
+        errName === "AbortError" ||
+        /timeout|timed out/i.test(errMsg);
+      if (isTimeout) {
+        intentosFallidos.push(`${modelo} (timeout)`);
+        ultimoDetalleTransitorio = "Tiempo de espera agotado al conectar con Gemini API";
+        continue;
+      }
+      const errRed = sanitizarMensajeGeminiWorker(errMsg, apiKey);
       throw new Error(`GEMINI_UPSTREAM_ERROR: Error de red al invocar Gemini API: ${errRed}`);
     }
 
-    if (currentResp.status === 404) {
-      const det404 = await extraerMensajeErrorGoogleWorker(currentResp, apiKey);
-      modelos404.push(modelo);
-      if (det404) ultimoDetalle404 = det404;
+    if (GEMINI_RETRYABLE_STATUS_CODES.has(currentResp.status)) {
+      const detRetry = await extraerMensajeErrorGoogleWorker(currentResp, apiKey);
+      intentosFallidos.push(`${modelo} [HTTP ${currentResp.status}]`);
+      if (detRetry) ultimoDetalleTransitorio = detRetry;
       continue;
     }
 
@@ -474,9 +490,9 @@ export async function llamarGeminiExtraccionWorker(
   }
 
   if (!resp) {
-    const sufijo404 = ultimoDetalle404 ? `: ${ultimoDetalle404}` : ".";
+    const sufijoTransitorio = ultimoDetalleTransitorio ? `: ${ultimoDetalleTransitorio}` : ".";
     throw new Error(
-      `GEMINI_UPSTREAM_ERROR: Gemini API devolvió error HTTP 404 en los modelos probados (${modelos404.join(", ")})${sufijo404}`
+      `GEMINI_UPSTREAM_ERROR: Gemini API no disponible tras probar modelos de respaldo (${intentosFallidos.join(", ")})${sufijoTransitorio}`
     );
   }
 

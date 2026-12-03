@@ -30,6 +30,7 @@ from db.readiness import comprobar_preparacion_esquema
 from db.receptions import (
     ErrorExtraccionGemini,
     GEMINI_FLASH_MODELS,
+    GEMINI_RETRYABLE_STATUS_CODES,
     calcular_prorrateo_items,
     llamar_gemini_extraccion,
 )
@@ -664,4 +665,78 @@ def test_7_gemini_fallback_404_y_error_message_sanitizado():
     assert "API key not valid" in msg_err
     assert secret_key not in msg_err
     assert "[REDACTED]" in msg_err
+
+
+def test_8_gemini_fallback_ante_saturacion_503_y_salida_inmediata_401():
+    """Verifica que HTTP 503 en el primer modelo salta automáticamente al segundo y completa la extracción."""
+    assert GEMINI_RETRYABLE_STATUS_CODES == {404, 429, 500, 502, 503, 504}
+
+    class FakeResp:
+        def __init__(self, status_code: int, payload: dict):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = str(payload)
+
+        def json(self):
+            return self._payload
+
+    urls_503 = []
+
+    def fake_post_503_then_200(url, headers=None, json=None, timeout=None):
+        urls_503.append(url)
+        if len(urls_503) == 1:
+            return FakeResp(
+                503,
+                {
+                    "error": {
+                        "code": 503,
+                        "message": "This model is currently experiencing high demand. Please try again later.",
+                    }
+                },
+            )
+        return FakeResp(
+            200,
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": '{"subtotal_items": 4500, "impuestos_percepciones": 0, "total_final": 4500, "items": [{"descripcion": "SECCO POMELO 3L", "cantidad": 1, "importe_linea": 4500, "es_informativo_cero": false}]}'
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    with patch("db.receptions.httpx.post", side_effect=fake_post_503_then_200):
+        res = llamar_gemini_extraccion(
+            [{"mime_type": "application/pdf", "data_base64": SAMPLE_B64}],
+            api_key="AIzaSyTestKey503Fallback12345",
+        )
+
+    assert len(urls_503) == 2
+    assert "gemini-3.8-flash:generateContent" in urls_503[0]
+    assert "gemini-3.6-flash:generateContent" in urls_503[1]
+    assert res["total_final"] == 4500
+    assert res["items"][0]["descripcion"] == "SECCO POMELO 3L"
+
+    # Error de autenticación (401/403) NO hace fallback: corta en la primera llamada
+    urls_401 = []
+
+    def fake_post_401(url, headers=None, json=None, timeout=None):
+        urls_401.append(url)
+        return FakeResp(401, {"error": {"code": 401, "message": "Unauthenticated"}})
+
+    with patch("db.receptions.httpx.post", side_effect=fake_post_401):
+        with pytest.raises(ErrorExtraccionGemini) as exc_401:
+            llamar_gemini_extraccion(
+                [{"mime_type": "application/pdf", "data_base64": SAMPLE_B64}],
+                api_key="AIzaSyInvalidKey401000000000",
+            )
+    assert len(urls_401) == 1
+    assert "HTTP 401" in str(exc_401.value)
+
 
