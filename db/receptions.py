@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import re
+import time
 import unicodedata
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -57,16 +58,16 @@ ALLOWED_MIME_TYPES = {
 }
 
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
-GEMINI_MODEL = "gemini-3.8-flash"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
 GEMINI_FLASH_MODELS: Tuple[str, ...] = (
+    "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
     "gemini-3.6-flash",
-    "gemini-3.5-flash-lite",
-    "gemini-3-flash-preview",
-    "gemini-4-hydrogen",
-    "gemini-2.5-flash-lite",
 )
 GEMINI_RETRYABLE_STATUS_CODES = {404, 429, 500, 502, 503, 504}
+GEMINI_SAME_MODEL_RETRY_STATUS_CODES = {429, 503}
+GEMINI_ATTEMPT_TIMEOUT_SECONDS = 22.0
+GEMINI_RETRY_BACKOFF_SECONDS = 1.5
 GEMINI_API_URL = f"{GEMINI_API_BASE}/{GEMINI_MODEL}:generateContent"
 
 GEMINI_RESPONSE_SCHEMA: Dict[str, Any] = {
@@ -557,8 +558,9 @@ def llamar_gemini_extraccion(
     files: List[Dict[str, str]],
     api_key: str,
     modelo_preferido: Optional[str] = None,
+    retry_backoff_seconds: float = GEMINI_RETRY_BACKOFF_SECONDS,
 ) -> Dict[str, Any]:
-    """Invoca la API REST de Gemini (modelos Flash activos con fallback 404) en memoria."""
+    """Invoca la API REST de Gemini con thinking desactivado, reintento corto 503/429 y fallback en memoria."""
     parts: List[Dict[str, Any]] = []
     for f in files:
         parts.append(
@@ -571,15 +573,6 @@ def llamar_gemini_extraccion(
         )
     parts.append({"text": GEMINI_EXTRACTION_PROMPT})
 
-    # Sin `temperature` (deprecado en Gemini 3.5+/3.8/4) para máxima compatibilidad entre generaciones
-    body = {
-        "contents": [{"role": "user", "parts": parts}],
-        "generationConfig": {
-            "responseMimeType": "application/json",
-            "responseSchema": GEMINI_RESPONSE_SCHEMA,
-        },
-    }
-
     modelos = _construir_cadena_modelos_gemini(modelo_preferido)
     intentos_fallidos: List[str] = []
     ultimo_detalle_transitorio = ""
@@ -587,56 +580,127 @@ def llamar_gemini_extraccion(
 
     for modelo in modelos:
         url = f"{GEMINI_API_BASE}/{modelo}:generateContent"
-        try:
-            resp = httpx.post(
-                url,
-                headers={
-                    "x-goog-api-key": api_key,
-                    "Content-Type": "application/json",
-                },
-                json=body,
-                timeout=30.0,
-            )
-        except httpx.TimeoutException:
-            logger.warning(
-                "Modelo Gemini '%s' agotó tiempo de espera (timeout); probando siguiente fallback...",
-                modelo,
-            )
-            intentos_fallidos.append(f"{modelo} (timeout)")
-            ultimo_detalle_transitorio = "Tiempo de espera agotado al conectar con Gemini API"
-            continue
-        except Exception as exc:
-            err_red = _sanitizar_mensaje_gemini(str(exc), api_key)
-            raise ErrorExtraccionGemini(f"Error de red al invocar Gemini API: {err_red}") from exc
+        usar_thinking_zero = True
+        intentos_503_429 = 0
+        exito_modelo = False
 
-        if resp.status_code in GEMINI_RETRYABLE_STATUS_CODES:
-            detalle_retry = _extraer_mensaje_error_google(resp, api_key)
-            logger.warning(
-                "Modelo Gemini '%s' respondió HTTP %d (%s); probando siguiente fallback...",
-                modelo,
-                resp.status_code,
-                detalle_retry or "sin detalle",
-            )
-            intentos_fallidos.append(f"{modelo} [HTTP {resp.status_code}]")
-            if detalle_retry:
-                ultimo_detalle_transitorio = detalle_retry
-            continue
+        while True:
+            gen_config: Dict[str, Any] = {
+                "responseMimeType": "application/json",
+                "responseSchema": GEMINI_RESPONSE_SCHEMA,
+            }
+            if usar_thinking_zero:
+                gen_config["thinkingConfig"] = {"thinkingBudget": 0}
 
-        if resp.status_code >= 400:
-            detalle_err = _extraer_mensaje_error_google(resp, api_key)
-            logger.error(
-                "Gemini API (%s) respondió HTTP %d: %s",
-                modelo,
-                resp.status_code,
-                detalle_err or "sin detalle",
-            )
-            sufijo = f": {detalle_err}" if detalle_err else "."
-            raise ErrorExtraccionGemini(
-                f"Gemini API ({modelo}) devolvió error HTTP {resp.status_code}{sufijo}"
-            )
+            body = {
+                "contents": [{"role": "user", "parts": parts}],
+                "generationConfig": gen_config,
+            }
 
-        # HTTP 200 OK
-        break
+            try:
+                resp = httpx.post(
+                    url,
+                    headers={
+                        "x-goog-api-key": api_key,
+                        "Content-Type": "application/json",
+                    },
+                    json=body,
+                    timeout=GEMINI_ATTEMPT_TIMEOUT_SECONDS,
+                )
+            except httpx.TimeoutException:
+                logger.warning(
+                    "Modelo Gemini '%s' agotó timeout de %.0fs; saltando al siguiente modelo...",
+                    modelo,
+                    GEMINI_ATTEMPT_TIMEOUT_SECONDS,
+                )
+                intentos_fallidos.append(f"{modelo} (timeout)")
+                ultimo_detalle_transitorio = "Tiempo de espera agotado al conectar con Gemini API"
+                break
+            except Exception as exc:
+                err_red = _sanitizar_mensaje_gemini(str(exc), api_key)
+                raise ErrorExtraccionGemini(f"Error de red al invocar Gemini API: {err_red}") from exc
+
+            if resp.status_code == 400:
+                detalle_400 = _extraer_mensaje_error_google(resp, api_key)
+                if usar_thinking_zero and re.search(
+                    r"thinking[_\s]?budget|thinking[_\s]?config|thinking",
+                    detalle_400,
+                    flags=re.IGNORECASE,
+                ):
+                    logger.warning(
+                        "Modelo Gemini '%s' rechazó thinkingBudget=0 (%s); reintentando sin thinkingConfig...",
+                        modelo,
+                        detalle_400,
+                    )
+                    usar_thinking_zero = False
+                    continue
+                logger.error(
+                    "Gemini API (%s) respondió HTTP 400: %s",
+                    modelo,
+                    detalle_400 or "sin detalle",
+                )
+                sufijo_400 = f": {detalle_400}" if detalle_400 else "."
+                raise ErrorExtraccionGemini(
+                    f"Gemini API ({modelo}) devolvió error HTTP 400{sufijo_400}"
+                )
+
+            if resp.status_code in GEMINI_SAME_MODEL_RETRY_STATUS_CODES:
+                detalle_sat = _extraer_mensaje_error_google(resp, api_key)
+                if detalle_sat:
+                    ultimo_detalle_transitorio = detalle_sat
+                intentos_503_429 += 1
+                if intentos_503_429 < 2:
+                    logger.warning(
+                        "Modelo Gemini '%s' respondió HTTP %d (intento 1/2: %s); reintentando en %.1fs...",
+                        modelo,
+                        resp.status_code,
+                        detalle_sat or "sin detalle",
+                        retry_backoff_seconds,
+                    )
+                    if retry_backoff_seconds > 0:
+                        time.sleep(retry_backoff_seconds)
+                    continue
+                logger.warning(
+                    "Modelo Gemini '%s' respondió HTTP %d en 2 intentos (%s); saltando al siguiente modelo...",
+                    modelo,
+                    resp.status_code,
+                    detalle_sat or "sin detalle",
+                )
+                intentos_fallidos.append(f"{modelo} [HTTP {resp.status_code} x2]")
+                break
+
+            if resp.status_code in GEMINI_RETRYABLE_STATUS_CODES:
+                detalle_retry = _extraer_mensaje_error_google(resp, api_key)
+                logger.warning(
+                    "Modelo Gemini '%s' respondió HTTP %d (%s); saltando directo al siguiente modelo...",
+                    modelo,
+                    resp.status_code,
+                    detalle_retry or "sin detalle",
+                )
+                intentos_fallidos.append(f"{modelo} [HTTP {resp.status_code}]")
+                if detalle_retry:
+                    ultimo_detalle_transitorio = detalle_retry
+                break
+
+            if resp.status_code >= 400:
+                detalle_err = _extraer_mensaje_error_google(resp, api_key)
+                logger.error(
+                    "Gemini API (%s) respondió HTTP %d: %s",
+                    modelo,
+                    resp.status_code,
+                    detalle_err or "sin detalle",
+                )
+                sufijo = f": {detalle_err}" if detalle_err else "."
+                raise ErrorExtraccionGemini(
+                    f"Gemini API ({modelo}) devolvió error HTTP {resp.status_code}{sufijo}"
+                )
+
+            # HTTP 200 OK
+            exito_modelo = True
+            break
+
+        if exito_modelo:
+            break
     else:
         sufijo_transitorio = f": {ultimo_detalle_transitorio}" if ultimo_detalle_transitorio else "."
         raise ErrorExtraccionGemini(

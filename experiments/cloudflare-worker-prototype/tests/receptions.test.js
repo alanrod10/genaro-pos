@@ -13,6 +13,7 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { createClient } from "@libsql/client";
 import { inicializarEsquemaCompleto, poblarDatosPrueba } from "../src/db/adapter.js";
+import { GEMINI_FLASH_MODELS } from "../src/db/receptions.js";
 import { ScramServer } from "../src/auth/scram.js";
 import { handleRequest, generarJwt } from "../src/api/router.js";
 
@@ -306,16 +307,31 @@ test("Worker Paridad Mig 018: Aliases, extracción mockeada, prorrateo exacto, d
   // Producto sigue intacto tras eliminar recepción
   assert.equal((await dispatch("GET", `/api/catalog/${cervezaId}`)).status, 200);
 
-  // 9. Fallback automático ante HTTP 404 al siguiente modelo Flash + sanitización de error.message
+  // 9. Orden limpio de modelos, thinkingBudget: 0, salto directo ante HTTP 404 y fallback sin thinkingConfig
+  assert.deepEqual(GEMINI_FLASH_MODELS, [
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+  ]);
+
   const calledUrls = [];
+  const sentConfigs = [];
   const fallbackFetch = async (url, init) => {
     calledUrls.push(url);
     const parsedBody = JSON.parse(init.body);
+    sentConfigs.push(parsedBody.generationConfig);
     assert.equal("temperature" in parsedBody.generationConfig, false);
     if (calledUrls.length === 1) {
       return new Response(
-        JSON.stringify({ error: { code: 404, message: "models/gemini-3.8-flash is not found" } }),
+        JSON.stringify({ error: { code: 404, message: "models/gemini-3.5-flash-lite is not found" } }),
         { status: 404, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    if (calledUrls.length === 2) {
+      // Simula que gemini-3.8-flash rechaza thinkingBudget: 0 con 400 -> reintenta mismo modelo sin thinkingConfig
+      return new Response(
+        JSON.stringify({ error: { code: 400, message: "thinkingBudget 0 is not supported on this model" } }),
+        { status: 400, headers: { "Content-Type": "application/json" } }
       );
     }
     return new Response(
@@ -339,12 +355,16 @@ test("Worker Paridad Mig 018: Aliases, extracción mockeada, prorrateo exacto, d
     "POST",
     "/api/receptions/extract",
     { files: [{ mime_type: "application/pdf", data_base64: SAMPLE_B64 }] },
-    { envExtra: { GEMINI_API_KEY: "test-key", GEMINI_FETCH: fallbackFetch } }
+    { envExtra: { GEMINI_API_KEY: "test-key", GEMINI_FETCH: fallbackFetch, GEMINI_RETRY_DELAY_MS: 0 } }
   );
   assert.equal(extFallback.status, 200);
-  assert.equal(calledUrls.length, 2);
-  assert.ok(calledUrls[0].includes("gemini-3.8-flash:generateContent"));
-  assert.ok(calledUrls[1].includes("gemini-3.6-flash:generateContent"));
+  assert.equal(calledUrls.length, 3);
+  assert.ok(calledUrls[0].includes("gemini-3.5-flash-lite:generateContent"));
+  assert.ok(calledUrls[1].includes("gemini-3.8-flash:generateContent"));
+  assert.ok(calledUrls[2].includes("gemini-3.8-flash:generateContent"));
+  assert.deepEqual(sentConfigs[0].thinkingConfig, { thinkingBudget: 0 });
+  assert.deepEqual(sentConfigs[1].thinkingConfig, { thinkingBudget: 0 });
+  assert.equal("thinkingConfig" in sentConfigs[2], false);
 
   // Error HTTP 400 expone error.message real sin filtrar jamás GEMINI_API_KEY
   const secretKey = "AIzaSyWorkerSecretKeyNeverExpose123";
@@ -359,18 +379,43 @@ test("Worker Paridad Mig 018: Aliases, extracción mockeada, prorrateo exacto, d
     "POST",
     "/api/receptions/extract",
     { files: [{ mime_type: "application/pdf", data_base64: SAMPLE_B64 }] },
-    { envExtra: { GEMINI_API_KEY: secretKey, GEMINI_FETCH: errFetch400 } }
+    { envExtra: { GEMINI_API_KEY: secretKey, GEMINI_FETCH: errFetch400, GEMINI_RETRY_DELAY_MS: 0 } }
   );
   assert.equal(extErr400.status, 502);
   assert.ok(String(extErr400.data.detail).includes("HTTP 400"));
   assert.ok(String(extErr400.data.detail).includes("API key invalid"));
   assert.equal(String(extErr400.data.detail).includes(secretKey), false);
 
-  // 10. Fallback automático ante saturación HTTP 503 en el primer modelo -> salta al segundo y completa
+  // 10. Reintento corto ante 503 (hasta 2 intentos por modelo) y salto al siguiente modelo si persiste
+  const calledUrls503Once = [];
+  const fetch503Once = async (url) => {
+    calledUrls503Once.push(url);
+    if (calledUrls503Once.length === 1) {
+      return new Response(
+        JSON.stringify({ error: { code: 503, message: "High demand momentary spike" } }),
+        { status: 503, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    return new Response(
+      JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(mockFacturaA) }] } }] }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+  };
+  const ext503Once = await dispatch(
+    "POST",
+    "/api/receptions/extract",
+    { files: [{ mime_type: "application/pdf", data_base64: SAMPLE_B64 }] },
+    { envExtra: { GEMINI_API_KEY: "test-key", GEMINI_FETCH: fetch503Once, GEMINI_RETRY_DELAY_MS: 5 } }
+  );
+  assert.equal(ext503Once.status, 200);
+  assert.equal(calledUrls503Once.length, 2);
+  assert.ok(calledUrls503Once[0].includes("gemini-3.5-flash-lite:generateContent"));
+  assert.ok(calledUrls503Once[1].includes("gemini-3.5-flash-lite:generateContent"));
+
   const calledUrls503 = [];
   const fallback503Fetch = async (url) => {
     calledUrls503.push(url);
-    if (calledUrls503.length === 1) {
+    if (calledUrls503.length <= 2) {
       return new Response(
         JSON.stringify({
           error: {
@@ -399,12 +444,13 @@ test("Worker Paridad Mig 018: Aliases, extracción mockeada, prorrateo exacto, d
     "POST",
     "/api/receptions/extract",
     { files: [{ mime_type: "application/pdf", data_base64: SAMPLE_B64 }] },
-    { envExtra: { GEMINI_API_KEY: "test-key", GEMINI_FETCH: fallback503Fetch } }
+    { envExtra: { GEMINI_API_KEY: "test-key", GEMINI_FETCH: fallback503Fetch, GEMINI_RETRY_DELAY_MS: 0 } }
   );
   assert.equal(ext503.status, 200);
-  assert.equal(calledUrls503.length, 2);
-  assert.ok(calledUrls503[0].includes("gemini-3.8-flash:generateContent"));
-  assert.ok(calledUrls503[1].includes("gemini-3.6-flash:generateContent"));
+  assert.equal(calledUrls503.length, 3);
+  assert.ok(calledUrls503[0].includes("gemini-3.5-flash-lite:generateContent"));
+  assert.ok(calledUrls503[1].includes("gemini-3.5-flash-lite:generateContent"));
+  assert.ok(calledUrls503[2].includes("gemini-3.8-flash:generateContent"));
   assert.equal(ext503.data.total_final, 4502.59);
 
   // Error 401/403 sale de inmediato en la primera llamada sin recorrer la cadena
@@ -420,7 +466,7 @@ test("Worker Paridad Mig 018: Aliases, extracción mockeada, prorrateo exacto, d
     "POST",
     "/api/receptions/extract",
     { files: [{ mime_type: "application/pdf", data_base64: SAMPLE_B64 }] },
-    { envExtra: { GEMINI_API_KEY: "test-key", GEMINI_FETCH: fetch403 } }
+    { envExtra: { GEMINI_API_KEY: "test-key", GEMINI_FETCH: fetch403, GEMINI_RETRY_DELAY_MS: 0 } }
   );
   assert.equal(ext403.status, 502);
   assert.equal(calledUrls403.length, 1);

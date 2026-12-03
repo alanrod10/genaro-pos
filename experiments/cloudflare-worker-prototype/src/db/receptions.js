@@ -27,16 +27,16 @@ const ALLOWED_MIME_TYPES = new Set([
 ]);
 
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
-export const GEMINI_MODEL = "gemini-3.8-flash";
+export const GEMINI_MODEL = "gemini-3.5-flash-lite";
 export const GEMINI_FLASH_MODELS = [
+  "gemini-3.5-flash-lite",
   "gemini-3.8-flash",
   "gemini-3.6-flash",
-  "gemini-3.5-flash-lite",
-  "gemini-3-flash-preview",
-  "gemini-4-hydrogen",
-  "gemini-2.5-flash-lite",
 ];
 export const GEMINI_RETRYABLE_STATUS_CODES = new Set([404, 429, 500, 502, 503, 504]);
+const GEMINI_SAME_MODEL_RETRY_STATUS_CODES = new Set([429, 503]);
+const GEMINI_ATTEMPT_TIMEOUT_MS = 22000;
+const GEMINI_RETRY_BACKOFF_MS = 1500;
 const GEMINI_API_URL = `${GEMINI_API_BASE}/${GEMINI_MODEL}:generateContent`;
 
 const GEMINI_RESPONSE_SCHEMA = {
@@ -424,14 +424,10 @@ export async function llamarGeminiExtraccionWorker(
   }));
   parts.push({ text: GEMINI_EXTRACTION_PROMPT });
 
-  // Sin `temperature` (deprecado en Gemini 3.5+/3.8/4) para máxima compatibilidad entre generaciones
-  const body = {
-    contents: [{ role: "user", parts }],
-    generationConfig: {
-      responseMimeType: "application/json",
-      responseSchema: GEMINI_RESPONSE_SCHEMA,
-    },
-  };
+  const retryDelayMs =
+    options?.retryDelayMs !== undefined && options?.retryDelayMs !== null
+      ? Math.max(0, Number(options.retryDelayMs))
+      : GEMINI_RETRY_BACKOFF_MS;
 
   const modelos = construirCadenaModelosGeminiWorker(options?.preferredModel);
   const intentosFallidos = [];
@@ -440,53 +436,106 @@ export async function llamarGeminiExtraccionWorker(
 
   for (const modelo of modelos) {
     const url = `${GEMINI_API_BASE}/${modelo}:generateContent`;
-    let currentResp;
-    try {
-      const fetchInit = {
-        method: "POST",
-        headers: {
-          "x-goog-api-key": apiKey,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(body),
+    let usarThinkingZero = true;
+    let intentos503o429 = 0;
+    let exitoModelo = false;
+
+    while (true) {
+      const genConfig = {
+        responseMimeType: "application/json",
+        responseSchema: GEMINI_RESPONSE_SCHEMA,
       };
-      if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
-        fetchInit.signal = AbortSignal.timeout(30000);
+      if (usarThinkingZero) {
+        genConfig.thinkingConfig = { thinkingBudget: 0 };
       }
-      currentResp = await fetchFn(url, fetchInit);
-    } catch (err) {
-      const errName = String(err?.name || "");
-      const errMsg = String(err?.message || err || "");
-      const isTimeout =
-        errName === "TimeoutError" ||
-        errName === "AbortError" ||
-        /timeout|timed out/i.test(errMsg);
-      if (isTimeout) {
-        intentosFallidos.push(`${modelo} (timeout)`);
-        ultimoDetalleTransitorio = "Tiempo de espera agotado al conectar con Gemini API";
-        continue;
+
+      const body = {
+        contents: [{ role: "user", parts }],
+        generationConfig: genConfig,
+      };
+
+      let currentResp;
+      try {
+        const fetchInit = {
+          method: "POST",
+          headers: {
+            "x-goog-api-key": apiKey,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(body),
+        };
+        if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+          fetchInit.signal = AbortSignal.timeout(GEMINI_ATTEMPT_TIMEOUT_MS);
+        }
+        currentResp = await fetchFn(url, fetchInit);
+      } catch (err) {
+        const errName = String(err?.name || "");
+        const errMsg = String(err?.message || err || "");
+        const isTimeout =
+          errName === "TimeoutError" ||
+          errName === "AbortError" ||
+          /timeout|timed out/i.test(errMsg);
+        if (isTimeout) {
+          intentosFallidos.push(`${modelo} (timeout)`);
+          ultimoDetalleTransitorio = "Tiempo de espera agotado al conectar con Gemini API";
+          break;
+        }
+        const errRed = sanitizarMensajeGeminiWorker(errMsg, apiKey);
+        throw new Error(`GEMINI_UPSTREAM_ERROR: Error de red al invocar Gemini API: ${errRed}`);
       }
-      const errRed = sanitizarMensajeGeminiWorker(errMsg, apiKey);
-      throw new Error(`GEMINI_UPSTREAM_ERROR: Error de red al invocar Gemini API: ${errRed}`);
+
+      if (currentResp.status === 400) {
+        const det400 = await extraerMensajeErrorGoogleWorker(currentResp, apiKey);
+        if (
+          usarThinkingZero &&
+          /thinking[_\s]?budget|thinking[_\s]?config|thinking/i.test(det400)
+        ) {
+          usarThinkingZero = false;
+          continue;
+        }
+        const sufijo400 = det400 ? `: ${det400}` : ".";
+        throw new Error(
+          `GEMINI_UPSTREAM_ERROR: Gemini API (${modelo}) devolvió error HTTP 400${sufijo400}`
+        );
+      }
+
+      if (GEMINI_SAME_MODEL_RETRY_STATUS_CODES.has(currentResp.status)) {
+        const detSat = await extraerMensajeErrorGoogleWorker(currentResp, apiKey);
+        if (detSat) ultimoDetalleTransitorio = detSat;
+        intentos503o429 += 1;
+        if (intentos503o429 < 2) {
+          if (retryDelayMs > 0) {
+            await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+          }
+          continue;
+        }
+        intentosFallidos.push(`${modelo} [HTTP ${currentResp.status} x2]`);
+        break;
+      }
+
+      if (GEMINI_RETRYABLE_STATUS_CODES.has(currentResp.status)) {
+        const detRetry = await extraerMensajeErrorGoogleWorker(currentResp, apiKey);
+        intentosFallidos.push(`${modelo} [HTTP ${currentResp.status}]`);
+        if (detRetry) ultimoDetalleTransitorio = detRetry;
+        break;
+      }
+
+      if (!currentResp.ok) {
+        const detErr = await extraerMensajeErrorGoogleWorker(currentResp, apiKey);
+        const sufijo = detErr ? `: ${detErr}` : ".";
+        throw new Error(
+          `GEMINI_UPSTREAM_ERROR: Gemini API (${modelo}) devolvió error HTTP ${currentResp.status}${sufijo}`
+        );
+      }
+
+      resp = currentResp;
+      exitoModelo = true;
+      break;
     }
 
-    if (GEMINI_RETRYABLE_STATUS_CODES.has(currentResp.status)) {
-      const detRetry = await extraerMensajeErrorGoogleWorker(currentResp, apiKey);
-      intentosFallidos.push(`${modelo} [HTTP ${currentResp.status}]`);
-      if (detRetry) ultimoDetalleTransitorio = detRetry;
-      continue;
+    if (exitoModelo) {
+      break;
     }
-
-    if (!currentResp.ok) {
-      const detErr = await extraerMensajeErrorGoogleWorker(currentResp, apiKey);
-      const sufijo = detErr ? `: ${detErr}` : ".";
-      throw new Error(
-        `GEMINI_UPSTREAM_ERROR: Gemini API (${modelo}) devolvió error HTTP ${currentResp.status}${sufijo}`
-      );
-    }
-
-    resp = currentResp;
-    break;
   }
 
   if (!resp) {
@@ -671,6 +720,7 @@ export async function extraerComprobanteRecepcionWorker(client, body, env) {
   const fetchImpl = typeof env?.GEMINI_FETCH === "function" ? env.GEMINI_FETCH : globalThis.fetch;
   const extraido = await llamarGeminiExtraccionWorker(archivosLimpios, apiKey, fetchImpl, {
     preferredModel: env?.GEMINI_MODEL,
+    retryDelayMs: env?.GEMINI_RETRY_DELAY_MS,
   });
 
   const emisorRs = extraido.emisor_razon_social ? String(extraido.emisor_razon_social).trim() : null;

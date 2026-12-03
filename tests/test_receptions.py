@@ -584,10 +584,12 @@ def test_6_rbac_cajero_403_y_sin_gemini_key_503(db_y_cliente, monkeypatch):
 
 
 def test_7_gemini_fallback_404_y_error_message_sanitizado():
-    """Verifica fallback automático ante HTTP 404 y propagación de error.message sin exponer la API key."""
-    assert GEMINI_FLASH_MODELS[0] == "gemini-3.8-flash"
-    assert "gemini-3.6-flash" in GEMINI_FLASH_MODELS
-    assert "gemini-3.5-flash-lite" in GEMINI_FLASH_MODELS
+    """Verifica orden limpio de modelos, thinkingBudget=0, salto directo ante HTTP 404 y sanitización de API key."""
+    assert GEMINI_FLASH_MODELS == (
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+    )
 
     class FakeResp:
         def __init__(self, status_code: int, payload: dict):
@@ -604,10 +606,11 @@ def test_7_gemini_fallback_404_y_error_message_sanitizado():
     def fake_post_fallback(url, headers=None, json=None, timeout=None):
         urls_llamadas.append(url)
         bodies_enviados.append(json)
+        assert timeout == 22.0
         if len(urls_llamadas) == 1:
             return FakeResp(
                 404,
-                {"error": {"code": 404, "message": "models/gemini-3.8-flash is not found"}},
+                {"error": {"code": 404, "message": "models/gemini-3.5-flash-lite is not found"}},
             )
         return FakeResp(
             200,
@@ -631,15 +634,59 @@ def test_7_gemini_fallback_404_y_error_message_sanitizado():
         res = llamar_gemini_extraccion(
             [{"mime_type": "application/pdf", "data_base64": SAMPLE_B64}],
             api_key="AIzaSySuperSecretKey1234567890",
+            retry_backoff_seconds=0.0,
         )
 
+    # Ante 404 salta directo al segundo modelo sin reintentar el primero
     assert len(urls_llamadas) == 2
-    assert "gemini-3.8-flash:generateContent" in urls_llamadas[0]
-    assert "gemini-3.6-flash:generateContent" in urls_llamadas[1]
+    assert "gemini-3.5-flash-lite:generateContent" in urls_llamadas[0]
+    assert "gemini-3.8-flash:generateContent" in urls_llamadas[1]
     assert "temperature" not in bodies_enviados[0]["generationConfig"]
+    assert bodies_enviados[0]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 0}
     assert res["total_final"] == 1000
 
-    # Error HTTP 400 debe incluir error.message de Google pero redactar cualquier API key
+    # Si un modelo devuelve HTTP 400 mencionando thinkingBudget, reintenta el mismo modelo sin thinkingConfig
+    urls_tb = []
+    bodies_tb = []
+
+    def fake_post_thinking_400(url, headers=None, json=None, timeout=None):
+        urls_tb.append(url)
+        bodies_tb.append(json)
+        if len(urls_tb) == 1:
+            return FakeResp(
+                400,
+                {"error": {"code": 400, "message": "Invalid value for thinkingBudget: 0 is not supported"}},
+            )
+        return FakeResp(
+            200,
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": '{"subtotal_items": 2000, "impuestos_percepciones": 0, "total_final": 2000, "items": []}'
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    with patch("db.receptions.httpx.post", side_effect=fake_post_thinking_400):
+        res_tb = llamar_gemini_extraccion(
+            [{"mime_type": "application/pdf", "data_base64": SAMPLE_B64}],
+            api_key="AIzaSySuperSecretKey1234567890",
+            retry_backoff_seconds=0.0,
+        )
+    assert len(urls_tb) == 2
+    assert urls_tb[0] == urls_tb[1]
+    assert bodies_tb[0]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 0}
+    assert "thinkingConfig" not in bodies_tb[1]["generationConfig"]
+    assert res_tb["total_final"] == 2000
+
+    # Error HTTP 400 real (ej. API key inválida) sale de inmediato e incluye error.message redactado
     secret_key = "AIzaSySecretKeyNeverLeak999999"
 
     def fake_post_400(url, headers=None, json=None, timeout=None):
@@ -658,6 +705,7 @@ def test_7_gemini_fallback_404_y_error_message_sanitizado():
             llamar_gemini_extraccion(
                 [{"mime_type": "application/pdf", "data_base64": SAMPLE_B64}],
                 api_key=secret_key,
+                retry_backoff_seconds=0.0,
             )
 
     msg_err = str(exc_info.value)
@@ -667,8 +715,8 @@ def test_7_gemini_fallback_404_y_error_message_sanitizado():
     assert "[REDACTED]" in msg_err
 
 
-def test_8_gemini_fallback_ante_saturacion_503_y_salida_inmediata_401():
-    """Verifica que HTTP 503 en el primer modelo salta automáticamente al segundo y completa la extracción."""
+def test_8_gemini_retry_corto_503_mismo_modelo_y_fallback_al_siguiente():
+    """Verifica hasta 2 intentos por modelo ante 503 (backoff 1.5s) y salto al siguiente modelo si persiste."""
     assert GEMINI_RETRYABLE_STATUS_CODES == {404, 429, 500, 502, 503, 504}
 
     class FakeResp:
@@ -680,11 +728,55 @@ def test_8_gemini_fallback_ante_saturacion_503_y_salida_inmediata_401():
         def json(self):
             return self._payload
 
+    # Caso A: 503 transitorio en intento 1 de gemini-3.5-flash-lite -> recupera en intento 2 tras sleep(1.5)
+    urls_retry_ok = []
+    sleeps = []
+
+    def fake_post_503_once(url, headers=None, json=None, timeout=None):
+        urls_retry_ok.append(url)
+        if len(urls_retry_ok) == 1:
+            return FakeResp(
+                503,
+                {"error": {"code": 503, "message": "This model is currently experiencing high demand."}},
+            )
+        return FakeResp(
+            200,
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": '{"subtotal_items": 3100, "impuestos_percepciones": 0, "total_final": 3100, "items": []}'
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    with (
+        patch("db.receptions.httpx.post", side_effect=fake_post_503_once),
+        patch("db.receptions.time.sleep", side_effect=lambda s: sleeps.append(s)),
+    ):
+        res_a = llamar_gemini_extraccion(
+            [{"mime_type": "application/pdf", "data_base64": SAMPLE_B64}],
+            api_key="AIzaSyTestKey503Once123456",
+        )
+
+    assert len(urls_retry_ok) == 2
+    assert "gemini-3.5-flash-lite:generateContent" in urls_retry_ok[0]
+    assert "gemini-3.5-flash-lite:generateContent" in urls_retry_ok[1]
+    assert sleeps == [1.5]
+    assert res_a["total_final"] == 3100
+
+    # Caso B: 503 en ambos intentos de gemini-3.5-flash-lite -> salta a gemini-3.8-flash y completa
     urls_503 = []
 
-    def fake_post_503_then_200(url, headers=None, json=None, timeout=None):
+    def fake_post_503_twice_then_200(url, headers=None, json=None, timeout=None):
         urls_503.append(url)
-        if len(urls_503) == 1:
+        if len(urls_503) <= 2:
             return FakeResp(
                 503,
                 {
@@ -711,15 +803,17 @@ def test_8_gemini_fallback_ante_saturacion_503_y_salida_inmediata_401():
             },
         )
 
-    with patch("db.receptions.httpx.post", side_effect=fake_post_503_then_200):
+    with patch("db.receptions.httpx.post", side_effect=fake_post_503_twice_then_200):
         res = llamar_gemini_extraccion(
             [{"mime_type": "application/pdf", "data_base64": SAMPLE_B64}],
             api_key="AIzaSyTestKey503Fallback12345",
+            retry_backoff_seconds=0.0,
         )
 
-    assert len(urls_503) == 2
-    assert "gemini-3.8-flash:generateContent" in urls_503[0]
-    assert "gemini-3.6-flash:generateContent" in urls_503[1]
+    assert len(urls_503) == 3
+    assert "gemini-3.5-flash-lite:generateContent" in urls_503[0]
+    assert "gemini-3.5-flash-lite:generateContent" in urls_503[1]
+    assert "gemini-3.8-flash:generateContent" in urls_503[2]
     assert res["total_final"] == 4500
     assert res["items"][0]["descripcion"] == "SECCO POMELO 3L"
 
@@ -735,6 +829,7 @@ def test_8_gemini_fallback_ante_saturacion_503_y_salida_inmediata_401():
             llamar_gemini_extraccion(
                 [{"mime_type": "application/pdf", "data_base64": SAMPLE_B64}],
                 api_key="AIzaSyInvalidKey401000000000",
+                retry_backoff_seconds=0.0,
             )
     assert len(urls_401) == 1
     assert "HTTP 401" in str(exc_401.value)
