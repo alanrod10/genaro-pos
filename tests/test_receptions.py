@@ -27,7 +27,12 @@ from api.dependencies import AuthenticatedUser, get_current_user, get_db_connect
 from api.main import app
 from db.migrations_runner import ejecutar_migraciones
 from db.readiness import comprobar_preparacion_esquema
-from db.receptions import calcular_prorrateo_items
+from db.receptions import (
+    ErrorExtraccionGemini,
+    GEMINI_FLASH_MODELS,
+    calcular_prorrateo_items,
+    llamar_gemini_extraccion,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 MIGRATIONS_DIR = ROOT / "db/migrations"
@@ -575,3 +580,88 @@ def test_6_rbac_cajero_403_y_sin_gemini_key_503(db_y_cliente, monkeypatch):
         ).status_code
         == 403
     )
+
+
+def test_7_gemini_fallback_404_y_error_message_sanitizado():
+    """Verifica fallback automático ante HTTP 404 y propagación de error.message sin exponer la API key."""
+    assert GEMINI_FLASH_MODELS[0] == "gemini-3.8-flash"
+    assert "gemini-3.6-flash" in GEMINI_FLASH_MODELS
+    assert "gemini-3.5-flash-lite" in GEMINI_FLASH_MODELS
+
+    class FakeResp:
+        def __init__(self, status_code: int, payload: dict):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = str(payload)
+
+        def json(self):
+            return self._payload
+
+    urls_llamadas = []
+    bodies_enviados = []
+
+    def fake_post_fallback(url, headers=None, json=None, timeout=None):
+        urls_llamadas.append(url)
+        bodies_enviados.append(json)
+        if len(urls_llamadas) == 1:
+            return FakeResp(
+                404,
+                {"error": {"code": 404, "message": "models/gemini-3.8-flash is not found"}},
+            )
+        return FakeResp(
+            200,
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"thought": True, "text": "Razonamiento interno"},
+                                {
+                                    "text": '{"subtotal_items": 1000, "impuestos_percepciones": 0, "total_final": 1000, "items": []}'
+                                },
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    with patch("db.receptions.httpx.post", side_effect=fake_post_fallback):
+        res = llamar_gemini_extraccion(
+            [{"mime_type": "application/pdf", "data_base64": SAMPLE_B64}],
+            api_key="AIzaSySuperSecretKey1234567890",
+        )
+
+    assert len(urls_llamadas) == 2
+    assert "gemini-3.8-flash:generateContent" in urls_llamadas[0]
+    assert "gemini-3.6-flash:generateContent" in urls_llamadas[1]
+    assert "temperature" not in bodies_enviados[0]["generationConfig"]
+    assert res["total_final"] == 1000
+
+    # Error HTTP 400 debe incluir error.message de Google pero redactar cualquier API key
+    secret_key = "AIzaSySecretKeyNeverLeak999999"
+
+    def fake_post_400(url, headers=None, json=None, timeout=None):
+        return FakeResp(
+            400,
+            {
+                "error": {
+                    "code": 400,
+                    "message": f"API key not valid ({secret_key}). Please pass a valid API key.",
+                }
+            },
+        )
+
+    with patch("db.receptions.httpx.post", side_effect=fake_post_400):
+        with pytest.raises(ErrorExtraccionGemini) as exc_info:
+            llamar_gemini_extraccion(
+                [{"mime_type": "application/pdf", "data_base64": SAMPLE_B64}],
+                api_key=secret_key,
+            )
+
+    msg_err = str(exc_info.value)
+    assert "HTTP 400" in msg_err
+    assert "API key not valid" in msg_err
+    assert secret_key not in msg_err
+    assert "[REDACTED]" in msg_err
+

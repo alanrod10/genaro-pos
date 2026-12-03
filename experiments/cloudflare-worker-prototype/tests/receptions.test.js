@@ -305,4 +305,64 @@ test("Worker Paridad Mig 018: Aliases, extracción mockeada, prorrateo exacto, d
   assert.equal((await dispatch("GET", `/api/receptions/${recId}`)).status, 404);
   // Producto sigue intacto tras eliminar recepción
   assert.equal((await dispatch("GET", `/api/catalog/${cervezaId}`)).status, 200);
+
+  // 9. Fallback automático ante HTTP 404 al siguiente modelo Flash + sanitización de error.message
+  const calledUrls = [];
+  const fallbackFetch = async (url, init) => {
+    calledUrls.push(url);
+    const parsedBody = JSON.parse(init.body);
+    assert.equal("temperature" in parsedBody.generationConfig, false);
+    if (calledUrls.length === 1) {
+      return new Response(
+        JSON.stringify({ error: { code: 404, message: "models/gemini-3.8-flash is not found" } }),
+        { status: 404, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [
+                { thought: true, text: "thinking..." },
+                { text: JSON.stringify(mockFacturaA) },
+              ],
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+  };
+
+  const extFallback = await dispatch(
+    "POST",
+    "/api/receptions/extract",
+    { files: [{ mime_type: "application/pdf", data_base64: SAMPLE_B64 }] },
+    { envExtra: { GEMINI_API_KEY: "test-key", GEMINI_FETCH: fallbackFetch } }
+  );
+  assert.equal(extFallback.status, 200);
+  assert.equal(calledUrls.length, 2);
+  assert.ok(calledUrls[0].includes("gemini-3.8-flash:generateContent"));
+  assert.ok(calledUrls[1].includes("gemini-3.6-flash:generateContent"));
+
+  // Error HTTP 400 expone error.message real sin filtrar jamás GEMINI_API_KEY
+  const secretKey = "AIzaSyWorkerSecretKeyNeverExpose123";
+  const errFetch400 = async () =>
+    new Response(
+      JSON.stringify({
+        error: { code: 400, message: `API key invalid (${secretKey}). Check AI Studio.` },
+      }),
+      { status: 400, headers: { "Content-Type": "application/json" } }
+    );
+  const extErr400 = await dispatch(
+    "POST",
+    "/api/receptions/extract",
+    { files: [{ mime_type: "application/pdf", data_base64: SAMPLE_B64 }] },
+    { envExtra: { GEMINI_API_KEY: secretKey, GEMINI_FETCH: errFetch400 } }
+  );
+  assert.equal(extErr400.status, 502);
+  assert.ok(String(extErr400.data.detail).includes("HTTP 400"));
+  assert.ok(String(extErr400.data.detail).includes("API key invalid"));
+  assert.equal(String(extErr400.data.detail).includes(secretKey), false);
 });

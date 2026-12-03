@@ -232,8 +232,17 @@ describe("ProductAdmin + MerchandiseReception — Sub-pestañas, Gemini multipar
     // 2. Cambiar a sub-pestaña Recepción de Mercadería
     await userEvent.click(screen.getByTestId("subtab-recepcion"));
     expect(screen.getByTestId("merchandise-reception-container")).toBeInTheDocument();
-    expect(screen.getByTestId("card-upload-invoice")).toBeInTheDocument();
-    expect(screen.getByTestId("card-manual-reception")).toBeInTheDocument();
+    const entryGrid = screen.getByTestId("reception-entry-cards");
+    const uploadCard = screen.getByTestId("card-upload-invoice");
+    const manualCard = screen.getByTestId("card-manual-reception");
+    expect(entryGrid.className).toContain("lg:grid-cols-2");
+    expect(uploadCard.className).toContain("min-w-0");
+    expect(manualCard.className).toContain("min-w-0");
+    const manualBullets = manualCard.querySelectorAll("li");
+    expect(manualBullets.length).toBe(3);
+    manualBullets.forEach((li) => {
+      expect(li.textContent || "").not.toContain("•");
+    });
 
     // 3. Subir 2 hojas multiparte y quitar 1 antes de agregar otra
     const fileInput = screen.getByTestId("input-reception-files") as HTMLInputElement;

@@ -26,8 +26,17 @@ const ALLOWED_MIME_TYPES = new Set([
   "application/pdf",
 ]);
 
-const GEMINI_MODEL = "gemini-2.5-flash";
-const GEMINI_API_URL = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
+const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
+export const GEMINI_MODEL = "gemini-3.8-flash";
+export const GEMINI_FLASH_MODELS = [
+  "gemini-3.8-flash",
+  "gemini-3.6-flash",
+  "gemini-3.5-flash-lite",
+  "gemini-3-flash-preview",
+  "gemini-4-hydrogen",
+  "gemini-2.5-flash-lite",
+];
+const GEMINI_API_URL = `${GEMINI_API_BASE}/${GEMINI_MODEL}:generateContent`;
 
 const GEMINI_RESPONSE_SCHEMA = {
   type: "OBJECT",
@@ -347,7 +356,65 @@ function validarArchivosExtraccionWorker(files) {
   return limpios;
 }
 
-export async function llamarGeminiExtraccionWorker(files, apiKey, fetchFn = globalThis.fetch) {
+function sanitizarMensajeGeminiWorker(texto, apiKey) {
+  if (!texto) return "";
+  let limpio = String(texto);
+  if (apiKey && String(apiKey).trim()) {
+    limpio = limpio.split(String(apiKey).trim()).join("[REDACTED]");
+  }
+  limpio = limpio.replace(/AIza[0-9A-Za-z_-]{10,}/g, "[REDACTED]");
+  limpio = limpio.replace(/\s+/g, " ").trim();
+  return limpio.slice(0, 400);
+}
+
+async function extraerMensajeErrorGoogleWorker(resp, apiKey) {
+  let msg = "";
+  try {
+    const raw = await resp.text();
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const errObj = parsed.error;
+          if (errObj && typeof errObj === "object") {
+            msg = String(errObj.message || errObj.status || "");
+          } else if (typeof errObj === "string") {
+            msg = errObj;
+          }
+        } else if (Array.isArray(parsed) && parsed[0]?.error) {
+          msg = String(parsed[0].error.message || parsed[0].error.status || "");
+        }
+      } catch {
+        if (!raw.trimStart().startsWith("<")) {
+          msg = raw.slice(0, 240);
+        }
+      }
+    }
+  } catch {
+    msg = "";
+  }
+  return sanitizarMensajeGeminiWorker(msg, apiKey);
+}
+
+function construirCadenaModelosGeminiWorker(preferredModel) {
+  const candidatos = [];
+  let pref = String(preferredModel || "").trim();
+  if (pref.startsWith("models/")) {
+    pref = pref.slice("models/".length).trim();
+  }
+  if (pref) candidatos.push(pref);
+  for (const m of GEMINI_FLASH_MODELS) {
+    if (!candidatos.includes(m)) candidatos.push(m);
+  }
+  return candidatos;
+}
+
+export async function llamarGeminiExtraccionWorker(
+  files,
+  apiKey,
+  fetchFn = globalThis.fetch,
+  options = {}
+) {
   const parts = files.map((f) => ({
     inlineData: {
       mimeType: f.mime_type,
@@ -356,32 +423,60 @@ export async function llamarGeminiExtraccionWorker(files, apiKey, fetchFn = glob
   }));
   parts.push({ text: GEMINI_EXTRACTION_PROMPT });
 
+  // Sin `temperature` (deprecado en Gemini 3.5+/3.8/4) para máxima compatibilidad entre generaciones
   const body = {
     contents: [{ role: "user", parts }],
     generationConfig: {
-      temperature: 0.1,
       responseMimeType: "application/json",
       responseSchema: GEMINI_RESPONSE_SCHEMA,
     },
   };
 
-  let resp;
-  try {
-    resp = await fetchFn(GEMINI_API_URL, {
-      method: "POST",
-      headers: {
-        "x-goog-api-key": apiKey,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(body),
-    });
-  } catch (err) {
-    throw new Error(`GEMINI_UPSTREAM_ERROR: Error de red al invocar Gemini API: ${err?.message || err}`);
+  const modelos = construirCadenaModelosGeminiWorker(options?.preferredModel);
+  const modelos404 = [];
+  let ultimoDetalle404 = "";
+  let resp = null;
+
+  for (const modelo of modelos) {
+    const url = `${GEMINI_API_BASE}/${modelo}:generateContent`;
+    let currentResp;
+    try {
+      currentResp = await fetchFn(url, {
+        method: "POST",
+        headers: {
+          "x-goog-api-key": apiKey,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(body),
+      });
+    } catch (err) {
+      const errRed = sanitizarMensajeGeminiWorker(err?.message || String(err), apiKey);
+      throw new Error(`GEMINI_UPSTREAM_ERROR: Error de red al invocar Gemini API: ${errRed}`);
+    }
+
+    if (currentResp.status === 404) {
+      const det404 = await extraerMensajeErrorGoogleWorker(currentResp, apiKey);
+      modelos404.push(modelo);
+      if (det404) ultimoDetalle404 = det404;
+      continue;
+    }
+
+    if (!currentResp.ok) {
+      const detErr = await extraerMensajeErrorGoogleWorker(currentResp, apiKey);
+      const sufijo = detErr ? `: ${detErr}` : ".";
+      throw new Error(
+        `GEMINI_UPSTREAM_ERROR: Gemini API (${modelo}) devolvió error HTTP ${currentResp.status}${sufijo}`
+      );
+    }
+
+    resp = currentResp;
+    break;
   }
 
-  if (!resp.ok) {
+  if (!resp) {
+    const sufijo404 = ultimoDetalle404 ? `: ${ultimoDetalle404}` : ".";
     throw new Error(
-      `GEMINI_UPSTREAM_ERROR: Gemini API devolvió error HTTP ${resp.status}. Verificá la configuración de GEMINI_API_KEY.`
+      `GEMINI_UPSTREAM_ERROR: Gemini API devolvió error HTTP 404 en los modelos probados (${modelos404.join(", ")})${sufijo404}`
     );
   }
 
@@ -392,7 +487,14 @@ export async function llamarGeminiExtraccionWorker(files, apiKey, fetchFn = glob
     throw new Error("GEMINI_UPSTREAM_ERROR: Respuesta no JSON desde Gemini API.");
   }
 
-  const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+  const partsOut = data?.candidates?.[0]?.content?.parts || [];
+  const nonThoughtTexts = partsOut
+    .filter((p) => p && typeof p === "object" && p.text && !p.thought)
+    .map((p) => String(p.text));
+  const rawText =
+    nonThoughtTexts.length > 0
+      ? nonThoughtTexts[nonThoughtTexts.length - 1]
+      : partsOut?.[0]?.text;
   if (!rawText) {
     throw new Error("GEMINI_UPSTREAM_ERROR: Respuesta inesperada de Gemini API sin contenido estructurado.");
   }
@@ -551,7 +653,9 @@ export async function extraerComprobanteRecepcionWorker(client, body, env) {
 
   await verificarTablasRecepcionWorker(client);
   const fetchImpl = typeof env?.GEMINI_FETCH === "function" ? env.GEMINI_FETCH : globalThis.fetch;
-  const extraido = await llamarGeminiExtraccionWorker(archivosLimpios, apiKey, fetchImpl);
+  const extraido = await llamarGeminiExtraccionWorker(archivosLimpios, apiKey, fetchImpl, {
+    preferredModel: env?.GEMINI_MODEL,
+  });
 
   const emisorRs = extraido.emisor_razon_social ? String(extraido.emisor_razon_social).trim() : null;
   const emisorCuit = normalizarCuitWorker(extraido.emisor_cuit);

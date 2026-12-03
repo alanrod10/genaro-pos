@@ -50,7 +50,7 @@ def extract_reception(
     current_user: AuthenticatedUser = Depends(require_admin_or_socio),
     conn: Optional[Any] = Depends(get_db_connection),
 ) -> ReceptionExtractOut:
-    """Extrae datos estructurados desde 1..6 fotos/PDFs de comprobantes en memoria vía Gemini 2.5 Flash."""
+    """Extrae datos estructurados desde 1..6 fotos/PDFs de comprobantes en memoria vía Gemini Flash."""
     try:
         res = extraer_comprobante_recepcion(
             [f.model_dump() for f in payload.files],

@@ -966,10 +966,10 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
       {/* MODO 1: NUEVO INGRESO                                              */}
       {/* ================================================================== */}
       {viewMode === "nuevo" && !hasActiveDraft && (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4" data-testid="reception-entry-cards">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 w-full min-w-0" data-testid="reception-entry-cards">
           {/* Tarjeta 1: Escanear / Subir Comprobante */}
           <div
-            className="p-5 rounded-2xl border border-[#E5D9CF] dark:border-[#3A3F48] bg-white dark:bg-[#25282E] shadow-sm space-y-4"
+            className="min-w-0 overflow-hidden box-border p-5 rounded-2xl border border-[#E5D9CF] dark:border-[#3A3F48] bg-white dark:bg-[#25282E] shadow-sm space-y-4"
             data-testid="card-upload-invoice"
           >
             <div>
@@ -1068,26 +1068,26 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
               className="w-full py-2.5 px-4 rounded-xl text-sm font-bold bg-[#C64F32] dark:bg-[#E66F50] text-white hover:opacity-90 disabled:opacity-50 cursor-pointer transition-opacity"
               data-testid="btn-analyze-gemini"
             >
-              {isExtracting ? "⏳ Analizando con Gemini 2.5 Flash..." : "✨ Analizar con Gemini"}
+              {isExtracting ? "⏳ Analizando con Gemini..." : "✨ Analizar con Gemini"}
             </button>
           </div>
 
           {/* Tarjeta 2: Carga Manual (Sin boleta) */}
           <div
-            className="p-5 rounded-2xl border border-[#E5D9CF] dark:border-[#3A3F48] bg-white dark:bg-[#25282E] shadow-sm flex flex-col justify-between gap-4"
+            className="min-w-0 overflow-hidden box-border p-5 rounded-2xl border border-[#E5D9CF] dark:border-[#3A3F48] bg-white dark:bg-[#25282E] shadow-sm flex flex-col justify-between gap-4"
             data-testid="card-manual-reception"
           >
-            <div>
+            <div className="min-w-0">
               <h3 className="text-base font-bold text-[#292522] dark:text-[#F4F0EA]">
                 📝 Carga Manual (Sin boleta)
               </h3>
-              <p className="text-xs text-stone-500 dark:text-stone-400 mt-1">
+              <p className="text-xs text-stone-500 dark:text-stone-400 mt-1 break-words">
                 Para compras rápidas a vendedores ambulantes o sin comprobante impreso. Funciona 100% local sin depender de Gemini API.
               </p>
-              <ul className="mt-3 space-y-1 text-xs text-stone-600 dark:text-stone-300">
-                <li>• Asigna automáticamente proveedor <strong>{PROVEEDOR_SIN_BOLETA}</strong></li>
-                <li>• Permite anotar nombre del vendedor o detalle en <em>Observaciones</em></li>
-                <li>• Actualiza costos del catálogo y permite crear productos inline</li>
+              <ul className="mt-3 m-0 pl-5 list-disc space-y-1 text-xs text-stone-600 dark:text-stone-300 break-words">
+                <li>Asigna automáticamente proveedor <strong>{PROVEEDOR_SIN_BOLETA}</strong></li>
+                <li>Permite anotar nombre del vendedor o detalle en <em>Observaciones</em></li>
+                <li>Actualiza costos del catálogo y permite crear productos inline</li>
               </ul>
             </div>
 

@@ -1572,14 +1572,14 @@ export async function handleRequest(request, env, dbClient, scramServer) {
     const isSchemaNotReady = msg.includes("SCHEMA_NOT_READY");
     const isGeminiUpstream = msg.includes("GEMINI_UPSTREAM_ERROR");
 
-    if (isConfigError) {
-      return errorResponse("Error de configuración del servicio de autenticación.", 500);
-    }
     if (isGeminiNotConfigured || isSchemaNotReady) {
       return errorResponse(msg.replace(/^(GEMINI_NOT_CONFIGURED|SCHEMA_NOT_READY):\s*/, ""), 503);
     }
     if (isGeminiUpstream) {
       return errorResponse(msg.replace(/^GEMINI_UPSTREAM_ERROR:\s*/, ""), 502);
+    }
+    if (isConfigError) {
+      return errorResponse("Error de configuración del servicio de autenticación.", 500);
     }
     if (isStoreError) {
       return errorResponse("Servicio de autenticación no disponible temporalmente. Intente nuevamente más tarde.", 503);

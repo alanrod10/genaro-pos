@@ -56,10 +56,17 @@ ALLOWED_MIME_TYPES = {
     "application/pdf",
 }
 
-GEMINI_MODEL = "gemini-2.5-flash"
-GEMINI_API_URL = (
-    f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+GEMINI_MODEL = "gemini-3.8-flash"
+GEMINI_FLASH_MODELS: Tuple[str, ...] = (
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3-flash-preview",
+    "gemini-4-hydrogen",
+    "gemini-2.5-flash-lite",
 )
+GEMINI_API_URL = f"{GEMINI_API_BASE}/{GEMINI_MODEL}:generateContent"
 
 GEMINI_RESPONSE_SCHEMA: Dict[str, Any] = {
     "type": "OBJECT",
@@ -497,11 +504,60 @@ def _validar_archivos_extraccion(files: List[Dict[str, Any]]) -> List[Dict[str, 
     return limpios
 
 
+def _sanitizar_mensaje_gemini(texto: Optional[str], api_key: Optional[str] = None) -> str:
+    """Limpia un mensaje de error de Gemini asegurando que jamás se filtre una API key."""
+    if not texto:
+        return ""
+    limpio = str(texto)
+    if api_key and api_key.strip():
+        limpio = limpio.replace(api_key.strip(), "[REDACTED]")
+    limpio = re.sub(r"AIza[0-9A-Za-z_\-]{10,}", "[REDACTED]", limpio)
+    limpio = re.sub(r"\s+", " ", limpio).strip()
+    return limpio[:400]
+
+
+def _extraer_mensaje_error_google(resp: Any, api_key: Optional[str] = None) -> str:
+    """Extrae `error.message` real devuelto por Google Gemini API sin exponer secretos."""
+    msg = ""
+    try:
+        payload = resp.json()
+        if isinstance(payload, dict):
+            err_obj = payload.get("error")
+            if isinstance(err_obj, dict):
+                msg = str(err_obj.get("message") or err_obj.get("status") or "")
+            elif isinstance(err_obj, str):
+                msg = err_obj
+        elif isinstance(payload, list) and payload and isinstance(payload[0], dict):
+            err_obj = payload[0].get("error")
+            if isinstance(err_obj, dict):
+                msg = str(err_obj.get("message") or err_obj.get("status") or "")
+    except Exception:
+        raw = getattr(resp, "text", "") or ""
+        if raw and not raw.lstrip().startswith("<"):
+            msg = raw[:240]
+    return _sanitizar_mensaje_gemini(msg, api_key)
+
+
+def _construir_cadena_modelos_gemini(modelo_preferido: Optional[str] = None) -> List[str]:
+    """Construye la cadena ordenada de modelos Flash activos sin duplicados."""
+    candidatos: List[str] = []
+    pref = str(modelo_preferido if modelo_preferido is not None else os.getenv("GEMINI_MODEL", "")).strip()
+    if pref.startswith("models/"):
+        pref = pref[len("models/") :].strip()
+    if pref:
+        candidatos.append(pref)
+    for m in GEMINI_FLASH_MODELS:
+        if m not in candidatos:
+            candidatos.append(m)
+    return candidatos
+
+
 def llamar_gemini_extraccion(
     files: List[Dict[str, str]],
     api_key: str,
+    modelo_preferido: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Invoca la API REST de Gemini 2.5 Flash con Structured Outputs estrictos en memoria."""
+    """Invoca la API REST de Gemini (modelos Flash activos con fallback 404) en memoria."""
     parts: List[Dict[str, Any]] = []
     for f in files:
         parts.append(
@@ -514,41 +570,88 @@ def llamar_gemini_extraccion(
         )
     parts.append({"text": GEMINI_EXTRACTION_PROMPT})
 
+    # Sin `temperature` (deprecado en Gemini 3.5+/3.8/4) para máxima compatibilidad entre generaciones
     body = {
         "contents": [{"role": "user", "parts": parts}],
         "generationConfig": {
-            "temperature": 0.1,
             "responseMimeType": "application/json",
             "responseSchema": GEMINI_RESPONSE_SCHEMA,
         },
     }
 
-    try:
-        resp = httpx.post(
-            GEMINI_API_URL,
-            headers={
-                "x-goog-api-key": api_key,
-                "Content-Type": "application/json",
-            },
-            json=body,
-            timeout=60.0,
-        )
-    except httpx.TimeoutException as exc:
-        raise ErrorExtraccionGemini(
-            "Tiempo de espera agotado al conectar con Gemini API. Intentá nuevamente o usá Carga Manual."
-        ) from exc
-    except Exception as exc:
-        raise ErrorExtraccionGemini(f"Error de red al invocar Gemini API: {exc}") from exc
+    modelos = _construir_cadena_modelos_gemini(modelo_preferido)
+    modelos_404: List[str] = []
+    ultimo_detalle_404 = ""
+    resp: Any = None
 
-    if resp.status_code >= 400:
-        logger.error("Gemini API respondió HTTP %d", resp.status_code)
+    for modelo in modelos:
+        url = f"{GEMINI_API_BASE}/{modelo}:generateContent"
+        try:
+            resp = httpx.post(
+                url,
+                headers={
+                    "x-goog-api-key": api_key,
+                    "Content-Type": "application/json",
+                },
+                json=body,
+                timeout=60.0,
+            )
+        except httpx.TimeoutException as exc:
+            raise ErrorExtraccionGemini(
+                "Tiempo de espera agotado al conectar con Gemini API. Intentá nuevamente o usá Carga Manual."
+            ) from exc
+        except Exception as exc:
+            err_red = _sanitizar_mensaje_gemini(str(exc), api_key)
+            raise ErrorExtraccionGemini(f"Error de red al invocar Gemini API: {err_red}") from exc
+
+        if resp.status_code == 404:
+            detalle_404 = _extraer_mensaje_error_google(resp, api_key)
+            logger.warning(
+                "Modelo Gemini '%s' respondió HTTP 404 (%s); probando siguiente fallback...",
+                modelo,
+                detalle_404 or "sin detalle",
+            )
+            modelos_404.append(modelo)
+            if detalle_404:
+                ultimo_detalle_404 = detalle_404
+            continue
+
+        if resp.status_code >= 400:
+            detalle_err = _extraer_mensaje_error_google(resp, api_key)
+            logger.error(
+                "Gemini API (%s) respondió HTTP %d: %s",
+                modelo,
+                resp.status_code,
+                detalle_err or "sin detalle",
+            )
+            sufijo = f": {detalle_err}" if detalle_err else "."
+            raise ErrorExtraccionGemini(
+                f"Gemini API ({modelo}) devolvió error HTTP {resp.status_code}{sufijo}"
+            )
+
+        # HTTP 200 OK
+        break
+    else:
+        sufijo_404 = f": {ultimo_detalle_404}" if ultimo_detalle_404 else "."
         raise ErrorExtraccionGemini(
-            f"Gemini API devolvió error HTTP {resp.status_code}. Verificá la configuración de GEMINI_API_KEY."
+            f"Gemini API devolvió error HTTP 404 en los modelos probados ({', '.join(modelos_404)}){sufijo_404}"
         )
 
     try:
         data = resp.json()
-        raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
+        parts_out = ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+        non_thought_texts = [
+            str(p.get("text"))
+            for p in parts_out
+            if isinstance(p, dict) and p.get("text") and not p.get("thought")
+        ]
+        raw_text = (
+            non_thought_texts[-1]
+            if non_thought_texts
+            else (parts_out[0].get("text") if parts_out and isinstance(parts_out[0], dict) else None)
+        )
+        if not raw_text:
+            raise ValueError("Sin texto en candidates")
     except Exception as exc:
         raise ErrorExtraccionGemini("Respuesta inesperada de Gemini API sin contenido estructurado.") from exc
 
