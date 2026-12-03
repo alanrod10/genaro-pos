@@ -606,7 +606,7 @@ def test_7_gemini_fallback_404_y_error_message_sanitizado():
     def fake_post_fallback(url, headers=None, json=None, timeout=None):
         urls_llamadas.append(url)
         bodies_enviados.append(json)
-        assert timeout == 22.0
+        assert timeout == 30.0
         if len(urls_llamadas) == 1:
             return FakeResp(
                 404,
@@ -637,25 +637,26 @@ def test_7_gemini_fallback_404_y_error_message_sanitizado():
             retry_backoff_seconds=0.0,
         )
 
-    # Ante 404 salta directo al segundo modelo sin reintentar el primero
+    # Ante 404 salta directo al segundo modelo sin reintentar el primero; nunca envía thinkingConfig ni temperature
     assert len(urls_llamadas) == 2
     assert "gemini-3.5-flash-lite:generateContent" in urls_llamadas[0]
     assert "gemini-3.8-flash:generateContent" in urls_llamadas[1]
     assert "temperature" not in bodies_enviados[0]["generationConfig"]
-    assert bodies_enviados[0]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 0}
+    assert "thinkingConfig" not in bodies_enviados[0]["generationConfig"]
+    assert "responseSchema" in bodies_enviados[0]["generationConfig"]
     assert res["total_final"] == 1000
 
-    # Si un modelo devuelve HTTP 400 mencionando thinkingBudget, reintenta el mismo modelo sin thinkingConfig
-    urls_tb = []
-    bodies_tb = []
+    # Ante HTTP 400 genérico (no API key), reintenta una vez el mismo modelo sin responseSchema
+    urls_400_ns = []
+    bodies_400_ns = []
 
-    def fake_post_thinking_400(url, headers=None, json=None, timeout=None):
-        urls_tb.append(url)
-        bodies_tb.append(json)
-        if len(urls_tb) == 1:
+    def fake_post_400_generic(url, headers=None, json=None, timeout=None):
+        urls_400_ns.append(url)
+        bodies_400_ns.append(json)
+        if len(urls_400_ns) == 1:
             return FakeResp(
                 400,
-                {"error": {"code": 400, "message": "Invalid value for thinkingBudget: 0 is not supported"}},
+                {"error": {"code": 400, "message": "Request contains an invalid argument."}},
             )
         return FakeResp(
             200,
@@ -674,28 +675,33 @@ def test_7_gemini_fallback_404_y_error_message_sanitizado():
             },
         )
 
-    with patch("db.receptions.httpx.post", side_effect=fake_post_thinking_400):
-        res_tb = llamar_gemini_extraccion(
+    with patch("db.receptions.httpx.post", side_effect=fake_post_400_generic):
+        res_ns = llamar_gemini_extraccion(
             [{"mime_type": "application/pdf", "data_base64": SAMPLE_B64}],
             api_key="AIzaSySuperSecretKey1234567890",
             retry_backoff_seconds=0.0,
         )
-    assert len(urls_tb) == 2
-    assert urls_tb[0] == urls_tb[1]
-    assert bodies_tb[0]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 0}
-    assert "thinkingConfig" not in bodies_tb[1]["generationConfig"]
-    assert res_tb["total_final"] == 2000
+    assert len(urls_400_ns) == 2
+    assert urls_400_ns[0] == urls_400_ns[1]
+    assert "responseSchema" in bodies_400_ns[0]["generationConfig"]
+    assert "responseSchema" not in bodies_400_ns[1]["generationConfig"]
+    assert bodies_400_ns[1]["generationConfig"]["responseMimeType"] == "application/json"
+    assert "thinkingConfig" not in bodies_400_ns[1]["generationConfig"]
+    assert res_ns["total_final"] == 2000
 
-    # Error HTTP 400 real (ej. API key inválida) sale de inmediato e incluye error.message redactado
+    # Error HTTP 400 de API key inválida sale de inmediato (1 llamada), incluye error.details y redacta la clave
     secret_key = "AIzaSySecretKeyNeverLeak999999"
+    urls_400_key = []
 
     def fake_post_400(url, headers=None, json=None, timeout=None):
+        urls_400_key.append(url)
         return FakeResp(
             400,
             {
                 "error": {
                     "code": 400,
                     "message": f"API key not valid ({secret_key}). Please pass a valid API key.",
+                    "details": [{"reason": "API_KEY_INVALID"}],
                 }
             },
         )
@@ -708,9 +714,11 @@ def test_7_gemini_fallback_404_y_error_message_sanitizado():
                 retry_backoff_seconds=0.0,
             )
 
+    assert len(urls_400_key) == 1
     msg_err = str(exc_info.value)
     assert "HTTP 400" in msg_err
     assert "API key not valid" in msg_err
+    assert "API_KEY_INVALID" in msg_err
     assert secret_key not in msg_err
     assert "[REDACTED]" in msg_err
 

@@ -35,7 +35,7 @@ export const GEMINI_FLASH_MODELS = [
 ];
 export const GEMINI_RETRYABLE_STATUS_CODES = new Set([404, 429, 500, 502, 503, 504]);
 const GEMINI_SAME_MODEL_RETRY_STATUS_CODES = new Set([429, 503]);
-const GEMINI_ATTEMPT_TIMEOUT_MS = 22000;
+const GEMINI_ATTEMPT_TIMEOUT_MS = 30000;
 const GEMINI_RETRY_BACKOFF_MS = 1500;
 const GEMINI_API_URL = `${GEMINI_API_BASE}/${GEMINI_MODEL}:generateContent`;
 
@@ -365,7 +365,26 @@ function sanitizarMensajeGeminiWorker(texto, apiKey) {
   }
   limpio = limpio.replace(/AIza[0-9A-Za-z_-]{10,}/g, "[REDACTED]");
   limpio = limpio.replace(/\s+/g, " ").trim();
-  return limpio.slice(0, 400);
+  return limpio.slice(0, 600);
+}
+
+function esErrorApiKeyGoogleWorker(detalle) {
+  return /API_KEY_INVALID|API key not valid|API key invalid/i.test(String(detalle || ""));
+}
+
+function formatearErrorGoogleObjWorker(errObj) {
+  let msg = String(errObj.message || errObj.status || "").trim();
+  if (errObj.details && (!Array.isArray(errObj.details) || errObj.details.length > 0)) {
+    try {
+      const detStr = JSON.stringify(errObj.details);
+      if (detStr && detStr !== "{}" && detStr !== "[]") {
+        msg = msg ? `${msg} | details=${detStr}` : `details=${detStr}`;
+      }
+    } catch {
+      // ignorar fallo de serialización
+    }
+  }
+  return msg;
 }
 
 async function extraerMensajeErrorGoogleWorker(resp, apiKey) {
@@ -378,16 +397,16 @@ async function extraerMensajeErrorGoogleWorker(resp, apiKey) {
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
           const errObj = parsed.error;
           if (errObj && typeof errObj === "object") {
-            msg = String(errObj.message || errObj.status || "");
+            msg = formatearErrorGoogleObjWorker(errObj);
           } else if (typeof errObj === "string") {
             msg = errObj;
           }
         } else if (Array.isArray(parsed) && parsed[0]?.error) {
-          msg = String(parsed[0].error.message || parsed[0].error.status || "");
+          msg = formatearErrorGoogleObjWorker(parsed[0].error);
         }
       } catch {
         if (!raw.trimStart().startsWith("<")) {
-          msg = raw.slice(0, 240);
+          msg = raw.slice(0, 300);
         }
       }
     }
@@ -436,17 +455,16 @@ export async function llamarGeminiExtraccionWorker(
 
   for (const modelo of modelos) {
     const url = `${GEMINI_API_BASE}/${modelo}:generateContent`;
-    let usarThinkingZero = true;
+    let usarSchema = true;
     let intentos503o429 = 0;
     let exitoModelo = false;
 
     while (true) {
       const genConfig = {
         responseMimeType: "application/json",
-        responseSchema: GEMINI_RESPONSE_SCHEMA,
       };
-      if (usarThinkingZero) {
-        genConfig.thinkingConfig = { thinkingBudget: 0 };
+      if (usarSchema) {
+        genConfig.responseSchema = GEMINI_RESPONSE_SCHEMA;
       }
 
       const body = {
@@ -486,11 +504,8 @@ export async function llamarGeminiExtraccionWorker(
 
       if (currentResp.status === 400) {
         const det400 = await extraerMensajeErrorGoogleWorker(currentResp, apiKey);
-        if (
-          usarThinkingZero &&
-          /thinking[_\s]?budget|thinking[_\s]?config|thinking/i.test(det400)
-        ) {
-          usarThinkingZero = false;
+        if (usarSchema && !esErrorApiKeyGoogleWorker(det400)) {
+          usarSchema = false;
           continue;
         }
         const sufijo400 = det400 ? `: ${det400}` : ".";

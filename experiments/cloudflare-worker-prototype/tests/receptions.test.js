@@ -307,7 +307,7 @@ test("Worker Paridad Mig 018: Aliases, extracción mockeada, prorrateo exacto, d
   // Producto sigue intacto tras eliminar recepción
   assert.equal((await dispatch("GET", `/api/catalog/${cervezaId}`)).status, 200);
 
-  // 9. Orden limpio de modelos, thinkingBudget: 0, salto directo ante HTTP 404 y fallback sin thinkingConfig
+  // 9. Orden limpio de modelos, sin thinkingConfig, salto directo ante HTTP 404 y reintento 400 sin responseSchema
   assert.deepEqual(GEMINI_FLASH_MODELS, [
     "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
@@ -321,6 +321,7 @@ test("Worker Paridad Mig 018: Aliases, extracción mockeada, prorrateo exacto, d
     const parsedBody = JSON.parse(init.body);
     sentConfigs.push(parsedBody.generationConfig);
     assert.equal("temperature" in parsedBody.generationConfig, false);
+    assert.equal("thinkingConfig" in parsedBody.generationConfig, false);
     if (calledUrls.length === 1) {
       return new Response(
         JSON.stringify({ error: { code: 404, message: "models/gemini-3.5-flash-lite is not found" } }),
@@ -328,9 +329,9 @@ test("Worker Paridad Mig 018: Aliases, extracción mockeada, prorrateo exacto, d
       );
     }
     if (calledUrls.length === 2) {
-      // Simula que gemini-3.8-flash rechaza thinkingBudget: 0 con 400 -> reintenta mismo modelo sin thinkingConfig
+      // Simula HTTP 400 genérico (no API key) -> reintenta mismo modelo una vez sin responseSchema
       return new Response(
-        JSON.stringify({ error: { code: 400, message: "thinkingBudget 0 is not supported on this model" } }),
+        JSON.stringify({ error: { code: 400, message: "Request contains an invalid argument." } }),
         { status: 400, headers: { "Content-Type": "application/json" } }
       );
     }
@@ -362,28 +363,38 @@ test("Worker Paridad Mig 018: Aliases, extracción mockeada, prorrateo exacto, d
   assert.ok(calledUrls[0].includes("gemini-3.5-flash-lite:generateContent"));
   assert.ok(calledUrls[1].includes("gemini-3.8-flash:generateContent"));
   assert.ok(calledUrls[2].includes("gemini-3.8-flash:generateContent"));
-  assert.deepEqual(sentConfigs[0].thinkingConfig, { thinkingBudget: 0 });
-  assert.deepEqual(sentConfigs[1].thinkingConfig, { thinkingBudget: 0 });
-  assert.equal("thinkingConfig" in sentConfigs[2], false);
+  assert.equal("responseSchema" in sentConfigs[0], true);
+  assert.equal("responseSchema" in sentConfigs[1], true);
+  assert.equal("responseSchema" in sentConfigs[2], false);
+  assert.equal(sentConfigs[2].responseMimeType, "application/json");
 
-  // Error HTTP 400 expone error.message real sin filtrar jamás GEMINI_API_KEY
+  // Error HTTP 400 de API key inválida sale de inmediato (1 llamada), incluye error.details y jamás filtra GEMINI_API_KEY
   const secretKey = "AIzaSyWorkerSecretKeyNeverExpose123";
-  const errFetch400 = async () =>
-    new Response(
+  let calls400Key = 0;
+  const errFetch400 = async () => {
+    calls400Key += 1;
+    return new Response(
       JSON.stringify({
-        error: { code: 400, message: `API key invalid (${secretKey}). Check AI Studio.` },
+        error: {
+          code: 400,
+          message: `API key invalid (${secretKey}). Check AI Studio.`,
+          details: [{ reason: "API_KEY_INVALID" }],
+        },
       }),
       { status: 400, headers: { "Content-Type": "application/json" } }
     );
+  };
   const extErr400 = await dispatch(
     "POST",
     "/api/receptions/extract",
     { files: [{ mime_type: "application/pdf", data_base64: SAMPLE_B64 }] },
     { envExtra: { GEMINI_API_KEY: secretKey, GEMINI_FETCH: errFetch400, GEMINI_RETRY_DELAY_MS: 0 } }
   );
+  assert.equal(calls400Key, 1);
   assert.equal(extErr400.status, 502);
   assert.ok(String(extErr400.data.detail).includes("HTTP 400"));
   assert.ok(String(extErr400.data.detail).includes("API key invalid"));
+  assert.ok(String(extErr400.data.detail).includes("API_KEY_INVALID"));
   assert.equal(String(extErr400.data.detail).includes(secretKey), false);
 
   // 10. Reintento corto ante 503 (hasta 2 intentos por modelo) y salto al siguiente modelo si persiste

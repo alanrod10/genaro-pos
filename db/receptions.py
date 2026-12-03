@@ -66,7 +66,7 @@ GEMINI_FLASH_MODELS: Tuple[str, ...] = (
 )
 GEMINI_RETRYABLE_STATUS_CODES = {404, 429, 500, 502, 503, 504}
 GEMINI_SAME_MODEL_RETRY_STATUS_CODES = {429, 503}
-GEMINI_ATTEMPT_TIMEOUT_SECONDS = 22.0
+GEMINI_ATTEMPT_TIMEOUT_SECONDS = 30.0
 GEMINI_RETRY_BACKOFF_SECONDS = 1.5
 GEMINI_API_URL = f"{GEMINI_API_BASE}/{GEMINI_MODEL}:generateContent"
 
@@ -515,28 +515,51 @@ def _sanitizar_mensaje_gemini(texto: Optional[str], api_key: Optional[str] = Non
         limpio = limpio.replace(api_key.strip(), "[REDACTED]")
     limpio = re.sub(r"AIza[0-9A-Za-z_\-]{10,}", "[REDACTED]", limpio)
     limpio = re.sub(r"\s+", " ", limpio).strip()
-    return limpio[:400]
+    return limpio[:600]
+
+
+def _es_error_api_key_google(detalle: str) -> bool:
+    return bool(
+        re.search(
+            r"API_KEY_INVALID|API key not valid|API key invalid",
+            detalle or "",
+            flags=re.IGNORECASE,
+        )
+    )
+
+
+def _formatear_error_google_dict(err_obj: Dict[str, Any]) -> str:
+    msg = str(err_obj.get("message") or err_obj.get("status") or "").strip()
+    details = err_obj.get("details")
+    if details:
+        try:
+            det_str = json.dumps(details, ensure_ascii=False, separators=(",", ":"))
+        except Exception:
+            det_str = str(details)
+        if det_str:
+            msg = f"{msg} | details={det_str}" if msg else f"details={det_str}"
+    return msg
 
 
 def _extraer_mensaje_error_google(resp: Any, api_key: Optional[str] = None) -> str:
-    """Extrae `error.message` real devuelto por Google Gemini API sin exponer secretos."""
+    """Extrae `error.message` y `error.details` devueltos por Google Gemini API sin exponer secretos."""
     msg = ""
     try:
         payload = resp.json()
         if isinstance(payload, dict):
             err_obj = payload.get("error")
             if isinstance(err_obj, dict):
-                msg = str(err_obj.get("message") or err_obj.get("status") or "")
+                msg = _formatear_error_google_dict(err_obj)
             elif isinstance(err_obj, str):
                 msg = err_obj
         elif isinstance(payload, list) and payload and isinstance(payload[0], dict):
             err_obj = payload[0].get("error")
             if isinstance(err_obj, dict):
-                msg = str(err_obj.get("message") or err_obj.get("status") or "")
+                msg = _formatear_error_google_dict(err_obj)
     except Exception:
         raw = getattr(resp, "text", "") or ""
         if raw and not raw.lstrip().startswith("<"):
-            msg = raw[:240]
+            msg = raw[:300]
     return _sanitizar_mensaje_gemini(msg, api_key)
 
 
@@ -580,17 +603,16 @@ def llamar_gemini_extraccion(
 
     for modelo in modelos:
         url = f"{GEMINI_API_BASE}/{modelo}:generateContent"
-        usar_thinking_zero = True
+        usar_schema = True
         intentos_503_429 = 0
         exito_modelo = False
 
         while True:
             gen_config: Dict[str, Any] = {
                 "responseMimeType": "application/json",
-                "responseSchema": GEMINI_RESPONSE_SCHEMA,
             }
-            if usar_thinking_zero:
-                gen_config["thinkingConfig"] = {"thinkingBudget": 0}
+            if usar_schema:
+                gen_config["responseSchema"] = GEMINI_RESPONSE_SCHEMA
 
             body = {
                 "contents": [{"role": "user", "parts": parts}],
@@ -622,17 +644,13 @@ def llamar_gemini_extraccion(
 
             if resp.status_code == 400:
                 detalle_400 = _extraer_mensaje_error_google(resp, api_key)
-                if usar_thinking_zero and re.search(
-                    r"thinking[_\s]?budget|thinking[_\s]?config|thinking",
-                    detalle_400,
-                    flags=re.IGNORECASE,
-                ):
+                if usar_schema and not _es_error_api_key_google(detalle_400):
                     logger.warning(
-                        "Modelo Gemini '%s' rechazó thinkingBudget=0 (%s); reintentando sin thinkingConfig...",
+                        "Modelo Gemini '%s' respondió HTTP 400 con responseSchema (%s); reintentando una vez sin responseSchema...",
                         modelo,
-                        detalle_400,
+                        detalle_400 or "sin detalle",
                     )
-                    usar_thinking_zero = False
+                    usar_schema = False
                     continue
                 logger.error(
                     "Gemini API (%s) respondió HTTP 400: %s",
