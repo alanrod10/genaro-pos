@@ -1,0 +1,577 @@
+"""Suite integral del módulo Recepción de Mercadería (Migración 018) en FastAPI + SQLite.
+
+Cubre sin llamadas reales a red externa (Gemini API mockeada):
+1. Migración 018, idempotencia y verificación de los 9 proveedor_aliases precargados.
+2. Prorrateo exacto con casos reales:
+   - Factura A con IVA al pie: 2 G SRL / Arcor ($3.721,15 -> $4.502,59).
+   - Factura B con Percepción DGR + línea informativa $0 (PEDIDO AC DIGITAL):
+     Salta Refrescos / Coca Cola ($48.918,07 -> $49.465,51).
+3. Desglose de combo (Norte 004999 PROMO ULEV -> 12x Cerveza Norte 1L) y persistencia/recuperación
+   automática desde producto_proveedor_codigos (tanto 1 producto como combo multi-producto).
+4. Carga manual sin boleta (Vendedor Ambulante).
+5. Sincronización de catálogo (Mig 016/017): activar=True por defecto, Normal limpia costo_promo,
+   Promo conserva costo_normal y valida costo_promo < costo_normal con rollback atómico,
+   creación inline de producto nuevo, detección de duplicado por (preventista, numero_comprobante),
+   RBAC (403 cajero), 503 sin GEMINI_API_KEY, listado, detalle y borrado en cascada seguro.
+"""
+
+import base64
+from pathlib import Path
+import sqlite3
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+import pytest
+
+from api.dependencies import AuthenticatedUser, get_current_user, get_db_connection
+from api.main import app
+from db.migrations_runner import ejecutar_migraciones
+from db.readiness import comprobar_preparacion_esquema
+from db.receptions import calcular_prorrateo_items
+
+ROOT = Path(__file__).resolve().parents[1]
+MIGRATIONS_DIR = ROOT / "db/migrations"
+SAMPLE_B64 = base64.b64encode(b"fake-invoice-image-bytes").decode("ascii")
+
+
+def _crear_db_migrada() -> sqlite3.Connection:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute(
+        """
+        CREATE TABLE productos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            nombre TEXT NOT NULL COLLATE NOCASE,
+            categoria TEXT NOT NULL DEFAULT 'Otro',
+            proveedor TEXT NOT NULL DEFAULT 'General',
+            unidad TEXT NOT NULL DEFAULT 'Unidad',
+            costo REAL NOT NULL DEFAULT 0 CHECK (costo >= 0),
+            precio_dia INTEGER NOT NULL CHECK (precio_dia >= 0),
+            precio_noche INTEGER NOT NULL DEFAULT 0,
+            activo INTEGER NOT NULL DEFAULT 1 CHECK (activo IN (0, 1)),
+            fecha_actualizacion TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        """
+    )
+    ejecutar_migraciones(conn, directorio=MIGRATIONS_DIR)
+    return conn
+
+
+@pytest.fixture
+def db_y_cliente():
+    conn = _crear_db_migrada()
+    app.dependency_overrides[get_db_connection] = lambda: conn
+    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
+        username="alan", display_name="Alan", role="administrador"
+    )
+    with TestClient(app) as client:
+        yield conn, client
+    app.dependency_overrides.clear()
+    conn.close()
+
+
+def test_1_migracion_018_y_9_aliases_idempotente():
+    """Verifica creación de las 4 tablas, readiness PREPARADO en v18 y los 9 aliases exactos."""
+    conn = _crear_db_migrada()
+
+    diag = comprobar_preparacion_esquema(conn)
+    assert diag["status"] == "PREPARADO"
+    assert diag["listo"] is True
+    assert 18 in diag["versiones_aplicadas"]
+    assert max(diag["versiones_aplicadas"]) == 18
+
+    aliases = conn.execute(
+        "SELECT preventista_real, cuit, razon_social_patron, palabras_clave FROM proveedor_aliases ORDER BY id ASC;"
+    ).fetchall()
+    assert len(aliases) == 9
+    esperados = {
+        "Coca Cola",
+        "Lays",
+        "Vinería San Juan",
+        "Arcor",
+        "Manaos",
+        "Norte",
+        "7 Colores",
+        "Talca",
+        "Vinería Tonel",
+    }
+    assert {r[0] for r in aliases} == esperados
+
+    # Re-ejecutar el SQL de migración 018 manualmente no debe duplicar ni Talca ni Vinería Tonel (cuit NULL)
+    sql_018 = (MIGRATIONS_DIR / "018_recepcion_mercaderia.sql").read_text(encoding="utf-8")
+    conn.executescript(sql_018)
+    count_post = conn.execute("SELECT COUNT(*) FROM proveedor_aliases;").fetchone()[0]
+    assert count_post == 9
+    conn.close()
+
+
+def test_2_prorrateo_factura_a_arcor_y_factura_b_salta_refrescos(db_y_cliente, monkeypatch):
+    """Valida prorrateo exacto al centavo en los 2 casos reales: 2 G SRL (Factura A) y Salta Refrescos (Factura B + línea $0)."""
+    conn, client = db_y_cliente
+    monkeypatch.setenv("GEMINI_API_KEY", "test-fake-key-only")
+
+    # Caso 1: Factura A con IVA al pie — 2 G SRL / Arcor ($3.721,15 -> $4.502,59)
+    mock_factura_a = {
+        "emisor_razon_social": "2 G SRL DISTRIBUIDORA",
+        "emisor_cuit": "30-71616531-7",
+        "tipo_comprobante": "FACTURA A",
+        "numero_comprobante": "0003-00012345",
+        "condicion_pago": "CONTADO",
+        "subtotal_items": 3721.15,
+        "impuestos_percepciones": 781.44,
+        "total_final": 4502.59,
+        "observaciones_extraccion": "IVA 21% discriminado al pie",
+        "items": [
+            {
+                "codigo_proveedor": "101",
+                "descripcion": "TOKIN CHOCOLATE X 24",
+                "cantidad": 1,
+                "importe_linea": 2210.50,
+                "es_informativo_cero": False,
+            },
+            {
+                "codigo_proveedor": "102",
+                "descripcion": "MISKY CARAMELOS BOLSA",
+                "cantidad": 1,
+                "importe_linea": 1510.65,
+                "es_informativo_cero": False,
+            },
+        ],
+    }
+
+    with patch("db.receptions.llamar_gemini_extraccion", return_value=mock_factura_a):
+        resp_a = client.post(
+            "/api/receptions/extract/",
+            json={"files": [{"mime_type": "image/jpeg", "data_base64": SAMPLE_B64}]},
+        )
+
+    assert resp_a.status_code == 200
+    data_a = resp_a.json()
+    assert data_a["preventista_sugerido"] == "Arcor"
+    assert data_a["alias_criterio"] == "cuit"
+    assert data_a["emisor_cuit"] == "30716165317"
+    assert data_a["subtotal_items"] == 3721.15
+    assert data_a["total_final"] == 4502.59
+    assert data_a["diferencia_prorrateo"] == 781.44
+    assert data_a["diferencia_matematica"] == 0.0
+    suma_prorr_a = round(sum(i["importe_prorrateado"] for i in data_a["items"]), 2)
+    assert suma_prorr_a == 4502.59
+
+    # Caso 2: Factura B con Percepción DGR + línea informativa $0 — Salta Refrescos / Coca Cola ($48.918,07 -> $49.465,51)
+    mock_factura_b = {
+        "emisor_razon_social": "SALTA REFRESCOS S.A.",
+        "emisor_cuit": "30-51840868-9",
+        "tipo_comprobante": "FACTURA B",
+        "numero_comprobante": "0015-00088991",
+        "condicion_pago": "CONTADO",
+        "subtotal_items": 48918.07,
+        "impuestos_percepciones": 547.44,
+        "total_final": 49465.51,
+        "observaciones_extraccion": "Incluye percepción DGR Jujuy",
+        "items": [
+            {
+                "codigo_proveedor": "9999",
+                "descripcion": "PEDIDO AC DIGITAL",
+                "cantidad": 1,
+                "importe_linea": 0.0,
+                "es_informativo_cero": True,
+            },
+            {
+                "codigo_proveedor": "501",
+                "descripcion": "COCA COLA 2.25L PACK X6",
+                "cantidad": 2,
+                "importe_linea": 25410.07,
+                "es_informativo_cero": False,
+            },
+            {
+                "codigo_proveedor": "502",
+                "descripcion": "SPRITE 2.25L PACK X6",
+                "cantidad": 1,
+                "importe_linea": 12508.00,
+                "es_informativo_cero": False,
+            },
+            {
+                "codigo_proveedor": "503",
+                "descripcion": "FANTA 1.5L PACK X6",
+                "cantidad": 1,
+                "importe_linea": 11000.00,
+                "es_informativo_cero": False,
+            },
+        ],
+    }
+
+    with patch("db.receptions.llamar_gemini_extraccion", return_value=mock_factura_b):
+        resp_b = client.post(
+            "/api/receptions/extract",
+            json={
+                "files": [
+                    {"mime_type": "image/jpeg", "data_base64": SAMPLE_B64, "filename": "hoja1.jpg"},
+                    {"mime_type": "image/jpeg", "data_base64": SAMPLE_B64, "filename": "hoja2.jpg"},
+                ]
+            },
+        )
+
+    assert resp_b.status_code == 200
+    data_b = resp_b.json()
+    assert data_b["preventista_sugerido"] == "Coca Cola"
+    assert data_b["subtotal_items"] == 48918.07
+    assert data_b["total_final"] == 49465.51
+    assert data_b["diferencia_prorrateo"] == 547.44
+
+    # Línea informativa $0 llega destildada y con importe prorrateado 0
+    info_line = data_b["items"][0]
+    assert info_line["descripcion"] == "PEDIDO AC DIGITAL"
+    assert info_line["es_informativo_cero"] is True
+    assert info_line["incluido"] is False
+    assert info_line["importe_prorrateado"] == 0.0
+    assert info_line["costo_unitario_final"] == 0.0
+
+    # Suma exacta al centavo de los 3 ítems activos == 49465.51
+    activos_b = [i for i in data_b["items"] if i["incluido"]]
+    assert len(activos_b) == 3
+    assert round(sum(i["importe_prorrateado"] for i in activos_b), 2) == 49465.51
+
+    # Verificar unidad pura de prorrateo con centavo difícil (3 tercios exactos -> $100.00)
+    prorr_tercios = calcular_prorrateo_items(
+        [
+            {"descripcion": "A", "cantidad": 1, "unidades_por_bulto": 1, "importe_linea_raw": 10.0},
+            {"descripcion": "B", "cantidad": 1, "unidades_por_bulto": 1, "importe_linea_raw": 20.0},
+            {"descripcion": "C", "cantidad": 1, "unidades_por_bulto": 1, "importe_linea_raw": 10.0},
+        ],
+        total_final=100.0,
+    )
+    assert round(sum(i["importe_prorrateado"] for i in prorr_tercios["items"]), 2) == 100.0
+
+
+def test_3_desglose_combo_promo_ulev_y_memoria_preventista(db_y_cliente, monkeypatch):
+    """Desglosa PROMO ULEV (Norte 004999) en 12x Cerveza Norte 1L y verifica auto-vinculación en escaneo posterior."""
+    conn, client = db_y_cliente
+    monkeypatch.setenv("GEMINI_API_KEY", "test-fake-key-only")
+
+    # Crear producto real en catálogo
+    res_p = client.post(
+        "/api/catalog",
+        json={
+            "nombre": "Cerveza Norte 1L",
+            "categoria": "Bebidas con Alcohol",
+            "proveedor": "Vinería Tonel",
+            "unidad": "Unidad",
+            "costo_normal": 1400,
+            "precio_venta": 2200,
+        },
+    )
+    assert res_p.status_code == 201
+    cerveza_id = res_p.json()["id_producto"]
+
+    # Guardar recepción con desglose de PROMO ULEV (1 cajón x 12 unidades = $18.600 -> $1.550/u)
+    res_save = client.post(
+        "/api/receptions",
+        json={
+            "fecha_recepcion": "2026-12-03",
+            "preventista": "Norte",
+            "es_sin_boleta": False,
+            "emisor_razon_social": "ZACARIAS PEJINAKIS S.A.",
+            "emisor_cuit": "30652910234",
+            "tipo_comprobante": "FACTURA B",
+            "numero_comprobante": "0001-00055511",
+            "total_final": 18600.0,
+            "items": [
+                {
+                    "incluido": True,
+                    "codigo_proveedor": "004999",
+                    "descripcion_comprobante": "PROMO ULEV",
+                    "producto_id": cerveza_id,
+                    "es_desglose": True,
+                    "grupo_desglose": "grp-ulev-1",
+                    "cantidad_linea_original": 1,
+                    "cantidad": 1,
+                    "unidades_por_bulto": 12,
+                    "importe_linea_raw": 18600.0,
+                    "importe_prorrateado": 18600.0,
+                    "tipo_costo": "normal",
+                    "actualizar_catalogo": True,
+                    "activar_como_actual": True,
+                }
+            ],
+        },
+    )
+    assert res_save.status_code == 201
+    saved = res_save.json()
+    assert saved["costos_actualizados"] == 1
+    assert saved["recepcion"]["items"][0]["costo_unitario_final"] == 1550
+    assert saved["recepcion"]["items"][0]["es_desglose"] is True
+
+    # Verificar que el producto ahora tiene a Norte como activo con costo $1550
+    prod_post = client.get(f"/api/catalog/{cerveza_id}").json()
+    assert prod_post["proveedor"] == "Norte"
+    assert prod_post["costo"] == 1550
+
+    # Verificar memoria guardada en producto_proveedor_codigos
+    mem_row = conn.execute(
+        "SELECT preventista, codigo_proveedor, producto_id, unidades_por_bulto, desglose_json FROM producto_proveedor_codigos WHERE preventista = 'Norte';"
+    ).fetchone()
+    assert mem_row is not None
+    assert mem_row[1] == "004999"
+    assert mem_row[2] == cerveza_id
+    assert mem_row[3] == 12.0
+    assert mem_row[4] is not None
+
+    # Segundo escaneo del mismo comprobante/código: debe auto-vincular y advertir posible_duplicado
+    mock_norte_2 = {
+        "emisor_razon_social": "ZACARIAS PEJINAKIS S.A.",
+        "emisor_cuit": "30652910234",
+        "tipo_comprobante": "FACTURA B",
+        "numero_comprobante": "0001-00055511",
+        "subtotal_items": 19200.0,
+        "impuestos_percepciones": 0.0,
+        "total_final": 19200.0,
+        "items": [
+            {
+                "codigo_proveedor": "004999",
+                "descripcion": "PROMO ULEV",
+                "cantidad": 1,
+                "importe_linea": 19200.0,
+                "es_informativo_cero": False,
+            }
+        ],
+    }
+    with patch("db.receptions.llamar_gemini_extraccion", return_value=mock_norte_2):
+        res_ext2 = client.post(
+            "/api/receptions/extract",
+            json={"files": [{"mime_type": "image/jpeg", "data_base64": SAMPLE_B64}]},
+        )
+    assert res_ext2.status_code == 200
+    ext2 = res_ext2.json()
+    assert ext2["preventista_sugerido"] == "Norte"
+    assert ext2["posible_duplicado"] is True
+    assert ext2["recepcion_duplicada_id"] == saved["recepcion"]["id"]
+    item0 = ext2["items"][0]
+    assert item0["vinculo_memorizado"] is True
+    assert item0["producto_id"] == cerveza_id
+    assert item0["unidades_por_bulto"] == 12.0
+    assert item0["costo_unitario_final"] == 1600  # 19200 / 12
+
+
+def test_4_carga_manual_sin_boleta_vendedor_ambulante(db_y_cliente):
+    """Carga manual sin boleta fuerza Vendedor Ambulante sin depender de GEMINI_API_KEY."""
+    conn, client = db_y_cliente
+
+    res = client.post(
+        "/api/receptions/",
+        json={
+            "fecha_recepcion": "2026-12-03",
+            "preventista": "Cualquier Texto Ignorado",
+            "es_sin_boleta": True,
+            "total_final": 12000,
+            "observaciones": "Don Carlos - facturas y pan casero",
+            "items": [
+                {
+                    "incluido": True,
+                    "descripcion_comprobante": "Medialunas docena",
+                    "cantidad": 4,
+                    "unidades_por_bulto": 1,
+                    "importe_linea_raw": 12000,
+                    "tipo_costo": "normal",
+                    "actualizar_catalogo": False,
+                }
+            ],
+        },
+    )
+    assert res.status_code == 201
+    data = res.json()
+    assert data["recepcion"]["preventista"] == "Vendedor Ambulante"
+    assert data["recepcion"]["es_sin_boleta"] is True
+    assert data["recepcion"]["observaciones"] == "Don Carlos - facturas y pan casero"
+    assert data["recepcion"]["items"][0]["costo_unitario_final"] == 3000
+    assert data["recepcion"]["items"][0]["actualizo_catalogo"] is False
+
+
+def test_5_sincronizacion_catalogo_normal_promo_inline_y_rollback(db_y_cliente):
+    """Verifica activar=True por defecto, Normal limpia promo, Promo valida < normal con rollback, y alta inline."""
+    conn, client = db_y_cliente
+
+    # Producto con promo previa activa ($1500 normal, $1100 promo)
+    p1 = client.post(
+        "/api/catalog",
+        json={
+            "nombre": "Coca Cola 1.5L",
+            "categoria": "Bebidas e Infusiones",
+            "proveedor": "Yaguar",
+            "unidad": "Unidad",
+            "costo_normal": 1500,
+            "costo_promo": 1100,
+            "precio_venta": 2200,
+        },
+    ).json()
+    pid1 = p1["id_producto"]
+
+    # Producto 2 sin promo ($1000 normal)
+    p2 = client.post(
+        "/api/catalog",
+        json={
+            "nombre": "Papas Lays 85g",
+            "categoria": "Snacks y Salados",
+            "proveedor": "Lays",
+            "unidad": "Unidad",
+            "costo_normal": 1000,
+            "precio_venta": 1600,
+        },
+    ).json()
+    pid2 = p2["id_producto"]
+
+    # 1. Validación Promo inválida (costo_promo 1200 >= costo_normal 1000) -> 400 y ROLLBACK total
+    res_bad = client.post(
+        "/api/receptions",
+        json={
+            "fecha_recepcion": "2026-12-03",
+            "preventista": "Lays",
+            "total_final": 12000,
+            "items": [
+                {
+                    "descripcion_comprobante": "LAYS 85G PROMO ERRONEA",
+                    "producto_id": pid2,
+                    "cantidad": 10,
+                    "unidades_por_bulto": 1,
+                    "importe_linea_raw": 12000,
+                    "tipo_costo": "promo",
+                    "actualizar_catalogo": True,
+                }
+            ],
+        },
+    )
+    assert res_bad.status_code == 400
+    assert conn.execute("SELECT COUNT(*) FROM compras_recepciones;").fetchone()[0] == 0
+
+    # 2. Recepción válida:
+    # - Ítem 1 (Normal): sobre pid1 desde Coca Cola -> activa Coca Cola (default activar=True) y LIMPIA costo_promo = None
+    # - Ítem 2 (Promo): sobre pid2 a $850 (< $1000 normal existente) -> conserva costo_normal = 1000 y guarda costo_promo = 850
+    # - Ítem 3 (Crear nuevo inline): "Agua Bonaqua 500ml" a $420 normal, PVP $900
+    res_ok = client.post(
+        "/api/receptions",
+        json={
+            "fecha_recepcion": "2026-12-03",
+            "preventista": "Coca Cola",
+            "numero_comprobante": "0001-00099901",
+            "total_final": 27400,
+            "items": [
+                {
+                    "descripcion_comprobante": "COCA 1.5L PACK X6",
+                    "producto_id": pid1,
+                    "cantidad": 2,
+                    "unidades_por_bulto": 6,
+                    "importe_linea_raw": 16800,  # 16800 / 12 = 1400 normal
+                    "importe_prorrateado": 16800,
+                    "tipo_costo": "normal",
+                    "actualizar_catalogo": True,
+                    # activar_como_actual omitido -> default True
+                },
+                {
+                    "descripcion_comprobante": "LAYS PROMO",
+                    "producto_id": pid2,
+                    "cantidad": 10,
+                    "unidades_por_bulto": 1,
+                    "importe_linea_raw": 8500,  # 850 promo < 1000 normal
+                    "importe_prorrateado": 8500,
+                    "tipo_costo": "promo",
+                    "actualizar_catalogo": True,
+                },
+                {
+                    "descripcion_comprobante": "BONAQUA 500ML X5",
+                    "crear_producto_nuevo": {
+                        "nombre": "Agua Bonaqua 500ml",
+                        "categoria": "Bebidas e Infusiones",
+                        "unidad": "Unidad",
+                        "precio_venta": 900,
+                    },
+                    "cantidad": 1,
+                    "unidades_por_bulto": 5,
+                    "importe_linea_raw": 2100,  # 2100 / 5 = 420
+                    "importe_prorrateado": 2100,
+                    "tipo_costo": "normal",
+                },
+            ],
+        },
+    )
+    assert res_ok.status_code == 201
+    out = res_ok.json()
+    assert out["costos_actualizados"] == 2
+    assert out["productos_creados"] == 1
+
+    # Verificar pid1: proveedor activo cambió a Coca Cola, costo_normal=1400, costo_promo=None (limpia promo vieja)
+    p1_after = client.get(f"/api/catalog/{pid1}").json()
+    assert p1_after["proveedor"] == "Coca Cola"
+    assert p1_after["costo"] == 1400
+    assert p1_after["costo_normal"] == 1400
+    assert p1_after["costo_promo"] is None
+
+    # Verificar pid2: costo_normal conservado en 1000, costo_promo = 850, costo efectivo = 850
+    p2_after = client.get(f"/api/catalog/{pid2}").json()
+    assert p2_after["costo_normal"] == 1000
+    assert p2_after["costo_promo"] == 850
+    assert p2_after["costo"] == 850
+
+    # Verificar producto nuevo creado
+    cat_all = client.get("/api/catalog?include_inactive=true").json()["productos"]
+    bonaqua = next((p for p in cat_all if p["nombre"] == "Agua Bonaqua 500ml"), None)
+    assert bonaqua is not None
+    assert bonaqua["costo"] == 420
+    assert bonaqua["precio_venta"] == 900
+    assert bonaqua["proveedor"] == "Coca Cola"
+
+    # GET list, GET detail y DELETE en cascada sin tocar productos
+    rec_id = out["recepcion"]["id"]
+    list_res = client.get("/api/receptions?preventista=Coca+Cola")
+    assert list_res.status_code == 200
+    assert list_res.json()["total"] == 1
+
+    det_res = client.get(f"/api/receptions/{rec_id}")
+    assert det_res.status_code == 200
+    assert len(det_res.json()["items"]) == 3
+
+    del_res = client.delete(f"/api/receptions/{rec_id}/")
+    assert del_res.status_code == 200
+    assert client.get(f"/api/receptions/{rec_id}").status_code == 404
+    assert conn.execute("SELECT COUNT(*) FROM compras_recepciones_items;").fetchone()[0] == 0
+    # Los productos siguen intactos
+    assert client.get(f"/api/catalog/{pid1}").status_code == 200
+
+
+def test_6_rbac_cajero_403_y_sin_gemini_key_503(db_y_cliente, monkeypatch):
+    """Verifica 503 si falta GEMINI_API_KEY y 403 si el usuario tiene rol cajero."""
+    conn, client = db_y_cliente
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    # Sin GEMINI_API_KEY -> 503 con mensaje claro
+    res_503 = client.post(
+        "/api/receptions/extract",
+        json={"files": [{"mime_type": "image/jpeg", "data_base64": SAMPLE_B64}]},
+    )
+    assert res_503.status_code == 503
+    assert "GEMINI_API_KEY" in res_503.json()["detail"]
+
+    # Más de 6 archivos -> 400
+    res_400 = client.post(
+        "/api/receptions/extract",
+        json={"files": [{"mime_type": "image/jpeg", "data_base64": SAMPLE_B64}] * 7},
+    )
+    assert res_400.status_code == 400
+
+    # Rol cajero -> 403 en todos los endpoints de recepciones
+    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
+        username="cajero1", display_name="Cajero", role="cajero"
+    )
+    assert client.get("/api/receptions").status_code == 403
+    assert (
+        client.post(
+            "/api/receptions/extract",
+            json={"files": [{"mime_type": "image/jpeg", "data_base64": SAMPLE_B64}]},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            "/api/receptions",
+            json={"es_sin_boleta": True, "total_final": 100, "items": []},
+        ).status_code
+        == 403
+    )

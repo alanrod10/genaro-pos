@@ -495,6 +495,26 @@ def eliminar_producto_inteligente_turso(
             "DELETE FROM producto_proveedores WHERE producto_id = ?;",
             (id_producto,),
         )
+      tiene_ppc = bool(
+          conn.execute(
+              "SELECT 1 FROM sqlite_master WHERE type='table' AND name='producto_proveedor_codigos';"
+          ).fetchone()
+      )
+      if tiene_ppc:
+        conn.execute(
+            "DELETE FROM producto_proveedor_codigos WHERE producto_id = ?;",
+            (id_producto,),
+        )
+      tiene_rec_items = bool(
+          conn.execute(
+              "SELECT 1 FROM sqlite_master WHERE type='table' AND name='compras_recepciones_items';"
+          ).fetchone()
+      )
+      if tiene_rec_items:
+        conn.execute(
+            "UPDATE compras_recepciones_items SET producto_id = NULL WHERE producto_id = ?;",
+            (id_producto,),
+        )
       if tiene_auditoria:
         conn.execute(
             "DELETE FROM productos_auditoria WHERE producto_id = ?;",

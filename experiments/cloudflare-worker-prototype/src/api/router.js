@@ -62,6 +62,13 @@ import {
   obtenerHistorialAperturasWorker,
 } from "../db/adapter.js";
 import {
+  extraerComprobanteRecepcionWorker,
+  guardarRecepcionWorker,
+  listarRecepcionesWorker,
+  obtenerRecepcionPorIdWorker,
+  eliminarRecepcionWorker,
+} from "../db/receptions.js";
+import {
   obtenerEstadoLaboratorioWorker,
   obtenerResumenGeneralWorker,
   obtenerFondosCatalogoWorker,
@@ -508,6 +515,60 @@ export async function handleRequest(request, env, dbClient, scramServer) {
         }
         return errorResponse(`Error al eliminar producto: ${err.message}`, 500);
       }
+    }
+
+    // ==========================================
+    // --- RECEPCIÓN DE MERCADERÍA (MIG 018) ---
+    // ==========================================
+
+    // POST /api/receptions/extract
+    if (method === "POST" && path === "/api/receptions/extract") {
+      const authErr = requireRole(["admin", "socio", "administrador"], "extraer comprobantes con Gemini");
+      if (authErr) return authErr;
+      const body = await request.json();
+      const res = await extraerComprobanteRecepcionWorker(dbClient, body, env);
+      return jsonResponse(res);
+    }
+
+    // POST /api/receptions
+    if (method === "POST" && path === "/api/receptions") {
+      const authErr = requireRole(["admin", "socio", "administrador"], "registrar recepciones de mercadería");
+      if (authErr) return authErr;
+      const body = await request.json();
+      const res = await guardarRecepcionWorker(dbClient, body, currentUser);
+      return jsonResponse(res, 201);
+    }
+
+    // GET /api/receptions
+    if (method === "GET" && path === "/api/receptions") {
+      const authErr = requireRole(["admin", "socio", "administrador"], "consultar recepciones de mercadería");
+      if (authErr) return authErr;
+      const preventista = url.searchParams.get("preventista");
+      const busqueda = url.searchParams.get("busqueda") || url.searchParams.get("search");
+      const desde = url.searchParams.get("desde");
+      const hasta = url.searchParams.get("hasta");
+      const limit = url.searchParams.get("limit") ? parseInt(url.searchParams.get("limit"), 10) : 50;
+      const offset = url.searchParams.get("offset") ? parseInt(url.searchParams.get("offset"), 10) : 0;
+      const res = await listarRecepcionesWorker(dbClient, { preventista, busqueda, desde, hasta, limit, offset });
+      return jsonResponse(res);
+    }
+
+    // GET / DELETE /api/receptions/:id
+    const matchReceptionById = path.match(/^\/api\/receptions\/([^/]+)\/?$/);
+    if (method === "GET" && matchReceptionById) {
+      const authErr = requireRole(["admin", "socio", "administrador"], "consultar detalle de recepción");
+      if (authErr) return authErr;
+      const id = matchReceptionById[1];
+      const res = await obtenerRecepcionPorIdWorker(dbClient, id);
+      if (!res) return errorResponse(`No se encontró la recepción con ID ${id}.`, 404);
+      return jsonResponse(res);
+    }
+    if (method === "DELETE" && matchReceptionById) {
+      const authErr = requireRole(["admin", "socio", "administrador"], "eliminar recepciones de mercadería");
+      if (authErr) return authErr;
+      const id = matchReceptionById[1];
+      const res = await eliminarRecepcionWorker(dbClient, id);
+      return jsonResponse(res);
     }
 
     // ==========================================
@@ -1507,9 +1568,18 @@ export async function handleRequest(request, env, dbClient, scramServer) {
       msg.includes("Nonce mismatch");
     const isStoreError = msg.includes("PERSISTENT_STORE_") || msg.includes("DATABASE_CLIENT_REQUIRED");
     const isConfigError = msg.includes("CONFIG_ERROR") || msg.includes("CONFIGURATION_ERROR");
+    const isGeminiNotConfigured = msg.includes("GEMINI_NOT_CONFIGURED");
+    const isSchemaNotReady = msg.includes("SCHEMA_NOT_READY");
+    const isGeminiUpstream = msg.includes("GEMINI_UPSTREAM_ERROR");
 
     if (isConfigError) {
       return errorResponse("Error de configuración del servicio de autenticación.", 500);
+    }
+    if (isGeminiNotConfigured || isSchemaNotReady) {
+      return errorResponse(msg.replace(/^(GEMINI_NOT_CONFIGURED|SCHEMA_NOT_READY):\s*/, ""), 503);
+    }
+    if (isGeminiUpstream) {
+      return errorResponse(msg.replace(/^GEMINI_UPSTREAM_ERROR:\s*/, ""), 502);
     }
     if (isStoreError) {
       return errorResponse("Servicio de autenticación no disponible temporalmente. Intente nuevamente más tarde.", 503);

@@ -180,9 +180,9 @@ def test_migracion_016_backfill_es_principal_y_unicidad():
     nuevas = ejecutar_migraciones(conn, hasta_version=16, directorio=MIGRATIONS_DIR)
     assert nuevas == [16]
 
-    # Luego aplicar 017 y validar readiness completo
+    # Luego aplicar 017 y 018 y validar readiness completo
     nuevas_17 = ejecutar_migraciones(conn, directorio=MIGRATIONS_DIR)
-    assert nuevas_17 == [17]
+    assert nuevas_17 == [17, 18]
 
     readiness = comprobar_preparacion_esquema(conn)
     assert readiness["status"] == "PREPARADO"
@@ -529,7 +529,7 @@ def test_migracion_017_backfill_costo_normal_y_promo_null():
     conn.commit()
 
     nuevas = ejecutar_migraciones(conn, directorio=MIGRATIONS_DIR)
-    assert nuevas == [17]
+    assert nuevas == [17, 18]
     # Reejecución idempotente
     assert ejecutar_migraciones(conn, directorio=MIGRATIONS_DIR) == []
 

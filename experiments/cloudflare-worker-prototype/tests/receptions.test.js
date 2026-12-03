@@ -1,0 +1,308 @@
+/**
+ * Suite de paridad del Cloudflare Worker para Recepción de Mercadería (Migración 018):
+ * - Extracción multimodal mockeada (sin llamadas reales a internet).
+ * - Prorrateo exacto al centavo: Factura A (2 G SRL / Arcor) y Factura B + $0 (Salta Refrescos / Coca Cola).
+ * - Desglose de combo (PROMO ULEV -> 12x Cerveza Norte 1L) + memoria en producto_proveedor_codigos.
+ * - Carga manual sin boleta (Vendedor Ambulante).
+ * - Sincronización atómica de catálogo (Mig 016/017), creación inline, RBAC (403), 503 sin GEMINI_API_KEY,
+ *   listado, detalle y borrado en cascada.
+ */
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import { createClient } from "@libsql/client";
+import { inicializarEsquemaCompleto, poblarDatosPrueba } from "../src/db/adapter.js";
+import { ScramServer } from "../src/auth/scram.js";
+import { handleRequest, generarJwt } from "../src/api/router.js";
+
+const SAMPLE_B64 = Buffer.from("fake-invoice-image-bytes").toString("base64");
+
+function makeGeminiMockFetch(payloadObj) {
+  return async () =>
+    new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [{ text: JSON.stringify(payloadObj) }],
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+}
+
+test("Worker Paridad Mig 018: Aliases, extracción mockeada, prorrateo exacto, desglose, catálogo, Vendedor Ambulante y RBAC", async () => {
+  const dbClient = createClient({ url: ":memory:" });
+  await inicializarEsquemaCompleto(dbClient);
+  await poblarDatosPrueba(dbClient);
+
+  const jwtSecret = crypto.randomBytes(32);
+  const serverSecret = crypto.randomBytes(32);
+  const scramServer = new ScramServer(new Map(), serverSecret);
+  const adminToken = generarJwt("alan", "admin", jwtSecret, 3600);
+  const operadorToken = generarJwt("cajero", "operador", jwtSecret, 3600);
+
+  const dispatch = async (method, path, body = null, { token = adminToken, envExtra = {} } = {}) => {
+    const env = {
+      JWT_SECRET: jwtSecret,
+      SCRAM_SERVER_SECRET: serverSecret,
+      ...envExtra,
+    };
+    const init = {
+      method,
+      headers: new Headers({
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      }),
+    };
+    if (body !== null) init.body = JSON.stringify(body);
+    const req = new Request(`http://127.0.0.1:8787${path}`, init);
+    const resp = await handleRequest(req, env, dbClient, scramServer);
+    const data = await resp.json().catch(() => ({}));
+    return { status: resp.status, data };
+  };
+
+  // 1. Verificar 9 proveedor_aliases precargados
+  const aliasesRs = await dbClient.execute("SELECT COUNT(*) as cnt FROM proveedor_aliases;");
+  assert.equal(Number(aliasesRs.rows[0].cnt), 9);
+
+  // 2. Sin GEMINI_API_KEY -> 503
+  const noKeyRes = await dispatch("POST", "/api/receptions/extract", {
+    files: [{ mime_type: "image/jpeg", data_base64: SAMPLE_B64 }],
+  });
+  assert.equal(noKeyRes.status, 503);
+  assert.ok(String(noKeyRes.data.detail).includes("GEMINI_API_KEY"));
+
+  // 3. RBAC: operador -> 403
+  assert.equal((await dispatch("GET", "/api/receptions", null, { token: operadorToken })).status, 403);
+  assert.equal(
+    (
+      await dispatch(
+        "POST",
+        "/api/receptions/extract",
+        { files: [{ mime_type: "image/jpeg", data_base64: SAMPLE_B64 }] },
+        { token: operadorToken, envExtra: { GEMINI_API_KEY: "test-key" } }
+      )
+    ).status,
+    403
+  );
+
+  // 4. Factura A con IVA al pie (2 G SRL / Arcor: $3.721,15 -> $4.502,59)
+  const mockFacturaA = {
+    emisor_razon_social: "2 G SRL",
+    emisor_cuit: "30-71616531-7",
+    tipo_comprobante: "FACTURA A",
+    numero_comprobante: "0003-00011223",
+    condicion_pago: "CONTADO",
+    subtotal_items: 3721.15,
+    impuestos_percepciones: 781.44,
+    total_final: 4502.59,
+    items: [
+      { codigo_proveedor: "101", descripcion: "TOKIN X24", cantidad: 1, importe_linea: 2210.5, es_informativo_cero: false },
+      { codigo_proveedor: "102", descripcion: "MISKY BOLSA", cantidad: 1, importe_linea: 1510.65, es_informativo_cero: false },
+    ],
+  };
+  const extA = await dispatch(
+    "POST",
+    "/api/receptions/extract/",
+    { files: [{ mime_type: "image/jpeg", data_base64: SAMPLE_B64 }] },
+    { envExtra: { GEMINI_API_KEY: "test-key", GEMINI_FETCH: makeGeminiMockFetch(mockFacturaA) } }
+  );
+  assert.equal(extA.status, 200);
+  assert.equal(extA.data.preventista_sugerido, "Arcor");
+  assert.equal(extA.data.total_final, 4502.59);
+  const sumProrrA = Number(
+    extA.data.items.reduce((acc, it) => acc + Number(it.importe_prorrateado), 0).toFixed(2)
+  );
+  assert.equal(sumProrrA, 4502.59);
+
+  // 5. Factura B Salta Refrescos / Coca Cola ($48.918,07 -> $49.465,51) + línea informativa $0
+  const mockFacturaB = {
+    emisor_razon_social: "SALTA REFRESCOS S.A.",
+    emisor_cuit: "30518408689",
+    tipo_comprobante: "FACTURA B",
+    numero_comprobante: "0015-00077889",
+    subtotal_items: 48918.07,
+    impuestos_percepciones: 547.44,
+    total_final: 49465.51,
+    items: [
+      { codigo_proveedor: "99", descripcion: "PEDIDO AC DIGITAL", cantidad: 1, importe_linea: 0, es_informativo_cero: true },
+      { codigo_proveedor: "501", descripcion: "COCA COLA 2.25L", cantidad: 2, importe_linea: 25410.07, es_informativo_cero: false },
+      { codigo_proveedor: "502", descripcion: "SPRITE 2.25L", cantidad: 1, importe_linea: 12508.0, es_informativo_cero: false },
+      { codigo_proveedor: "503", descripcion: "FANTA 1.5L", cantidad: 1, importe_linea: 11000.0, es_informativo_cero: false },
+    ],
+  };
+  const extB = await dispatch(
+    "POST",
+    "/api/receptions/extract",
+    {
+      files: [
+        { mime_type: "image/jpeg", data_base64: SAMPLE_B64 },
+        { mime_type: "image/jpeg", data_base64: SAMPLE_B64 },
+      ],
+    },
+    { envExtra: { GEMINI_API_KEY: "test-key", GEMINI_FETCH: makeGeminiMockFetch(mockFacturaB) } }
+  );
+  assert.equal(extB.status, 200);
+  assert.equal(extB.data.preventista_sugerido, "Coca Cola");
+  assert.equal(extB.data.items[0].incluido, false);
+  assert.equal(extB.data.items[0].importe_prorrateado, 0);
+  const sumProrrB = Number(
+    extB.data.items
+      .filter((i) => i.incluido)
+      .reduce((acc, it) => acc + Number(it.importe_prorrateado), 0)
+      .toFixed(2)
+  );
+  assert.equal(sumProrrB, 49465.51);
+
+  // 6. Desglose PROMO ULEV (Norte 004999 -> 12x Cerveza Norte 1L) + producto nuevo inline + Promo válida
+  const pCerveza = await dispatch("POST", "/api/catalog", {
+    nombre: "Cerveza Norte 1L",
+    categoria: "Bebidas con Alcohol",
+    proveedor: "Vinería Tonel",
+    unidad: "Unidad",
+    costo_normal: 1600,
+    costo_promo: 1300,
+    precio_venta: 2400,
+  });
+  assert.equal(pCerveza.status, 201);
+  const cervezaId = pCerveza.data.id_producto;
+
+  // Promo inválida (promo >= normal) debe fallar con 400 sin dejar filas en compras_recepciones
+  const badPromo = await dispatch("POST", "/api/receptions", {
+    fecha_recepcion: "2026-12-03",
+    preventista: "Norte",
+    total_final: 24000,
+    items: [
+      {
+        descripcion_comprobante: "CERVEZA PROMO MALA",
+        producto_id: cervezaId,
+        cantidad: 1,
+        unidades_por_bulto: 12,
+        importe_linea_raw: 24000, // 2000 >= 1600 normal
+        tipo_costo: "promo",
+        actualizar_catalogo: true,
+      },
+    ],
+  });
+  assert.equal(badPromo.status, 400);
+  const cntAfterBad = await dbClient.execute("SELECT COUNT(*) as c FROM compras_recepciones;");
+  assert.equal(Number(cntAfterBad.rows[0].c), 0);
+
+  // Guardado exitoso: Normal limpia promo en cervezaId + crea producto nuevo inline
+  const saveRes = await dispatch("POST", "/api/receptions/", {
+    fecha_recepcion: "2026-12-03",
+    preventista: "Norte",
+    emisor_razon_social: "ZACARIAS PEJINAKIS",
+    emisor_cuit: "30652910234",
+    tipo_comprobante: "FACTURA B",
+    numero_comprobante: "0001-00055511",
+    total_final: 21000,
+    items: [
+      {
+        codigo_proveedor: "004999",
+        descripcion_comprobante: "PROMO ULEV",
+        producto_id: cervezaId,
+        es_desglose: true,
+        grupo_desglose: "grp-ulev",
+        cantidad_linea_original: 1,
+        cantidad: 1,
+        unidades_por_bulto: 12,
+        importe_linea_raw: 18600,
+        importe_prorrateado: 18600, // 1550 normal
+        tipo_costo: "normal",
+        actualizar_catalogo: true,
+        activar_como_actual: true,
+      },
+      {
+        descripcion_comprobante: "HIELO ROLITO 2KG",
+        crear_producto_nuevo: {
+          nombre: "Hielo Rolito 2kg",
+          categoria: "Bebidas e Infusiones",
+          unidad: "Paquete",
+          precio_venta: 1500,
+        },
+        cantidad: 3,
+        unidades_por_bulto: 1,
+        importe_linea_raw: 2400,
+        importe_prorrateado: 2400, // 800/u
+        tipo_costo: "normal",
+      },
+    ],
+  });
+  assert.equal(saveRes.status, 201);
+  assert.equal(saveRes.data.costos_actualizados, 1);
+  assert.equal(saveRes.data.productos_creados, 1);
+
+  const cervAfter = await dispatch("GET", `/api/catalog/${cervezaId}`);
+  assert.equal(cervAfter.data.proveedor, "Norte");
+  assert.equal(cervAfter.data.costo, 1550);
+  assert.equal(cervAfter.data.costo_normal, 1550);
+  assert.equal(cervAfter.data.costo_promo, null);
+
+  // Segundo escaneo con mismo código 004999 -> recupera memoria y marca posible_duplicado
+  const mockNorte2 = {
+    emisor_razon_social: "ZACARIAS PEJINAKIS",
+    emisor_cuit: "30652910234",
+    numero_comprobante: "0001-00055511",
+    subtotal_items: 19200,
+    impuestos_percepciones: 0,
+    total_final: 19200,
+    items: [
+      { codigo_proveedor: "004999", descripcion: "PROMO ULEV", cantidad: 1, importe_linea: 19200, es_informativo_cero: false },
+    ],
+  };
+  const extNorte2 = await dispatch(
+    "POST",
+    "/api/receptions/extract",
+    { files: [{ mime_type: "image/jpeg", data_base64: SAMPLE_B64 }] },
+    { envExtra: { GEMINI_API_KEY: "test-key", GEMINI_FETCH: makeGeminiMockFetch(mockNorte2) } }
+  );
+  assert.equal(extNorte2.status, 200);
+  assert.equal(extNorte2.data.posible_duplicado, true);
+  assert.equal(extNorte2.data.items[0].vinculo_memorizado, true);
+  assert.equal(extNorte2.data.items[0].producto_id, cervezaId);
+  assert.equal(extNorte2.data.items[0].unidades_por_bulto, 12);
+  assert.equal(extNorte2.data.items[0].costo_unitario_final, 1600);
+
+  // 7. Carga manual sin boleta -> Vendedor Ambulante
+  const manualRes = await dispatch("POST", "/api/receptions", {
+    fecha_recepcion: "2026-12-03",
+    preventista: "Ignorado",
+    es_sin_boleta: true,
+    total_final: 9000,
+    observaciones: "Vendedor de churros",
+    items: [
+      {
+        descripcion_comprobante: "Churros x docena",
+        cantidad: 3,
+        unidades_por_bulto: 1,
+        importe_linea_raw: 9000,
+        tipo_costo: "normal",
+        actualizar_catalogo: false,
+      },
+    ],
+  });
+  assert.equal(manualRes.status, 201);
+  assert.equal(manualRes.data.recepcion.preventista, "Vendedor Ambulante");
+  assert.equal(manualRes.data.recepcion.es_sin_boleta, true);
+
+  // 8. Listado, detalle y eliminación en cascada
+  const listRes = await dispatch("GET", "/api/receptions");
+  assert.equal(listRes.status, 200);
+  assert.equal(listRes.data.total, 2);
+
+  const recId = saveRes.data.recepcion.id;
+  const detRes = await dispatch("GET", `/api/receptions/${recId}`);
+  assert.equal(detRes.status, 200);
+  assert.equal(detRes.data.items.length, 2);
+
+  const delRes = await dispatch("DELETE", `/api/receptions/${recId}`);
+  assert.equal(delRes.status, 200);
+  assert.equal((await dispatch("GET", `/api/receptions/${recId}`)).status, 404);
+  // Producto sigue intacto tras eliminar recepción
+  assert.equal((await dispatch("GET", `/api/catalog/${cervezaId}`)).status, 200);
+});

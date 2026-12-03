@@ -1,6 +1,6 @@
 // Service Worker para GenaroPOS PWA
 const CACHE_PREFIX = "genaropos-";
-const CACHE_NAME = "genaropos-static-v7";
+const CACHE_NAME = "genaropos-static-v8";
 const STATIC_ASSETS = [
   "/",
   "/index.html",

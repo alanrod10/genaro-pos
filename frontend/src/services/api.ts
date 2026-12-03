@@ -38,6 +38,18 @@ import {
   HistoricalCompare,
 } from "../types/historical";
 import {
+  ReceptionCreateInput,
+  ReceptionDeleteResponse,
+  ReceptionDetail,
+  ReceptionExtractIn,
+  ReceptionExtractResponse,
+  ReceptionListResponse,
+  ReceptionSaveResponse,
+  PROVEEDOR_SIN_BOLETA,
+  calcularProrrateoLive,
+  fechaHoyArgentina,
+} from "../types/receptions";
+import {
   agregarProveedorProductoDemo,
   actualizarProveedorProductoDemo,
   activarProveedorProductoDemo,
@@ -239,6 +251,20 @@ export interface IApiClient {
     desde_b: string;
     hasta_b: string;
   }): Promise<ApiResponse<HistoricalCompare>>;
+
+  // Módulo Recepción de Mercadería (Migración 018)
+  extraerRecepcion(payload: ReceptionExtractIn): Promise<ApiResponse<ReceptionExtractResponse>>;
+  guardarRecepcion(payload: ReceptionCreateInput): Promise<ApiResponse<ReceptionSaveResponse>>;
+  listarRecepciones(filtros?: {
+    preventista?: string;
+    busqueda?: string;
+    desde?: string;
+    hasta?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<ApiResponse<ReceptionListResponse>>;
+  obtenerRecepcionDetalle(id: number): Promise<ApiResponse<ReceptionDetail>>;
+  eliminarRecepcion(id: number): Promise<ApiResponse<ReceptionDeleteResponse>>;
 }
 
 export const CATALOGO_DEMO: Producto[] = [
@@ -380,6 +406,8 @@ export const CATALOGO_DEMO: Producto[] = [
 
 export class MockApiClient implements IApiClient {
   private simulationMode: DemoSimulationMode = "exito_201";
+  private demoRecepciones: ReceptionDetail[] = [];
+  private demoRecepcionSeq: number = 1;
 
   setSimulationMode(mode: DemoSimulationMode) {
     this.simulationMode = mode;
@@ -1314,6 +1342,221 @@ export class MockApiClient implements IApiClient {
         },
       },
     };
+  }
+
+  // Recepción de Mercadería (Modo Demo local)
+  async extraerRecepcion(payload: ReceptionExtractIn): Promise<ApiResponse<ReceptionExtractResponse>> {
+    await new Promise((r) => setTimeout(r, 40));
+    if (!payload.files || payload.files.length === 0) {
+      return { status: 400, error: "Debe adjuntar al menos 1 archivo." };
+    }
+    const items = [
+      {
+        incluido: true,
+        codigo_proveedor: "001001",
+        descripcion: "Gaseosa Cola 500ml x6 (Demo)",
+        cantidad: 1,
+        unidades_por_bulto: 6,
+        importe_linea_raw: 4800,
+        importe_prorrateado: 4896,
+        costo_unitario_final: 816,
+        es_informativo_cero: false,
+        producto_id: 1,
+        producto_nombre: "Gaseosa Cola 500ml",
+        vinculo_memorizado: false,
+        es_desglose: false,
+        desglose_sugerido: null,
+        costo_actual: 800,
+        costo_normal_actual: 800,
+        costo_promo_actual: null,
+        precio_venta_actual: 1200,
+      },
+    ];
+    return {
+      status: 200,
+      data: {
+        fecha_recepcion: fechaHoyArgentina(),
+        preventista_sugerido: "Coca Cola",
+        alias_criterio: "cuit",
+        emisor_razon_social: "SALTA REFRESCOS S.A. (DEMO)",
+        emisor_cuit: "30518408689",
+        tipo_comprobante: "FACTURA B",
+        numero_comprobante: "0001-00009999",
+        condicion_pago: "CONTADO",
+        subtotal_items: 4800,
+        impuestos_percepciones: 96,
+        total_final: 4896,
+        factor_prorrateo: 1.02,
+        diferencia_prorrateo: 96,
+        porcentaje_prorrateo: 2,
+        diferencia_matematica: 0,
+        posible_duplicado: false,
+        recepcion_duplicada_id: null,
+        observaciones_extraccion: "Extracción simulada en Modo Demo.",
+        items,
+      },
+    };
+  }
+
+  async guardarRecepcion(payload: ReceptionCreateInput): Promise<ApiResponse<ReceptionSaveResponse>> {
+    await new Promise((r) => setTimeout(r, 40));
+    const activos = (payload.items || []).filter((it) => it.incluido !== false);
+    if (activos.length === 0) {
+      return { status: 400, error: "La recepción debe incluir al menos un ítem activo." };
+    }
+    const preventista = payload.es_sin_boleta
+      ? PROVEEDOR_SIN_BOLETA
+      : (payload.preventista || "").trim();
+    if (!preventista) {
+      return { status: 400, error: "El preventista es obligatorio." };
+    }
+    const prorr = calcularProrrateoLive(activos, payload.total_final > 0 ? payload.total_final : null);
+    const id = this.demoRecepcionSeq++;
+    let creados = 0;
+    let actualizados = 0;
+    const savedItems = [];
+
+    for (let i = 0; i < activos.length; i++) {
+      const it = activos[i];
+      const comp = prorr.items[i];
+      const impProrr = it.importe_prorrateado ?? comp.importe_prorrateado;
+      const divisor = (it.cantidad || 1) * (it.unidades_por_bulto || 1);
+      const costoFinal = Number((impProrr / (divisor > 0 ? divisor : 1)).toFixed(2));
+      let pid = it.producto_id ?? null;
+      let pnom = it.producto_nombre ?? null;
+      let actFlag = false;
+
+      if (it.crear_producto_nuevo) {
+        const resC = await this.crearProducto({
+          nombre: it.crear_producto_nuevo.nombre,
+          categoria: it.crear_producto_nuevo.categoria,
+          proveedor: preventista,
+          unidad: it.crear_producto_nuevo.unidad,
+          costo_normal:
+            it.tipo_costo === "promo"
+              ? (it.crear_producto_nuevo.costo_normal_opcional ?? it.costo_normal_override ?? costoFinal)
+              : costoFinal,
+          costo_promo: it.tipo_costo === "promo" ? costoFinal : null,
+          precio_venta: it.crear_producto_nuevo.precio_venta,
+          activo: true,
+        });
+        if (resC.status !== 201 || !resC.data) {
+          return { status: resC.status || 400, error: resC.error || "Error al crear producto inline." };
+        }
+        pid = resC.data.id_producto;
+        pnom = resC.data.nombre;
+        actFlag = true;
+        creados++;
+      } else if (pid !== null && it.actualizar_catalogo) {
+        const resUp = await this.agregarProveedorProducto(pid, {
+          proveedor: preventista,
+          costo_normal: it.tipo_costo === "promo" ? (it.costo_normal_override ?? undefined) : costoFinal,
+          costo: costoFinal,
+          costo_promo: it.tipo_costo === "promo" ? costoFinal : null,
+          activar: it.activar_como_actual ?? true,
+        });
+        if (resUp.status === 200 && resUp.data) {
+          pnom = resUp.data.nombre;
+          actFlag = true;
+          actualizados++;
+        }
+      }
+
+      savedItems.push({
+        id: i + 1,
+        recepcion_id: id,
+        codigo_proveedor: it.codigo_proveedor ?? null,
+        descripcion_comprobante: it.descripcion_comprobante,
+        producto_id: pid,
+        producto_nombre: pnom,
+        es_desglose: Boolean(it.es_desglose),
+        cantidad: it.cantidad,
+        unidades_por_bulto: it.unidades_por_bulto,
+        importe_linea_raw: it.importe_linea_raw,
+        importe_prorrateado: impProrr,
+        costo_unitario_final: costoFinal,
+        tipo_costo: it.tipo_costo,
+        actualizo_catalogo: actFlag,
+      });
+    }
+
+    const detail: ReceptionDetail = {
+      id,
+      fecha_recepcion: payload.fecha_recepcion || fechaHoyArgentina(),
+      preventista,
+      es_sin_boleta: Boolean(payload.es_sin_boleta),
+      emisor_razon_social: payload.emisor_razon_social ?? null,
+      emisor_cuit: payload.emisor_cuit ?? null,
+      tipo_comprobante: payload.tipo_comprobante ?? (payload.es_sin_boleta ? "SIN BOLETA" : null),
+      numero_comprobante: payload.numero_comprobante ?? null,
+      condicion_pago: payload.condicion_pago ?? null,
+      subtotal_raw: prorr.sumaSubtotalesActivos,
+      impuestos_percepciones: Number((prorr.totalFinalEfectivo - prorr.sumaSubtotalesActivos).toFixed(2)),
+      total_final: prorr.totalFinalEfectivo,
+      observaciones: payload.observaciones ?? null,
+      usuario: "alan",
+      created_at: new Date().toISOString(),
+      cantidad_items: savedItems.length,
+      items: savedItems,
+    };
+    this.demoRecepciones.unshift(detail);
+
+    return {
+      status: 201,
+      data: {
+        recepcion: detail,
+        productos_creados: creados,
+        costos_actualizados: actualizados,
+        items_guardados: savedItems.length,
+        posible_duplicado: false,
+        mensaje: `Recepción #${id} guardada · ${actualizados} costo(s) actualizado(s) · ${creados} producto(s) creado(s).`,
+      },
+    };
+  }
+
+  async listarRecepciones(filtros?: {
+    preventista?: string;
+    busqueda?: string;
+    desde?: string;
+    hasta?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<ApiResponse<ReceptionListResponse>> {
+    await new Promise((r) => setTimeout(r, 20));
+    let lista = [...this.demoRecepciones];
+    if (filtros?.preventista && filtros.preventista !== "TODOS") {
+      const target = filtros.preventista.trim().toLowerCase();
+      lista = lista.filter((r) => r.preventista.trim().toLowerCase() === target);
+    }
+    if (filtros?.busqueda && filtros.busqueda.trim()) {
+      const q = filtros.busqueda.trim().toLowerCase();
+      lista = lista.filter(
+        (r) =>
+          r.preventista.toLowerCase().includes(q) ||
+          (r.numero_comprobante || "").toLowerCase().includes(q) ||
+          (r.observaciones || "").toLowerCase().includes(q)
+      );
+    }
+    return {
+      status: 200,
+      data: {
+        total: lista.length,
+        recepciones: lista.map(({ items: _items, ...summary }) => summary),
+      },
+    };
+  }
+
+  async obtenerRecepcionDetalle(id: number): Promise<ApiResponse<ReceptionDetail>> {
+    const found = this.demoRecepciones.find((r) => r.id === id);
+    if (!found) return { status: 404, error: `No se encontró la recepción #${id}.` };
+    return { status: 200, data: found };
+  }
+
+  async eliminarRecepcion(id: number): Promise<ApiResponse<ReceptionDeleteResponse>> {
+    const idx = this.demoRecepciones.findIndex((r) => r.id === id);
+    if (idx === -1) return { status: 404, error: `No se encontró la recepción #${id}.` };
+    this.demoRecepciones.splice(idx, 1);
+    return { status: 200, data: { status: "eliminada", id, mensaje: `Recepción #${id} eliminada.` } };
   }
 }
 
@@ -3000,6 +3243,140 @@ export class RealApiClient implements IApiClient {
         };
       }
       const data: HistoricalCompare = await resp.json();
+      return { status: 200, data };
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Error de red";
+      return { status: 0, error: `Error de conexión: ${message}` };
+    }
+  }
+
+  // Recepción de Mercadería (API Real)
+  async extraerRecepcion(payload: ReceptionExtractIn): Promise<ApiResponse<ReceptionExtractResponse>> {
+    try {
+      const resp = await this.fetchWithAuth(`${this.getCleanBaseUrl()}/api/receptions/extract`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify(payload),
+      });
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}));
+        return {
+          status: resp.status,
+          error: errData.detail || `Error HTTP ${resp.status} al analizar el comprobante.`,
+        };
+      }
+      const data: ReceptionExtractResponse = await resp.json();
+      return { status: 200, data };
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Error de red";
+      return { status: 0, error: `Error de conexión: ${message}` };
+    }
+  }
+
+  async guardarRecepcion(payload: ReceptionCreateInput): Promise<ApiResponse<ReceptionSaveResponse>> {
+    try {
+      const resp = await this.fetchWithAuth(`${this.getCleanBaseUrl()}/api/receptions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify(payload),
+      });
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}));
+        return {
+          status: resp.status,
+          error: errData.detail || `Error HTTP ${resp.status} al guardar la recepción.`,
+        };
+      }
+      const data: ReceptionSaveResponse = await resp.json();
+      return { status: resp.status, data };
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Error de red";
+      return { status: 0, error: `Error de conexión: ${message}` };
+    }
+  }
+
+  async listarRecepciones(filtros?: {
+    preventista?: string;
+    busqueda?: string;
+    desde?: string;
+    hasta?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<ApiResponse<ReceptionListResponse>> {
+    try {
+      const q = new URLSearchParams();
+      if (filtros?.preventista && filtros.preventista !== "TODOS") {
+        q.set("preventista", filtros.preventista);
+      }
+      if (filtros?.busqueda && filtros.busqueda.trim()) {
+        q.set("busqueda", filtros.busqueda.trim());
+      }
+      if (filtros?.desde) q.set("desde", filtros.desde);
+      if (filtros?.hasta) q.set("hasta", filtros.hasta);
+      if (filtros?.limit !== undefined) q.set("limit", String(filtros.limit));
+      if (filtros?.offset !== undefined) q.set("offset", String(filtros.offset));
+      const qs = q.toString() ? `?${q.toString()}` : "";
+
+      const resp = await this.fetchWithAuth(`${this.getCleanBaseUrl()}/api/receptions${qs}`, {
+        method: "GET",
+        headers: { Accept: "application/json" },
+      });
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}));
+        return {
+          status: resp.status,
+          error: errData.detail || `Error HTTP ${resp.status} al listar recepciones.`,
+        };
+      }
+      const data: ReceptionListResponse = await resp.json();
+      return { status: 200, data };
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Error de red";
+      return { status: 0, error: `Error de conexión: ${message}` };
+    }
+  }
+
+  async obtenerRecepcionDetalle(id: number): Promise<ApiResponse<ReceptionDetail>> {
+    try {
+      const resp = await this.fetchWithAuth(`${this.getCleanBaseUrl()}/api/receptions/${id}`, {
+        method: "GET",
+        headers: { Accept: "application/json" },
+      });
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}));
+        return {
+          status: resp.status,
+          error: errData.detail || `Error HTTP ${resp.status} al consultar recepción #${id}.`,
+        };
+      }
+      const data: ReceptionDetail = await resp.json();
+      return { status: 200, data };
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Error de red";
+      return { status: 0, error: `Error de conexión: ${message}` };
+    }
+  }
+
+  async eliminarRecepcion(id: number): Promise<ApiResponse<ReceptionDeleteResponse>> {
+    try {
+      const resp = await this.fetchWithAuth(`${this.getCleanBaseUrl()}/api/receptions/${id}`, {
+        method: "DELETE",
+        headers: { Accept: "application/json" },
+      });
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}));
+        return {
+          status: resp.status,
+          error: errData.detail || `Error HTTP ${resp.status} al eliminar recepción #${id}.`,
+        };
+      }
+      const data: ReceptionDeleteResponse = await resp.json();
       return { status: 200, data };
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "Error de red";

@@ -1107,5 +1107,186 @@ from api.schemas_historical import (
 )
 
 
+# ==============================================================================
+# MÓDULO RECEPCIÓN DE MERCADERÍA (MIGRACIÓN 018)
+# ==============================================================================
+
+
+class ReceptionExtractFileIn(BaseModel):
+    """Archivo individual enviado en memoria (imagen o PDF en base64)."""
+
+    mime_type: str = Field(..., min_length=1)
+    data_base64: str = Field(..., min_length=1)
+    filename: Optional[str] = None
+
+
+class ReceptionExtractIn(BaseModel):
+    """Payload multiparte para extracción multimodal con Gemini 2.5 Flash."""
+
+    files: List[ReceptionExtractFileIn] = Field(default_factory=list)
+
+
+class ReceptionDesgloseSugeridoOut(BaseModel):
+    producto_id: Optional[int] = None
+    producto_nombre: str = ""
+    multiplicador_cantidad: float = 1.0
+    unidades_por_bulto: float = 1.0
+    porcentaje_importe: float = 100.0
+    costo_actual: Optional[Union[int, float]] = None
+    costo_normal_actual: Optional[Union[int, float]] = None
+    costo_promo_actual: Optional[Union[int, float]] = None
+    precio_venta_actual: Optional[int] = None
+
+
+class ReceptionExtractedItemOut(BaseModel):
+    incluido: bool = True
+    codigo_proveedor: Optional[str] = None
+    descripcion: str
+    cantidad: float = 1.0
+    unidades_por_bulto: float = 1.0
+    importe_linea_raw: float = 0.0
+    importe_prorrateado: float = 0.0
+    costo_unitario_final: Union[int, float] = 0.0
+    es_informativo_cero: bool = False
+    producto_id: Optional[int] = None
+    producto_nombre: Optional[str] = None
+    vinculo_memorizado: bool = False
+    es_desglose: bool = False
+    desglose_sugerido: Optional[List[ReceptionDesgloseSugeridoOut]] = None
+    costo_actual: Optional[Union[int, float]] = None
+    costo_normal_actual: Optional[Union[int, float]] = None
+    costo_promo_actual: Optional[Union[int, float]] = None
+    precio_venta_actual: Optional[int] = None
+
+
+class ReceptionExtractOut(BaseModel):
+    fecha_recepcion: str
+    preventista_sugerido: str = ""
+    alias_criterio: Optional[str] = None
+    emisor_razon_social: Optional[str] = None
+    emisor_cuit: Optional[str] = None
+    tipo_comprobante: Optional[str] = None
+    numero_comprobante: Optional[str] = None
+    condicion_pago: Optional[str] = None
+    subtotal_items: float = 0.0
+    impuestos_percepciones: float = 0.0
+    total_final: float = 0.0
+    factor_prorrateo: float = 1.0
+    diferencia_prorrateo: float = 0.0
+    porcentaje_prorrateo: float = 0.0
+    diferencia_matematica: float = 0.0
+    posible_duplicado: bool = False
+    recepcion_duplicada_id: Optional[int] = None
+    observaciones_extraccion: Optional[str] = None
+    items: List[ReceptionExtractedItemOut] = Field(default_factory=list)
+
+
+class NuevoProductoInlineIn(BaseModel):
+    nombre: str = Field(..., min_length=1)
+    categoria: str = Field(default="Otros")
+    unidad: str = Field(default="Unidad")
+    precio_venta: int = Field(..., gt=0)
+    costo_normal_opcional: Optional[Union[int, float]] = None
+
+
+class ReceptionItemIn(BaseModel):
+    incluido: bool = True
+    codigo_proveedor: Optional[str] = None
+    descripcion_comprobante: str = Field(..., min_length=1)
+    producto_id: Optional[int] = None
+    producto_nombre: Optional[str] = None
+    crear_producto_nuevo: Optional[NuevoProductoInlineIn] = None
+    es_desglose: bool = False
+    grupo_desglose: Optional[str] = None
+    cantidad_linea_original: Optional[float] = None
+    cantidad: float = Field(default=1.0, gt=0)
+    unidades_por_bulto: float = Field(default=1.0, gt=0)
+    importe_linea_raw: float = Field(default=0.0, ge=0)
+    importe_prorrateado: Optional[float] = Field(default=None, ge=0)
+    costo_unitario_final: Optional[Union[int, float]] = Field(default=None, ge=0)
+    tipo_costo: str = Field(default="normal")
+    costo_normal_override: Optional[Union[int, float]] = None
+    precio_venta_nuevo: Optional[int] = None
+    actualizar_catalogo: bool = True
+    activar_como_actual: bool = True
+
+
+class ReceptionCreateIn(BaseModel):
+    fecha_recepcion: Optional[str] = None
+    preventista: str = Field(default="")
+    es_sin_boleta: bool = False
+    emisor_razon_social: Optional[str] = None
+    emisor_cuit: Optional[str] = None
+    tipo_comprobante: Optional[str] = None
+    numero_comprobante: Optional[str] = None
+    condicion_pago: Optional[str] = None
+    subtotal_raw: Optional[float] = None
+    impuestos_percepciones: Optional[float] = None
+    total_final: float = Field(default=0.0, ge=0)
+    observaciones: Optional[str] = None
+    items: List[ReceptionItemIn] = Field(default_factory=list)
+
+
+class ReceptionItemOut(BaseModel):
+    id: int
+    recepcion_id: int
+    codigo_proveedor: Optional[str] = None
+    descripcion_comprobante: str
+    producto_id: Optional[int] = None
+    producto_nombre: Optional[str] = None
+    es_desglose: bool = False
+    cantidad: float
+    unidades_por_bulto: float
+    importe_linea_raw: float
+    importe_prorrateado: float
+    costo_unitario_final: Union[int, float]
+    tipo_costo: str
+    actualizo_catalogo: bool = False
+
+
+class ReceptionSummaryOut(BaseModel):
+    id: int
+    fecha_recepcion: str
+    preventista: str
+    es_sin_boleta: bool = False
+    emisor_razon_social: Optional[str] = None
+    emisor_cuit: Optional[str] = None
+    tipo_comprobante: Optional[str] = None
+    numero_comprobante: Optional[str] = None
+    condicion_pago: Optional[str] = None
+    subtotal_raw: float
+    impuestos_percepciones: float
+    total_final: float
+    observaciones: Optional[str] = None
+    usuario: Optional[str] = None
+    created_at: Optional[str] = None
+    cantidad_items: int = 0
+
+
+class ReceptionOut(ReceptionSummaryOut):
+    items: List[ReceptionItemOut] = Field(default_factory=list)
+
+
+class ReceptionSaveOut(BaseModel):
+    recepcion: ReceptionOut
+    productos_creados: int = 0
+    costos_actualizados: int = 0
+    items_guardados: int = 0
+    posible_duplicado: bool = False
+    mensaje: str
+
+
+class ReceptionListOut(BaseModel):
+    total: int
+    recepciones: List[ReceptionSummaryOut] = Field(default_factory=list)
+
+
+class ReceptionDeleteOut(BaseModel):
+    status: str
+    id: int
+    mensaje: str
+
+
+
 
 

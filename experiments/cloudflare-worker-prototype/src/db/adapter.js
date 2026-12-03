@@ -1342,6 +1342,26 @@ export async function eliminarProductoInteligente(client, id, usuario) {
         args: [realId],
       });
     }
+    try {
+      const hasPpc = await client.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='producto_proveedor_codigos';"
+      );
+      if (hasPpc.rows.length > 0) {
+        deleteBatch.push({
+          sql: "DELETE FROM producto_proveedor_codigos WHERE producto_id = ?;",
+          args: [realId],
+        });
+      }
+      const hasRecItems = await client.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='compras_recepciones_items';"
+      );
+      if (hasRecItems.rows.length > 0) {
+        deleteBatch.push({
+          sql: "UPDATE compras_recepciones_items SET producto_id = NULL WHERE producto_id = ?;",
+          args: [realId],
+        });
+      }
+    } catch {}
     deleteBatch.push(
       {
         sql: "DELETE FROM productos_auditoria WHERE producto_id = ?;",
@@ -4722,8 +4742,89 @@ export async function inicializarEsquemaCompleto(client) {
       actor TEXT NOT NULL,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
-    );`
+    );`,
+    `CREATE TABLE IF NOT EXISTS proveedor_aliases (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      preventista_real TEXT NOT NULL,
+      cuit TEXT,
+      razon_social_patron TEXT,
+      palabras_clave TEXT,
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(preventista_real, cuit, razon_social_patron)
+    );`,
+    `CREATE TABLE IF NOT EXISTS producto_proveedor_codigos (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      preventista TEXT NOT NULL,
+      codigo_proveedor TEXT,
+      descripcion_normalizada TEXT NOT NULL,
+      producto_id INTEGER REFERENCES productos(id) ON DELETE CASCADE,
+      unidades_por_bulto REAL NOT NULL DEFAULT 1,
+      desglose_json TEXT,
+      updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );`,
+    `CREATE INDEX IF NOT EXISTS idx_ppc_lookup ON producto_proveedor_codigos(preventista, codigo_proveedor);`,
+    `CREATE TABLE IF NOT EXISTS compras_recepciones (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      fecha_recepcion TEXT NOT NULL,
+      preventista TEXT NOT NULL,
+      es_sin_boleta INTEGER NOT NULL DEFAULT 0,
+      emisor_razon_social TEXT,
+      emisor_cuit TEXT,
+      tipo_comprobante TEXT,
+      numero_comprobante TEXT,
+      condicion_pago TEXT,
+      subtotal_raw REAL NOT NULL DEFAULT 0,
+      impuestos_percepciones REAL NOT NULL DEFAULT 0,
+      total_final REAL NOT NULL DEFAULT 0,
+      observaciones TEXT,
+      usuario TEXT,
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );`,
+    `CREATE INDEX IF NOT EXISTS idx_recepciones_fecha ON compras_recepciones(fecha_recepcion DESC);`,
+    `CREATE INDEX IF NOT EXISTS idx_recepciones_dedup ON compras_recepciones(preventista, numero_comprobante);`,
+    `CREATE TABLE IF NOT EXISTS compras_recepciones_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      recepcion_id INTEGER NOT NULL REFERENCES compras_recepciones(id) ON DELETE CASCADE,
+      codigo_proveedor TEXT,
+      descripcion_comprobante TEXT NOT NULL,
+      producto_id INTEGER REFERENCES productos(id) ON DELETE SET NULL,
+      producto_nombre TEXT,
+      es_desglose INTEGER NOT NULL DEFAULT 0,
+      cantidad REAL NOT NULL DEFAULT 1,
+      unidades_por_bulto REAL NOT NULL DEFAULT 1,
+      importe_linea_raw REAL NOT NULL DEFAULT 0,
+      importe_prorrateado REAL NOT NULL DEFAULT 0,
+      costo_unitario_final REAL NOT NULL DEFAULT 0,
+      tipo_costo TEXT NOT NULL DEFAULT 'normal' CHECK(tipo_costo IN ('normal', 'promo')),
+      actualizo_catalogo INTEGER NOT NULL DEFAULT 0
+    );`,
+    `CREATE INDEX IF NOT EXISTS idx_recepciones_items_rec ON compras_recepciones_items(recepcion_id);`
   ], "write");
+
+  const aliasesSeed = [
+    ["Coca Cola", "30518408689", "SALTA REFRESCOS", "ARCACONTINENTAL,COCA-COLA"],
+    ["Lays", "33715465499", "DTS CABRERA", "CABRERA SRL,CHEETOS,DORITOS,LAYS"],
+    ["Vinería San Juan", "33712310729", "SAN JUAN SRL", "AV. ALTE. BROWN 894"],
+    ["Arcor", "30716165317", "2 G SRL", "DOS G DISTRIBUIDOR,TOKIN,MISKY"],
+    ["Manaos", "30717126064", "JR DISTRIBUIDORA", "MANAOS,PLACER"],
+    ["Norte", "30652910234", "ZACARIAS PEJINAKIS", "PEJINAKIS,PROMO ULEV"],
+    ["7 Colores", "33718110349", "RAMAR", "PRITTY,361,ASILO.RECESO"],
+    ["Talca", null, null, "SODA TALCA,SIFON SODA TALCA"],
+    ["Vinería Tonel", null, "VINERIA", "TONEL,VENTA DE BEBIDAS EN GRAL"],
+  ];
+  for (const [prev, cuit, rs, kw] of aliasesSeed) {
+    await client.execute({
+      sql: `INSERT OR IGNORE INTO proveedor_aliases (preventista_real, cuit, razon_social_patron, palabras_clave)
+            SELECT ?, ?, ?, ?
+            WHERE NOT EXISTS (
+              SELECT 1 FROM proveedor_aliases
+              WHERE preventista_real = ?
+                AND COALESCE(cuit, '') = COALESCE(?, '')
+                AND COALESCE(razon_social_patron, '') = COALESCE(?, '')
+            );`,
+      args: [prev, cuit, rs, kw, prev, cuit, rs],
+    });
+  }
 
   const nombresMigraciones = {
     1: "001_initial_schema",

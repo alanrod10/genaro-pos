@@ -1,0 +1,1576 @@
+/**
+ * Módulo de Recepción de Mercadería para Cloudflare Workers + Turso (libSQL).
+ * Paridad 100% con db/receptions.py y api/routers/receptions.py (Migración 018):
+ * - Lectura multimodal multiparte en memoria vía Gemini 2.5 Flash REST API (Structured Outputs).
+ * - Resolución de preventista por proveedor_aliases (CUIT -> razón social -> palabras clave).
+ * - Memoria por preventista de códigos/divisores/combos (producto_proveedor_codigos).
+ * - Prorrateo exacto al centavo excluyendo líneas informativas en $0.
+ * - Guardado atómico en un único client.batch(..., "write") + sincronización Mig 015/016/017.
+ */
+
+import {
+  obtenerProductoDetalle,
+  normalizarFechaIsoJujuy,
+} from "./adapter.js";
+
+export const PROVEEDOR_SIN_BOLETA = "Vendedor Ambulante";
+const MAX_FILES_PER_EXTRACT = 6;
+const MAX_FILE_SIZE_BYTES = 12 * 1024 * 1024;
+const ALLOWED_MIME_TYPES = new Set([
+  "image/jpeg",
+  "image/jpg",
+  "image/png",
+  "image/webp",
+  "image/heic",
+  "image/heif",
+  "application/pdf",
+]);
+
+const GEMINI_MODEL = "gemini-2.5-flash";
+const GEMINI_API_URL = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
+
+const GEMINI_RESPONSE_SCHEMA = {
+  type: "OBJECT",
+  properties: {
+    emisor_razon_social: { type: "STRING", nullable: true },
+    emisor_cuit: { type: "STRING", nullable: true },
+    tipo_comprobante: { type: "STRING", nullable: true },
+    numero_comprobante: { type: "STRING", nullable: true },
+    condicion_pago: { type: "STRING", nullable: true },
+    subtotal_items: { type: "NUMBER" },
+    impuestos_percepciones: { type: "NUMBER" },
+    total_final: { type: "NUMBER" },
+    observaciones_extraccion: { type: "STRING", nullable: true },
+    items: {
+      type: "ARRAY",
+      items: {
+        type: "OBJECT",
+        properties: {
+          codigo_proveedor: { type: "STRING", nullable: true },
+          descripcion: { type: "STRING" },
+          cantidad: { type: "NUMBER" },
+          importe_linea: { type: "NUMBER" },
+          es_informativo_cero: { type: "BOOLEAN" },
+        },
+        required: ["descripcion", "cantidad", "importe_linea", "es_informativo_cero"],
+      },
+    },
+  },
+  required: ["subtotal_items", "impuestos_percepciones", "total_final", "items"],
+};
+
+const GEMINI_EXTRACTION_PROMPT = `Sos un experto en lectura contable de facturas, remitos y presupuestos mayoristas de Argentina (kiosco/drugstore).
+Analizá todas las hojas/imágenes adjuntas en orden: pertenecen a UN MISMO comprobante de compra multiparte.
+
+REGLAS ESTRICTAS:
+1. Unificación multiparte: combiná cabecera, renglones de todas las hojas y pie con el total final. Si dos fotos se solapan parcialmente en el medio, NO dupliques renglones repetidos por solapamiento.
+2. Emisor: extraé emisor_razon_social y emisor_cuit del PROVEEDOR/EMISOR (arriba), NUNCA del comprador/cliente. emisor_cuit debe contener solo dígitos (11 dígitos sin guiones).
+3. Formatos numéricos mixtos de Argentina: distinguí separadores de miles vs decimales (ej. 3,916.990 = 3916.99; 4.502,59 = 4502.59; 48.918,07 = 48918.07). Devolvé números JSON estándar con punto decimal.
+4. Factura A (ej. 2 G SRL): los renglones muestran importes netos sin IVA (importe_linea) y el IVA figura al pie en impuestos_percepciones, sumando a total_final.
+5. Factura B / Remitos con percepciones (ej. Salta Refrescos S.A.): los renglones traen su subtotal (importe_linea) y las percepciones DGR/IIBB figuran al pie en impuestos_percepciones, sumando a total_final.
+6. Líneas informativas en $0 (ej. PEDIDO AC DIGITAL): incluilas con importe_linea: 0 y es_informativo_cero: true. Para ítems reales con importe > 0, es_informativo_cero: false.
+7. cantidad: cantidad facturada del renglón (bultos, packs o unidades según figure en la boleta; default 1 si no está clara).
+8. total_final: el importe TOTAL FINAL REAL a pagar del pie del comprobante.
+Devolvé exclusivamente el JSON conforme al esquema.`;
+
+function round2(n) {
+  const num = Number(n || 0);
+  if (!Number.isFinite(num)) return 0;
+  return Number(num.toFixed(2));
+}
+
+function normalizarMontoOpt(val) {
+  if (val === null || val === undefined) return null;
+  if (typeof val === "string" && !val.trim()) return null;
+  const num = Number(val);
+  if (!Number.isFinite(num)) return null;
+  return round2(num);
+}
+
+function validarParCostosRec(costoNormalRaw, costoPromoRaw) {
+  const cnNum = Number(costoNormalRaw);
+  if (
+    costoNormalRaw === null ||
+    costoNormalRaw === undefined ||
+    (typeof costoNormalRaw === "string" && !costoNormalRaw.trim()) ||
+    !Number.isFinite(cnNum) ||
+    cnNum < 0
+  ) {
+    throw new Error("INVALID_INPUT: El costo normal debe ser un número mayor o igual a cero.");
+  }
+  const costoNormal = round2(cnNum);
+
+  let costoPromo = null;
+  const promoPresent =
+    costoPromoRaw !== null &&
+    costoPromoRaw !== undefined &&
+    !(typeof costoPromoRaw === "string" && !costoPromoRaw.trim());
+
+  if (promoPresent) {
+    const cpNum = Number(costoPromoRaw);
+    if (!Number.isFinite(cpNum)) {
+      throw new Error("INVALID_INPUT: El costo con descuento (promo) debe ser un número válido.");
+    }
+    const cpRounded = round2(cpNum);
+    if (costoNormal <= 0) {
+      throw new Error("INVALID_INPUT: Para cargar un costo con descuento (promo), el costo normal debe ser mayor a cero.");
+    }
+    if (cpRounded <= 0) {
+      throw new Error("INVALID_INPUT: El costo con descuento (promo) debe ser mayor a cero.");
+    }
+    if (cpRounded >= costoNormal) {
+      throw new Error("INVALID_INPUT: El costo con descuento (promo) debe ser estrictamente menor al costo normal.");
+    }
+    costoPromo = cpRounded;
+  }
+
+  return {
+    costoNormal,
+    costoPromo,
+    costo: costoPromo !== null ? costoPromo : costoNormal,
+  };
+}
+
+function huboCambioCostosRec(cnAnt, cpAnt, cAnt, cnNuev, cpNuev, cNuev) {
+  if (Math.abs(Number(cnAnt || 0) - Number(cnNuev || 0)) > 1e-6) return true;
+  if (Math.abs(Number(cAnt || 0) - Number(cNuev || 0)) > 1e-6) return true;
+  const antNull = cpAnt === null || cpAnt === undefined;
+  const nuevNull = cpNuev === null || cpNuev === undefined;
+  if (antNull !== nuevNull) return true;
+  if (!antNull && !nuevNull && Math.abs(Number(cpAnt) - Number(cpNuev)) > 1e-6) return true;
+  return false;
+}
+
+export function normalizarCuitWorker(cuit) {
+  if (!cuit) return null;
+  const digits = String(cuit).replace(/\D/g, "");
+  return digits ? digits : null;
+}
+
+export function normalizarDescripcionWorker(desc) {
+  return String(desc || "").trim().replace(/\s+/g, " ").toUpperCase();
+}
+
+function sinAcentosUpper(texto) {
+  if (!texto) return "";
+  return String(texto)
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toUpperCase();
+}
+
+function limpiarCodigoProveedor(codigo) {
+  if (codigo === null || codigo === undefined) return null;
+  const s = String(codigo).trim();
+  return s ? s : null;
+}
+
+export function normalizarFechaRecepcionWorker(valor) {
+  if (valor === null || valor === undefined || !String(valor).trim()) {
+    return normalizarFechaIsoJujuy(null);
+  }
+  const s = String(valor).trim().split(" ")[0];
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+    const [y, m, d] = s.split("-").map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    if (dt.getUTCFullYear() === y && dt.getUTCMonth() + 1 === m && dt.getUTCDate() === d) {
+      return s;
+    }
+    throw new Error(`INVALID_INPUT: Fecha de recepción inválida: '${valor}'.`);
+  }
+  const mAr = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  if (mAr) {
+    const d = Number(mAr[1]);
+    const m = Number(mAr[2]);
+    const y = Number(mAr[3]);
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    if (dt.getUTCFullYear() === y && dt.getUTCMonth() + 1 === m && dt.getUTCDate() === d) {
+      const pad = (n) => String(n).padStart(2, "0");
+      return `${y}-${pad(m)}-${pad(d)}`;
+    }
+    throw new Error(`INVALID_INPUT: Fecha de recepción inválida: '${valor}'.`);
+  }
+  throw new Error(`INVALID_INPUT: Formato de fecha_recepcion inválido: '${valor}'. Use YYYY-MM-DD.`);
+}
+
+export function calcularProrrateoItemsWorker(items, totalFinal = null) {
+  const preparados = [];
+  const activosIndices = [];
+
+  for (let idx = 0; idx < items.length; idx++) {
+    const raw = items[idx];
+    const it = { ...raw };
+    const impIn = raw.importe_linea_raw !== undefined && raw.importe_linea_raw !== null
+      ? raw.importe_linea_raw
+      : (raw.importe_linea ?? 0);
+    let impVal = round2(impIn);
+    if (impVal < 0) impVal = 0;
+
+    const esInfoCero = Boolean(raw.es_informativo_cero) || impVal <= 0;
+    const incluido = raw.incluido !== undefined && raw.incluido !== null ? Boolean(raw.incluido) : !esInfoCero;
+    let cant = Number(raw.cantidad || 1);
+    if (!Number.isFinite(cant) || cant <= 0) cant = 1;
+    let bulto = Number(raw.unidades_por_bulto || 1);
+    if (!Number.isFinite(bulto) || bulto <= 0) bulto = 1;
+
+    it.importe_linea_raw = impVal;
+    it.es_informativo_cero = Boolean(raw.es_informativo_cero);
+    it.incluido = incluido;
+    it.cantidad = cant;
+    it.unidades_por_bulto = bulto;
+    it.importe_prorrateado = 0;
+    it.costo_unitario_final = 0;
+
+    preparados.push(it);
+    if (incluido && impVal > 0) {
+      activosIndices.push(idx);
+    }
+  }
+
+  const rawCentsMap = new Map();
+  let sumRawCents = 0;
+  for (const idx of activosIndices) {
+    const rc = Math.round(preparados[idx].importe_linea_raw * 100);
+    rawCentsMap.set(idx, rc);
+    sumRawCents += rc;
+  }
+  const sumaSubtotalesActivos = round2(sumRawCents / 100);
+  const totalFinalEfectivo =
+    totalFinal !== null && totalFinal !== undefined && Number(totalFinal) > 0
+      ? round2(Number(totalFinal))
+      : sumaSubtotalesActivos;
+  const totalCents = Math.round(totalFinalEfectivo * 100);
+
+  let factorProrrateo = 1;
+  let diferenciaProrrateo = 0;
+  let porcentajeProrrateo = 0;
+
+  if (activosIndices.length > 0 && sumRawCents > 0 && totalCents > 0) {
+    const proCentsMap = new Map();
+    let sumProCents = 0;
+    for (const idx of activosIndices) {
+      const pc = Math.round((totalCents * rawCentsMap.get(idx)) / sumRawCents);
+      proCentsMap.set(idx, pc);
+      sumProCents += pc;
+    }
+
+    const diffCents = totalCents - sumProCents;
+    if (diffCents !== 0) {
+      let maxIdx = activosIndices[0];
+      let maxVal = rawCentsMap.get(maxIdx);
+      for (const idx of activosIndices) {
+        const val = rawCentsMap.get(idx);
+        if (val > maxVal) {
+          maxVal = val;
+          maxIdx = idx;
+        }
+      }
+      proCentsMap.set(maxIdx, proCentsMap.get(maxIdx) + diffCents);
+    }
+
+    for (const idx of activosIndices) {
+      const impProrr = round2(proCentsMap.get(idx) / 100);
+      const divisor = preparados[idx].cantidad * preparados[idx].unidades_por_bulto;
+      const costoUnit = divisor > 0 ? round2(impProrr / divisor) : 0;
+      preparados[idx].importe_prorrateado = impProrr;
+      preparados[idx].costo_unitario_final = costoUnit;
+    }
+
+    factorProrrateo = Number((totalFinalEfectivo / sumaSubtotalesActivos).toFixed(6));
+    diferenciaProrrateo = round2(totalFinalEfectivo - sumaSubtotalesActivos);
+    porcentajeProrrateo = round2((diferenciaProrrateo / sumaSubtotalesActivos) * 100);
+  }
+
+  return {
+    items: preparados,
+    suma_subtotales_activos: sumaSubtotalesActivos,
+    total_final_efectivo: totalFinalEfectivo,
+    factor_prorrateo: factorProrrateo,
+    diferencia_prorrateo: diferenciaProrrateo,
+    porcentaje_prorrateo: porcentajeProrrateo,
+  };
+}
+
+function validarArchivosExtraccionWorker(files) {
+  if (!Array.isArray(files) || files.length === 0) {
+    throw new Error("INVALID_INPUT: Debe adjuntar al menos 1 archivo (imagen o PDF) para analizar.");
+  }
+  if (files.length > MAX_FILES_PER_EXTRACT) {
+    throw new Error(
+      `INVALID_INPUT: Se permiten como máximo ${MAX_FILES_PER_EXTRACT} páginas/archivos por extracción.`
+    );
+  }
+
+  const limpios = [];
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i] || {};
+    let mime = String(f.mime_type || "").trim().toLowerCase();
+    let b64 = String(f.data_base64 || "").trim();
+
+    if (b64.startsWith("data:") && b64.includes(",")) {
+      const commaIdx = b64.indexOf(",");
+      const header = b64.slice(0, commaIdx);
+      const payload = b64.slice(commaIdx + 1).trim();
+      if (!mime) {
+        const m = header.match(/^data:([^;]+);base64$/i);
+        if (m) mime = m[1].trim().toLowerCase();
+      }
+      b64 = payload;
+    }
+
+    if (mime === "image/jpg") mime = "image/jpeg";
+    if (!ALLOWED_MIME_TYPES.has(mime)) {
+      throw new Error(
+        `INVALID_INPUT: Archivo #${i + 1}: tipo MIME no soportado ('${mime}'). Use JPG, PNG, WEBP o PDF.`
+      );
+    }
+    if (!b64) {
+      throw new Error(`INVALID_INPUT: Archivo #${i + 1}: contenido base64 vacío.`);
+    }
+    // Validación básica de base64 y tamaño en memoria
+    const cleanB64 = b64.replace(/\s+/g, "");
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(cleanB64) || cleanB64.length % 4 !== 0) {
+      throw new Error(`INVALID_INPUT: Archivo #${i + 1}: contenido base64 inválido.`);
+    }
+    const approxBytes = Math.floor((cleanB64.length * 3) / 4);
+    if (approxBytes === 0) {
+      throw new Error(`INVALID_INPUT: Archivo #${i + 1}: archivo vacío.`);
+    }
+    if (approxBytes > MAX_FILE_SIZE_BYTES) {
+      throw new Error(`INVALID_INPUT: Archivo #${i + 1}: supera el límite máximo permitido de 12 MB.`);
+    }
+
+    limpios.push({ mime_type: mime, data_base64: cleanB64 });
+  }
+  return limpios;
+}
+
+export async function llamarGeminiExtraccionWorker(files, apiKey, fetchFn = globalThis.fetch) {
+  const parts = files.map((f) => ({
+    inlineData: {
+      mimeType: f.mime_type,
+      data: f.data_base64,
+    },
+  }));
+  parts.push({ text: GEMINI_EXTRACTION_PROMPT });
+
+  const body = {
+    contents: [{ role: "user", parts }],
+    generationConfig: {
+      temperature: 0.1,
+      responseMimeType: "application/json",
+      responseSchema: GEMINI_RESPONSE_SCHEMA,
+    },
+  };
+
+  let resp;
+  try {
+    resp = await fetchFn(GEMINI_API_URL, {
+      method: "POST",
+      headers: {
+        "x-goog-api-key": apiKey,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
+    });
+  } catch (err) {
+    throw new Error(`GEMINI_UPSTREAM_ERROR: Error de red al invocar Gemini API: ${err?.message || err}`);
+  }
+
+  if (!resp.ok) {
+    throw new Error(
+      `GEMINI_UPSTREAM_ERROR: Gemini API devolvió error HTTP ${resp.status}. Verificá la configuración de GEMINI_API_KEY.`
+    );
+  }
+
+  let data;
+  try {
+    data = await resp.json();
+  } catch {
+    throw new Error("GEMINI_UPSTREAM_ERROR: Respuesta no JSON desde Gemini API.");
+  }
+
+  const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+  if (!rawText) {
+    throw new Error("GEMINI_UPSTREAM_ERROR: Respuesta inesperada de Gemini API sin contenido estructurado.");
+  }
+
+  let cleaned = String(rawText).trim();
+  if (cleaned.startsWith("```")) {
+    cleaned = cleaned.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch {
+    throw new Error("GEMINI_UPSTREAM_ERROR: Gemini devolvió un JSON inválido.");
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("GEMINI_UPSTREAM_ERROR: El resultado estructurado de Gemini debe ser un objeto JSON.");
+  }
+  return parsed;
+}
+
+async function verificarTablasRecepcionWorker(client) {
+  const rs = await client.execute({
+    sql: `SELECT name FROM sqlite_master WHERE type='table' AND name IN ('proveedor_aliases', 'producto_proveedor_codigos', 'compras_recepciones', 'compras_recepciones_items');`,
+    args: [],
+  });
+  const set = new Set(rs.rows.map((r) => String(r.name)));
+  const faltantes = [
+    "proveedor_aliases",
+    "producto_proveedor_codigos",
+    "compras_recepciones",
+    "compras_recepciones_items",
+  ].filter((t) => !set.has(t));
+  if (faltantes.length > 0) {
+    throw new Error(
+      `SCHEMA_NOT_READY: Faltan tablas de Recepción de Mercadería (${faltantes.join(", ")}). Aplique migración 018.`
+    );
+  }
+}
+
+async function resolverPreventistaAliasWorker(client, emisorCuit, emisorRs, obsExt, items) {
+  const cuitLimpio = normalizarCuitWorker(emisorCuit);
+  const rsNorm = sinAcentosUpper(emisorRs);
+  const rs = await client.execute(
+    "SELECT preventista_real, cuit, razon_social_patron, palabras_clave FROM proveedor_aliases ORDER BY id ASC;"
+  );
+  const aliases = rs.rows;
+
+  if (cuitLimpio) {
+    for (const row of aliases) {
+      const aCuit = normalizarCuitWorker(row.cuit);
+      if (aCuit && aCuit === cuitLimpio) {
+        return { preventista: String(row.preventista_real).trim(), criterio: "cuit" };
+      }
+    }
+  }
+
+  if (rsNorm) {
+    for (const row of aliases) {
+      const patron = sinAcentosUpper(row.razon_social_patron);
+      if (patron && rsNorm.includes(patron)) {
+        return { preventista: String(row.preventista_real).trim(), criterio: "razon_social" };
+      }
+    }
+  }
+
+  const partes = [rsNorm, sinAcentosUpper(obsExt)];
+  for (const it of items) {
+    partes.push(sinAcentosUpper(it?.codigo_proveedor));
+    partes.push(sinAcentosUpper(it?.descripcion));
+  }
+  const textoCompleto = partes.filter(Boolean).join(" ");
+
+  if (textoCompleto) {
+    for (const row of aliases) {
+      const rawKw = String(row.palabras_clave || "").trim();
+      if (!rawKw) continue;
+      for (const kw of rawKw.split(",")) {
+        const kwNorm = sinAcentosUpper(kw);
+        if (kwNorm && textoCompleto.includes(kwNorm)) {
+          return { preventista: String(row.preventista_real).trim(), criterio: "palabras_clave" };
+        }
+      }
+    }
+  }
+
+  return { preventista: String(emisorRs || "").trim(), criterio: null };
+}
+
+async function verificarDuplicadoWorker(client, preventista, numeroComprobante) {
+  const prev = String(preventista || "").trim();
+  const num = String(numeroComprobante || "").trim();
+  if (!prev || !num) return { posible_duplicado: false, recepcion_duplicada_id: null };
+
+  const rs = await client.execute({
+    sql: `SELECT id FROM compras_recepciones
+          WHERE LOWER(TRIM(preventista)) = LOWER(TRIM(?))
+            AND LOWER(TRIM(COALESCE(numero_comprobante, ''))) = LOWER(TRIM(?))
+          ORDER BY id DESC LIMIT 1;`,
+    args: [prev, num],
+  });
+  if (rs.rows.length > 0) {
+    return { posible_duplicado: true, recepcion_duplicada_id: Number(rs.rows[0].id) };
+  }
+  return { posible_duplicado: false, recepcion_duplicada_id: null };
+}
+
+async function cargarMemoriaCodigosWorker(client, preventista) {
+  const porCodigo = new Map();
+  const porCodigoSinCeros = new Map();
+  const porDesc = new Map();
+  if (!preventista || !preventista.trim()) {
+    return { porCodigo, porCodigoSinCeros, porDesc };
+  }
+
+  const rs = await client.execute({
+    sql: `SELECT id, codigo_proveedor, descripcion_normalizada, producto_id, unidades_por_bulto, desglose_json
+          FROM producto_proveedor_codigos
+          WHERE LOWER(TRIM(preventista)) = LOWER(TRIM(?))
+          ORDER BY updated_at DESC, id DESC;`,
+    args: [preventista.trim()],
+  });
+
+  for (const row of rs.rows) {
+    const entry = {
+      id: Number(row.id),
+      codigo_proveedor: limpiarCodigoProveedor(row.codigo_proveedor),
+      descripcion_normalizada: normalizarDescripcionWorker(row.descripcion_normalizada),
+      producto_id: row.producto_id !== null && row.producto_id !== undefined ? Number(row.producto_id) : null,
+      unidades_por_bulto: Number(row.unidades_por_bulto || 1),
+      desglose_json: row.desglose_json && String(row.desglose_json).trim() ? String(row.desglose_json) : null,
+    };
+    if (entry.codigo_proveedor) {
+      const cLow = entry.codigo_proveedor.toLowerCase();
+      if (!porCodigo.has(cLow)) porCodigo.set(cLow, entry);
+      const cNoZeros = cLow.replace(/^0+/, "");
+      if (cNoZeros && !porCodigoSinCeros.has(cNoZeros)) porCodigoSinCeros.set(cNoZeros, entry);
+    }
+    if (entry.descripcion_normalizada && !porDesc.has(entry.descripcion_normalizada)) {
+      porDesc.set(entry.descripcion_normalizada, entry);
+    }
+  }
+  return { porCodigo, porCodigoSinCeros, porDesc };
+}
+
+export async function extraerComprobanteRecepcionWorker(client, body, env) {
+  const archivosLimpios = validarArchivosExtraccionWorker(body?.files);
+
+  const apiKey = String(env?.GEMINI_API_KEY || "").trim();
+  if (!apiKey) {
+    throw new Error(
+      "GEMINI_NOT_CONFIGURED: GEMINI_API_KEY no configurada en el servidor. Configurala con 'wrangler secret put GEMINI_API_KEY --env live', o utilizá Carga Manual (Sin boleta)."
+    );
+  }
+
+  await verificarTablasRecepcionWorker(client);
+  const fetchImpl = typeof env?.GEMINI_FETCH === "function" ? env.GEMINI_FETCH : globalThis.fetch;
+  const extraido = await llamarGeminiExtraccionWorker(archivosLimpios, apiKey, fetchImpl);
+
+  const emisorRs = extraido.emisor_razon_social ? String(extraido.emisor_razon_social).trim() : null;
+  const emisorCuit = normalizarCuitWorker(extraido.emisor_cuit);
+  const tipoComp = extraido.tipo_comprobante ? String(extraido.tipo_comprobante).trim() : null;
+  const numComp = extraido.numero_comprobante ? String(extraido.numero_comprobante).trim() : null;
+  const condPago = extraido.condicion_pago ? String(extraido.condicion_pago).trim() : null;
+  const obsExt = extraido.observaciones_extraccion ? String(extraido.observaciones_extraccion).trim() : null;
+  const rawItems = Array.isArray(extraido.items) ? extraido.items : [];
+
+  const { preventista: preventistaSugerido, criterio: aliasCriterio } =
+    await resolverPreventistaAliasWorker(client, emisorCuit, emisorRs, obsExt, rawItems);
+  const { posible_duplicado, recepcion_duplicada_id } = await verificarDuplicadoWorker(
+    client,
+    preventistaSugerido,
+    numComp
+  );
+
+  const { porCodigo, porCodigoSinCeros, porDesc } = await cargarMemoriaCodigosWorker(
+    client,
+    preventistaSugerido
+  );
+
+  const cacheProds = new Map();
+  const getProdSnap = async (pid) => {
+    if (pid === null || pid === undefined) return null;
+    const n = Number(pid);
+    if (cacheProds.has(n)) return cacheProds.get(n);
+    const p = await obtenerProductoDetalle(client, n);
+    const snap = p
+      ? {
+          producto_id: Number(p.id_producto),
+          producto_nombre: p.nombre,
+          costo_actual: p.costo,
+          costo_normal_actual: p.costo_normal ?? p.costo,
+          costo_promo_actual: p.costo_promo ?? null,
+          precio_venta_actual: p.precio_venta,
+        }
+      : null;
+    cacheProds.set(n, snap);
+    return snap;
+  };
+
+  const itemsEnriquecidos = [];
+  for (const rawIt of rawItems) {
+    const cod = limpiarCodigoProveedor(rawIt?.codigo_proveedor);
+    const desc = String(rawIt?.descripcion || "").trim() || "Ítem sin descripción";
+    const descNorm = normalizarDescripcionWorker(desc);
+    let cant = Number(rawIt?.cantidad || 1);
+    if (!Number.isFinite(cant) || cant <= 0) cant = 1;
+    const impLinea = round2(rawIt?.importe_linea || 0);
+    const esCero = Boolean(rawIt?.es_informativo_cero) || impLinea <= 0;
+
+    let mem = null;
+    if (cod) {
+      const cLow = cod.toLowerCase();
+      mem = porCodigo.get(cLow) || porCodigoSinCeros.get(cLow.replace(/^0+/, "")) || null;
+    }
+    if (!mem && descNorm) {
+      mem = porDesc.get(descNorm) || null;
+    }
+
+    let producto_id = null;
+    let producto_nombre = null;
+    let unidades_por_bulto = 1;
+    let vinculo_memorizado = false;
+    let es_desglose = false;
+    let desglose_sugerido = null;
+    let costo_actual = null;
+    let costo_normal_actual = null;
+    let costo_promo_actual = null;
+    let precio_venta_actual = null;
+
+    if (mem) {
+      if (mem.desglose_json) {
+        try {
+          const parsedDesg = JSON.parse(mem.desglose_json);
+          if (Array.isArray(parsedDesg) && parsedDesg.length > 0) {
+            const hidratado = [];
+            for (const sub of parsedDesg) {
+              const snap = sub?.producto_id != null ? await getProdSnap(sub.producto_id) : null;
+              hidratado.push({
+                producto_id: snap ? snap.producto_id : null,
+                producto_nombre: snap ? snap.producto_nombre : String(sub?.producto_nombre || ""),
+                multiplicador_cantidad: Number(sub?.multiplicador_cantidad || 1),
+                unidades_por_bulto: Number(sub?.unidades_por_bulto || 1),
+                porcentaje_importe: Number(sub?.porcentaje_importe || 100 / parsedDesg.length),
+                costo_actual: snap ? snap.costo_actual : null,
+                costo_normal_actual: snap ? snap.costo_normal_actual : null,
+                costo_promo_actual: snap ? snap.costo_promo_actual : null,
+                precio_venta_actual: snap ? snap.precio_venta_actual : null,
+              });
+            }
+            desglose_sugerido = hidratado;
+            es_desglose = true;
+            vinculo_memorizado = true;
+            if (hidratado.length === 1 && hidratado[0].producto_id !== null) {
+              producto_id = hidratado[0].producto_id;
+              producto_nombre = hidratado[0].producto_nombre;
+              unidades_por_bulto = hidratado[0].unidades_por_bulto;
+              costo_actual = hidratado[0].costo_actual;
+              costo_normal_actual = hidratado[0].costo_normal_actual;
+              costo_promo_actual = hidratado[0].costo_promo_actual;
+              precio_venta_actual = hidratado[0].precio_venta_actual;
+            }
+          }
+        } catch {
+          desglose_sugerido = null;
+        }
+      }
+
+      if (!vinculo_memorizado && mem.producto_id !== null) {
+        const snap = await getProdSnap(mem.producto_id);
+        if (snap) {
+          producto_id = snap.producto_id;
+          producto_nombre = snap.producto_nombre;
+          unidades_por_bulto = Number(mem.unidades_por_bulto || 1);
+          costo_actual = snap.costo_actual;
+          costo_normal_actual = snap.costo_normal_actual;
+          costo_promo_actual = snap.costo_promo_actual;
+          precio_venta_actual = snap.precio_venta_actual;
+          vinculo_memorizado = true;
+        }
+      }
+    }
+
+    itemsEnriquecidos.push({
+      incluido: !esCero,
+      codigo_proveedor: cod,
+      descripcion: desc,
+      cantidad: cant,
+      unidades_por_bulto,
+      importe_linea_raw: impLinea,
+      es_informativo_cero: esCero,
+      producto_id,
+      producto_nombre,
+      vinculo_memorizado,
+      es_desglose,
+      desglose_sugerido,
+      costo_actual,
+      costo_normal_actual,
+      costo_promo_actual,
+      precio_venta_actual,
+    });
+  }
+
+  const impuestosPercep = round2(extraido.impuestos_percepciones || 0);
+  const totalFinalRaw = round2(extraido.total_final || 0);
+  const prorr = calcularProrrateoItemsWorker(itemsEnriquecidos, totalFinalRaw);
+  const sumaActivos = prorr.suma_subtotales_activos;
+  const totalEfectivo = prorr.total_final_efectivo;
+  const difMatematica = round2(totalEfectivo - round2(sumaActivos + impuestosPercep));
+
+  return {
+    fecha_recepcion: normalizarFechaIsoJujuy(null),
+    preventista_sugerido: preventistaSugerido,
+    alias_criterio: aliasCriterio,
+    emisor_razon_social: emisorRs,
+    emisor_cuit: emisorCuit,
+    tipo_comprobante: tipoComp,
+    numero_comprobante: numComp,
+    condicion_pago: condPago,
+    subtotal_items: sumaActivos,
+    impuestos_percepciones: impuestosPercep,
+    total_final: totalEfectivo,
+    factor_prorrateo: prorr.factor_prorrateo,
+    diferencia_prorrateo: prorr.diferencia_prorrateo,
+    porcentaje_prorrateo: prorr.porcentaje_prorrateo,
+    diferencia_matematica: difMatematica,
+    posible_duplicado,
+    recepcion_duplicada_id,
+    observaciones_extraccion: obsExt,
+    items: prorr.items,
+  };
+}
+
+export async function guardarRecepcionWorker(client, body, usuario = "sistema") {
+  await verificarTablasRecepcionWorker(client);
+
+  const esSinBoleta = Boolean(body?.es_sin_boleta);
+  const preventista = esSinBoleta
+    ? PROVEEDOR_SIN_BOLETA
+    : String(body?.preventista || "").trim();
+  if (!preventista) {
+    throw new Error("INVALID_INPUT: El campo 'preventista' es obligatorio.");
+  }
+
+  const fechaRecepcion = normalizarFechaRecepcionWorker(body?.fecha_recepcion);
+  const emisorRs = body?.emisor_razon_social ? String(body.emisor_razon_social).trim() : null;
+  const emisorCuit = normalizarCuitWorker(body?.emisor_cuit);
+  const tipoComp = body?.tipo_comprobante
+    ? String(body.tipo_comprobante).trim()
+    : (esSinBoleta ? "SIN BOLETA" : null);
+  const numComp = body?.numero_comprobante ? String(body.numero_comprobante).trim() : null;
+  const condPago = body?.condicion_pago ? String(body.condicion_pago).trim() : null;
+  const observaciones = body?.observaciones ? String(body.observaciones).trim() : null;
+
+  const rawItems = Array.isArray(body?.items) ? body.items : [];
+  const itemsActivosRaw = rawItems.filter((it) => it?.incluido !== false);
+  if (itemsActivosRaw.length === 0) {
+    throw new Error("INVALID_INPUT: La recepción debe incluir al menos un ítem activo.");
+  }
+
+  const totalFinalNum = body?.total_final !== undefined && body?.total_final !== null
+    ? round2(Number(body.total_final))
+    : 0;
+  if (!Number.isFinite(totalFinalNum) || totalFinalNum < 0) {
+    throw new Error("INVALID_INPUT: El total final no puede ser negativo.");
+  }
+
+  const todosTienenProrr = itemsActivosRaw.every(
+    (it) => it?.importe_prorrateado !== undefined && it?.importe_prorrateado !== null && Number(it.importe_prorrateado) >= 0
+  );
+  const sumaProrrIn = todosTienenProrr
+    ? round2(itemsActivosRaw.reduce((acc, it) => acc + Number(it.importe_prorrateado || 0), 0))
+    : 0;
+
+  let itemsCalc;
+  let subtotalRawFinal;
+  let totalFinalEfectivo;
+
+  if (todosTienenProrr && totalFinalNum > 0 && Math.abs(sumaProrrIn - totalFinalNum) <= 0.02) {
+    itemsCalc = itemsActivosRaw.map((it) => {
+      const cant = Number(it.cantidad || 0);
+      const bulto = Number(it.unidades_por_bulto || 1);
+      if (!Number.isFinite(cant) || cant <= 0 || !Number.isFinite(bulto) || bulto <= 0) {
+        throw new Error("INVALID_INPUT: Cantidad y unidades por bulto deben ser mayores a cero.");
+      }
+      const impRaw = round2(it.importe_linea_raw ?? it.importe_prorrateado ?? 0);
+      const impProrr = round2(it.importe_prorrateado);
+      return {
+        ...it,
+        cantidad: cant,
+        unidades_por_bulto: bulto,
+        importe_linea_raw: impRaw,
+        importe_prorrateado: impProrr,
+      };
+    });
+    const diffC =
+      Math.round(totalFinalNum * 100) -
+      itemsCalc.reduce((acc, it) => acc + Math.round(it.importe_prorrateado * 100), 0);
+    if (diffC !== 0 && itemsCalc.length > 0) {
+      let maxIdx = 0;
+      for (let i = 1; i < itemsCalc.length; i++) {
+        if (itemsCalc[i].importe_prorrateado > itemsCalc[maxIdx].importe_prorrateado) maxIdx = i;
+      }
+      itemsCalc[maxIdx].importe_prorrateado = round2(itemsCalc[maxIdx].importe_prorrateado + diffC / 100);
+    }
+    for (const it of itemsCalc) {
+      it.costo_unitario_final = round2(it.importe_prorrateado / (it.cantidad * it.unidades_por_bulto));
+    }
+    subtotalRawFinal = round2(itemsCalc.reduce((acc, it) => acc + it.importe_linea_raw, 0));
+    totalFinalEfectivo = totalFinalNum;
+  } else {
+    for (const it of itemsActivosRaw) {
+      const cant = Number(it?.cantidad || 0);
+      const bulto = Number(it?.unidades_por_bulto || 1);
+      if (!Number.isFinite(cant) || cant <= 0 || !Number.isFinite(bulto) || bulto <= 0) {
+        throw new Error("INVALID_INPUT: Cantidad y unidades por bulto deben ser mayores a cero.");
+      }
+    }
+    const prorr = calcularProrrateoItemsWorker(itemsActivosRaw, totalFinalNum > 0 ? totalFinalNum : null);
+    itemsCalc = prorr.items;
+    subtotalRawFinal = prorr.suma_subtotales_activos;
+    totalFinalEfectivo = prorr.total_final_efectivo;
+  }
+
+  const impuestosPercep =
+    body?.impuestos_percepciones !== undefined && body?.impuestos_percepciones !== null
+      ? round2(body.impuestos_percepciones)
+      : round2(totalFinalEfectivo - subtotalRawFinal);
+
+  const { posible_duplicado } = await verificarDuplicadoWorker(client, preventista, numComp);
+
+  // PRE-LECTURA Y PRE-VALIDACIÓN COMPLETA ANTES DE ARMAR EL BATCH ATÓMICO
+  const nowUtc = new Date().toISOString();
+  const nombresNuevosVistos = new Set();
+  const prodsExistentesMap = new Map();
+
+  for (let i = 0; i < itemsCalc.length; i++) {
+    const it = itemsCalc[i];
+    const desc = String(it.descripcion_comprobante || it.descripcion || "").trim();
+    if (!desc) {
+      throw new Error(`INVALID_INPUT: Ítem #${i + 1}: la descripción del comprobante es obligatoria.`);
+    }
+    it.descripcion_comprobante = desc;
+    const tipoCosto = String(it.tipo_costo || "normal").trim().toLowerCase();
+    if (tipoCosto !== "normal" && tipoCosto !== "promo") {
+      throw new Error(`INVALID_INPUT: Ítem #${i + 1}: tipo_costo debe ser 'normal' o 'promo'.`);
+    }
+    it.tipo_costo = tipoCosto;
+
+    if (it.crear_producto_nuevo) {
+      const np = it.crear_producto_nuevo;
+      const nomNuevo = String(np.nombre || "").trim();
+      if (!nomNuevo) {
+        throw new Error(`INVALID_INPUT: Ítem #${i + 1}: el nombre del nuevo producto es obligatorio.`);
+      }
+      if (nombresNuevosVistos.has(nomNuevo.toLowerCase())) {
+        throw new Error(`CONFLICT: El producto nuevo '${nomNuevo}' aparece duplicado en la misma recepción.`);
+      }
+      nombresNuevosVistos.add(nomNuevo.toLowerCase());
+
+      const dupRs = await client.execute({
+        sql: "SELECT id FROM productos WHERE nombre = ? COLLATE NOCASE;",
+        args: [nomNuevo],
+      });
+      if (dupRs.rows.length > 0) {
+        throw new Error(`CONFLICT: Ya existe un producto en el catálogo con el nombre '${nomNuevo}'.`);
+      }
+
+      const pv = Number(np.precio_venta);
+      if (!Number.isFinite(pv) || pv <= 0) {
+        throw new Error(`INVALID_INPUT: Ítem #${i + 1}: el precio de venta debe ser mayor a cero.`);
+      }
+
+      const costoU = round2(it.costo_unitario_final);
+      if (tipoCosto === "promo") {
+        const cnRaw = np.costo_normal_opcional ?? it.costo_normal_override;
+        if (cnRaw === undefined || cnRaw === null || (typeof cnRaw === "string" && !cnRaw.trim())) {
+          throw new Error(
+            `INVALID_INPUT: Ítem #${i + 1}: al crear un producto en Promo debe indicar el Costo Normal (sin desc.).`
+          );
+        }
+        validarParCostosRec(cnRaw, costoU);
+      } else {
+        validarParCostosRec(costoU, null);
+      }
+    } else if (it.producto_id !== undefined && it.producto_id !== null) {
+      const pid = Number(it.producto_id);
+      if (!prodsExistentesMap.has(pid)) {
+        const pDet = await obtenerProductoDetalle(client, pid);
+        if (!pDet) {
+          throw new Error(`NOT_FOUND: Ítem #${i + 1}: no existe ningún producto con ID ${pid}.`);
+        }
+        prodsExistentesMap.set(pid, {
+          ...pDet,
+          proveedores: (pDet.proveedores || []).map((s) => ({ ...s })),
+        });
+      }
+      if (it.actualizar_catalogo !== false && it.precio_venta_nuevo !== undefined && it.precio_venta_nuevo !== null) {
+        const pvn = Number(it.precio_venta_nuevo);
+        if (!Number.isFinite(pvn) || pvn <= 0) {
+          throw new Error(`INVALID_INPUT: Ítem #${i + 1}: precio_venta_nuevo debe ser mayor a cero.`);
+        }
+      }
+    }
+  }
+
+  // Cargar memoria existente de códigos y aliases para upsert determinístico en batch
+  const { porCodigo: memPorCod, porDesc: memPorDesc } = await cargarMemoriaCodigosWorker(client, preventista);
+  let aliasYaExiste = false;
+  if (!esSinBoleta && (emisorCuit || emisorRs)) {
+    if (emisorCuit) {
+      const aRs = await client.execute({
+        sql: "SELECT id FROM proveedor_aliases WHERE REPLACE(REPLACE(COALESCE(cuit, ''), '-', ''), ' ', '') = ? LIMIT 1;",
+        args: [emisorCuit],
+      });
+      if (aRs.rows.length > 0) aliasYaExiste = true;
+    }
+    if (!aliasYaExiste) {
+      const aRs2 = await client.execute({
+        sql: `SELECT id FROM proveedor_aliases
+              WHERE LOWER(TRIM(preventista_real)) = LOWER(TRIM(?))
+                AND COALESCE(cuit, '') = COALESCE(?, '')
+                AND LOWER(TRIM(COALESCE(razon_social_patron, ''))) = LOWER(TRIM(COALESCE(?, '')))
+              LIMIT 1;`,
+        args: [preventista, emisorCuit, emisorRs ? emisorRs.toUpperCase() : null],
+      });
+      if (aRs2.rows.length > 0) aliasYaExiste = true;
+    }
+  }
+
+  // CONSTRUIR LOTE ATÓMICO ÚNICO (client.batch(..., "write"))
+  const statements = [
+    {
+      sql: `INSERT INTO compras_recepciones (
+              fecha_recepcion, preventista, es_sin_boleta, emisor_razon_social,
+              emisor_cuit, tipo_comprobante, numero_comprobante, condicion_pago,
+              subtotal_raw, impuestos_percepciones, total_final, observaciones, usuario
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+      args: [
+        fechaRecepcion,
+        preventista,
+        esSinBoleta ? 1 : 0,
+        emisorRs,
+        emisorCuit,
+        tipoComp,
+        numComp,
+        condPago,
+        subtotalRawFinal,
+        impuestosPercep,
+        totalFinalEfectivo,
+        observaciones,
+        usuario,
+      ],
+    },
+  ];
+
+  let productosCreados = 0;
+  let costosActualizados = 0;
+  const desgloseGrupos = new Map();
+  const memoriaPendiente = [];
+
+  for (let i = 0; i < itemsCalc.length; i++) {
+    const it = itemsCalc[i];
+    const costoU = round2(it.costo_unitario_final);
+    const tipoCosto = it.tipo_costo;
+    const activar = it.activar_como_actual !== undefined ? Boolean(it.activar_como_actual) : true;
+    const actualizarCatalogo = it.actualizar_catalogo !== undefined ? Boolean(it.actualizar_catalogo) : true;
+    const esDesgFlag = it.es_desglose ? 1 : 0;
+    const codProv = limpiarCodigoProveedor(it.codigo_proveedor);
+
+    let productoIdRef = null; // número si existente, o { nombreNuevo } si recién creado en este batch
+    let productoNombre = it.producto_nombre ? String(it.producto_nombre).trim() : null;
+    let actualizoFlag = 0;
+
+    if (it.crear_producto_nuevo) {
+      const np = it.crear_producto_nuevo;
+      const nomNuevo = String(np.nombre).trim();
+      const catNueva = String(np.categoria || "Otros").trim() || "Otros";
+      const uniNueva = String(np.unidad || "Unidad").trim() || "Unidad";
+      const pvNuevo = Math.round(Number(np.precio_venta));
+      const cnRaw = tipoCosto === "promo" ? (np.costo_normal_opcional ?? it.costo_normal_override) : costoU;
+      const cpRaw = tipoCosto === "promo" ? costoU : null;
+      const { costoNormal: cnVal, costoPromo: cpVal, costo: costoEf } = validarParCostosRec(cnRaw, cpRaw);
+
+      statements.push({
+        sql: `INSERT INTO productos (
+                nombre, categoria, proveedor, unidad, costo, costo_normal, costo_promo,
+                precio_dia, precio_noche, activo, fecha_actualizacion,
+                fecha_costo_actualizado, fecha_precio_actualizado
+              )
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?);`,
+        args: [
+          nomNuevo,
+          catNueva,
+          preventista,
+          uniNueva,
+          costoEf,
+          cnVal,
+          cpVal,
+          pvNuevo,
+          pvNuevo,
+          nowUtc,
+          nowUtc,
+          nowUtc,
+        ],
+      });
+      statements.push({
+        sql: `INSERT OR IGNORE INTO producto_proveedores (
+                producto_id, proveedor, costo, costo_normal, costo_promo,
+                nota, fecha_actualizacion_costo, es_principal
+              )
+              VALUES ((SELECT id FROM productos WHERE nombre = ? COLLATE NOCASE LIMIT 1), ?, ?, ?, ?, NULL, ?, 1);`,
+        args: [nomNuevo, preventista, costoEf, cnVal, cpVal, nowUtc],
+      });
+      statements.push({
+        sql: `INSERT INTO productos_auditoria (producto_id, accion, valores_anteriores, valores_nuevos, fecha_utc, actor)
+              VALUES (
+                (SELECT id FROM productos WHERE nombre = ? COLLATE NOCASE LIMIT 1),
+                'CREAR', NULL, ?, ?, ?
+              );`,
+        args: [
+          nomNuevo,
+          JSON.stringify({
+            nombre: nomNuevo,
+            categoria: catNueva,
+            proveedor: preventista,
+            unidad: uniNueva,
+            costo: costoEf,
+            costo_normal: cnVal,
+            costo_promo: cpVal,
+            precio_venta: pvNuevo,
+            activo: true,
+          }),
+          nowUtc,
+          usuario,
+        ],
+      });
+
+      productoIdRef = { nombreNuevo: nomNuevo };
+      productoNombre = nomNuevo;
+      actualizoFlag = 1;
+      productosCreados++;
+    } else if (it.producto_id !== undefined && it.producto_id !== null) {
+      const pid = Number(it.producto_id);
+      const prodState = prodsExistentesMap.get(pid);
+      productoIdRef = pid;
+      productoNombre = prodState.nombre;
+
+      if (actualizarCatalogo) {
+        const anteriorSnap = JSON.parse(JSON.stringify(prodState));
+        const existingSup = prodState.proveedores.find(
+          (s) => s.proveedor.trim().toLowerCase() === preventista.toLowerCase()
+        );
+
+        let cnVal;
+        let cpVal;
+        let costoEf;
+        if (tipoCosto === "promo") {
+          const cnIn =
+            it.costo_normal_override !== undefined && it.costo_normal_override !== null
+              ? it.costo_normal_override
+              : (existingSup ? (existingSup.costo_normal ?? existingSup.costo) : (prodState.costo_normal ?? prodState.costo));
+          const resC = validarParCostosRec(cnIn, costoU);
+          cnVal = resC.costoNormal;
+          cpVal = resC.costoPromo;
+          costoEf = resC.costo;
+        } else {
+          const resC = validarParCostosRec(costoU, null);
+          cnVal = resC.costoNormal;
+          cpVal = null;
+          costoEf = resC.costo;
+        }
+
+        if (existingSup) {
+          const cambioSupCosto = huboCambioCostosRec(
+            existingSup.costo_normal ?? existingSup.costo,
+            existingSup.costo_promo,
+            existingSup.costo,
+            cnVal,
+            cpVal,
+            costoEf
+          );
+          const nuevaFechaSup = cambioSupCosto ? nowUtc : (existingSup.fecha_actualizacion_costo ?? null);
+          statements.push({
+            sql: `UPDATE producto_proveedores
+                  SET proveedor = ?, costo = ?, costo_normal = ?, costo_promo = ?, fecha_actualizacion_costo = ?
+                  WHERE producto_id = ? AND proveedor = ? COLLATE NOCASE;`,
+            args: [preventista, costoEf, cnVal, cpVal, nuevaFechaSup, pid, existingSup.proveedor],
+          });
+          if (activar) {
+            statements.push({
+              sql: `UPDATE producto_proveedores
+                    SET es_principal = CASE WHEN proveedor = ? COLLATE NOCASE THEN 1 ELSE 0 END
+                    WHERE producto_id = ?;`,
+              args: [preventista, pid],
+            });
+            for (const s of prodState.proveedores) {
+              s.es_principal = s.proveedor.trim().toLowerCase() === preventista.toLowerCase();
+            }
+          }
+          existingSup.proveedor = preventista;
+          existingSup.costo = costoEf;
+          existingSup.costo_normal = cnVal;
+          existingSup.costo_promo = cpVal;
+          existingSup.fecha_actualizacion_costo = nuevaFechaSup;
+        } else {
+          if (activar) {
+            statements.push({
+              sql: "UPDATE producto_proveedores SET es_principal = 0 WHERE producto_id = ?;",
+              args: [pid],
+            });
+            for (const s of prodState.proveedores) s.es_principal = false;
+          }
+          const hasAnyPrincipal = prodState.proveedores.some((s) => s.es_principal);
+          const becomesPrincipal = activar || !hasAnyPrincipal;
+          statements.push({
+            sql: `INSERT INTO producto_proveedores (
+                    producto_id, proveedor, costo, costo_normal, costo_promo,
+                    nota, fecha_actualizacion_costo, es_principal
+                  )
+                  VALUES (?, ?, ?, ?, ?, NULL, ?, ?);`,
+            args: [pid, preventista, costoEf, cnVal, cpVal, nowUtc, becomesPrincipal ? 1 : 0],
+          });
+          prodState.proveedores.push({
+            id: -1 - i,
+            proveedor: preventista,
+            costo: costoEf,
+            costo_normal: cnVal,
+            costo_promo: cpVal,
+            nota: null,
+            fecha_actualizacion_costo: nowUtc,
+            es_principal: becomesPrincipal,
+          });
+        }
+
+        // Sincronizar productos con el proveedor activo
+        const ganador = prodState.proveedores.find((s) => s.es_principal) || prodState.proveedores[0];
+        const cambioProdCosto = huboCambioCostosRec(
+          prodState.costo_normal ?? prodState.costo,
+          prodState.costo_promo,
+          prodState.costo,
+          ganador.costo_normal ?? ganador.costo,
+          ganador.costo_promo,
+          ganador.costo
+        );
+        const cambioProdProv = ganador.proveedor !== prodState.proveedor;
+
+        const nuevoPv =
+          it.precio_venta_nuevo !== undefined && it.precio_venta_nuevo !== null
+            ? Math.round(Number(it.precio_venta_nuevo))
+            : null;
+        const cambioPv = nuevoPv !== null && nuevoPv !== Number(prodState.precio_venta);
+
+        if (cambioProdCosto || cambioProdProv || cambioPv) {
+          const updCols = ["proveedor = ?", "costo = ?", "costo_normal = ?", "costo_promo = ?", "fecha_actualizacion = ?"];
+          const updArgs = [
+            ganador.proveedor,
+            ganador.costo,
+            ganador.costo_normal ?? ganador.costo,
+            ganador.costo_promo ?? null,
+            nowUtc,
+          ];
+          if (cambioProdCosto) {
+            updCols.push("fecha_costo_actualizado = ?");
+            updArgs.push(nowUtc);
+            prodState.fecha_costo_actualizado = nowUtc;
+          }
+          if (cambioPv) {
+            updCols.push("precio_dia = ?", "precio_noche = ?", "fecha_precio_actualizado = ?");
+            updArgs.push(nuevoPv, nuevoPv, nowUtc);
+            prodState.precio_venta = nuevoPv;
+            prodState.precio_dia = nuevoPv;
+            prodState.fecha_precio_actualizado = nowUtc;
+          }
+          updArgs.push(pid);
+          statements.push({
+            sql: `UPDATE productos SET ${updCols.join(", ")} WHERE id = ?;`,
+            args: updArgs,
+          });
+          prodState.proveedor = ganador.proveedor;
+          prodState.costo = ganador.costo;
+          prodState.costo_normal = ganador.costo_normal ?? ganador.costo;
+          prodState.costo_promo = ganador.costo_promo ?? null;
+        }
+
+        statements.push({
+          sql: `INSERT INTO productos_auditoria (producto_id, accion, valores_anteriores, valores_nuevos, fecha_utc, actor)
+                VALUES (?, 'EDITAR', ?, ?, ?, ?);`,
+          args: [pid, JSON.stringify(anteriorSnap), JSON.stringify(prodState), nowUtc, usuario],
+        });
+
+        actualizoFlag = 1;
+        costosActualizados++;
+      }
+    }
+
+    // Insertar ítem de recepción
+    if (productoIdRef && typeof productoIdRef === "object") {
+      statements.push({
+        sql: `INSERT INTO compras_recepciones_items (
+                recepcion_id, codigo_proveedor, descripcion_comprobante, producto_id,
+                producto_nombre, es_desglose, cantidad, unidades_por_bulto,
+                importe_linea_raw, importe_prorrateado, costo_unitario_final,
+                tipo_costo, actualizo_catalogo
+              )
+              VALUES (
+                (SELECT MAX(id) FROM compras_recepciones),
+                ?, ?, (SELECT id FROM productos WHERE nombre = ? COLLATE NOCASE LIMIT 1),
+                ?, ?, ?, ?, ?, ?, ?, ?, ?
+              );`,
+        args: [
+          codProv,
+          it.descripcion_comprobante,
+          productoIdRef.nombreNuevo,
+          productoNombre,
+          esDesgFlag,
+          it.cantidad,
+          it.unidades_por_bulto,
+          it.importe_linea_raw,
+          it.importe_prorrateado,
+          costoU,
+          tipoCosto,
+          actualizoFlag,
+        ],
+      });
+    } else {
+      statements.push({
+        sql: `INSERT INTO compras_recepciones_items (
+                recepcion_id, codigo_proveedor, descripcion_comprobante, producto_id,
+                producto_nombre, es_desglose, cantidad, unidades_por_bulto,
+                importe_linea_raw, importe_prorrateado, costo_unitario_final,
+                tipo_costo, actualizo_catalogo
+              )
+              VALUES (
+                (SELECT MAX(id) FROM compras_recepciones),
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+              );`,
+        args: [
+          codProv,
+          it.descripcion_comprobante,
+          productoIdRef,
+          productoNombre,
+          esDesgFlag,
+          it.cantidad,
+          it.unidades_por_bulto,
+          it.importe_linea_raw,
+          it.importe_prorrateado,
+          costoU,
+          tipoCosto,
+          actualizoFlag,
+        ],
+      });
+    }
+
+    // Memoria de vínculos (solo cuando no es sin boleta y tiene producto)
+    if (!esSinBoleta && productoIdRef !== null) {
+      if (esDesgFlag) {
+        const gkey = String(
+          it.grupo_desglose || `${codProv || ""}|${normalizarDescripcionWorker(it.descripcion_comprobante)}`
+        );
+        if (!desgloseGrupos.has(gkey)) desgloseGrupos.set(gkey, []);
+        desgloseGrupos.get(gkey).push({
+          codigo_proveedor: codProv,
+          descripcion_comprobante: it.descripcion_comprobante,
+          producto_id_ref: productoIdRef,
+          producto_nombre: productoNombre,
+          cantidad: it.cantidad,
+          cantidad_linea_original: Number(it.cantidad_linea_original || it.cantidad || 1),
+          unidades_por_bulto: it.unidades_por_bulto,
+          importe_prorrateado: it.importe_prorrateado,
+        });
+      } else {
+        memoriaPendiente.push({
+          codigo_proveedor: codProv,
+          descripcion_comprobante: it.descripcion_comprobante,
+          producto_id_ref: productoIdRef,
+          unidades_por_bulto: it.unidades_por_bulto,
+          desglose_json: null,
+        });
+      }
+    }
+  }
+
+  // Agregar memoria de códigos simples al batch atómico
+  const pushUpsertMemoriaStmt = ({ codigo_proveedor, descripcion_comprobante, producto_id_ref, unidades_por_bulto, desglose_json }) => {
+    const descNorm = normalizarDescripcionWorker(descripcion_comprobante);
+    if (!descNorm) return;
+    const existingMem = codigo_proveedor
+      ? memPorCod.get(codigo_proveedor.toLowerCase())
+      : memPorDesc.get(descNorm);
+
+    const pidExpr = producto_id_ref && typeof producto_id_ref === "object"
+      ? "(SELECT id FROM productos WHERE nombre = ? COLLATE NOCASE LIMIT 1)"
+      : "?";
+    const pidArg = producto_id_ref && typeof producto_id_ref === "object"
+      ? producto_id_ref.nombreNuevo
+      : producto_id_ref;
+
+    if (existingMem) {
+      statements.push({
+        sql: `UPDATE producto_proveedor_codigos
+              SET descripcion_normalizada = ?, producto_id = ${pidExpr}, unidades_por_bulto = ?, desglose_json = ?, updated_at = ?
+              WHERE id = ?;`,
+        args: [descNorm, pidArg, unidades_por_bulto, desglose_json, nowUtc, existingMem.id],
+      });
+    } else {
+      statements.push({
+        sql: `INSERT INTO producto_proveedor_codigos (
+                preventista, codigo_proveedor, descripcion_normalizada,
+                producto_id, unidades_por_bulto, desglose_json, updated_at
+              )
+              VALUES (?, ?, ?, ${pidExpr}, ?, ?, ?);`,
+        args: [preventista, codigo_proveedor, descNorm, pidArg, unidades_por_bulto, desglose_json, nowUtc],
+      });
+    }
+  };
+
+  if (!esSinBoleta) {
+    for (const memItem of memoriaPendiente) {
+      pushUpsertMemoriaStmt(memItem);
+    }
+
+    // Memorizar alias si es emisor nuevo
+    if (!aliasYaExiste && (emisorCuit || emisorRs)) {
+      statements.push({
+        sql: `INSERT OR IGNORE INTO proveedor_aliases (preventista_real, cuit, razon_social_patron, palabras_clave)
+              VALUES (?, ?, ?, NULL);`,
+        args: [preventista, emisorCuit, emisorRs ? emisorRs.toUpperCase() : null],
+      });
+    }
+  }
+
+  const batchRes = await client.batch(statements, "write");
+  const recepcionId = Number(batchRes[0].lastInsertRowid);
+
+  // Persistir memoria de desgloses de combos (ya con IDs reales resueltos de productos nuevos si los hubo)
+  if (!esSinBoleta && desgloseGrupos.size > 0) {
+    const desgStmts = [];
+    for (const subs of desgloseGrupos.values()) {
+      const totalGrupoImp = subs.reduce((acc, s) => acc + s.importe_prorrateado, 0);
+      const cantOrig = subs[0].cantidad_linea_original || 1;
+      const plantilla = [];
+      for (const s of subs) {
+        let resolvedPid = s.producto_id_ref;
+        if (resolvedPid && typeof resolvedPid === "object") {
+          const rP = await client.execute({
+            sql: "SELECT id FROM productos WHERE nombre = ? COLLATE NOCASE LIMIT 1;",
+            args: [resolvedPid.nombreNuevo],
+          });
+          resolvedPid = rP.rows.length > 0 ? Number(rP.rows[0].id) : null;
+        }
+        const pct = totalGrupoImp > 0
+          ? Number(((s.importe_prorrateado / totalGrupoImp) * 100).toFixed(4))
+          : Number((100 / subs.length).toFixed(4));
+        plantilla.push({
+          producto_id: resolvedPid,
+          producto_nombre: s.producto_nombre,
+          multiplicador_cantidad: Number((s.cantidad / cantOrig).toFixed(4)),
+          unidades_por_bulto: s.unidades_por_bulto,
+          porcentaje_importe: pct,
+        });
+      }
+      const descNorm = normalizarDescripcionWorker(subs[0].descripcion_comprobante);
+      const cod = subs[0].codigo_proveedor;
+      const existingMem = cod ? memPorCod.get(cod.toLowerCase()) : memPorDesc.get(descNorm);
+      const primPid = plantilla.length === 1 ? plantilla[0].producto_id : null;
+      const primBulto = plantilla.length === 1 ? plantilla[0].unidades_por_bulto : 1;
+      const desgJson = JSON.stringify(plantilla);
+
+      if (existingMem) {
+        desgStmts.push({
+          sql: `UPDATE producto_proveedor_codigos
+                SET descripcion_normalizada = ?, producto_id = ?, unidades_por_bulto = ?, desglose_json = ?, updated_at = ?
+                WHERE id = ?;`,
+          args: [descNorm, primPid, primBulto, desgJson, nowUtc, existingMem.id],
+        });
+      } else {
+        desgStmts.push({
+          sql: `INSERT INTO producto_proveedor_codigos (
+                  preventista, codigo_proveedor, descripcion_normalizada,
+                  producto_id, unidades_por_bulto, desglose_json, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?);`,
+          args: [preventista, cod, descNorm, primPid, primBulto, desgJson, nowUtc],
+        });
+      }
+    }
+    if (desgStmts.length > 0) {
+      await client.batch(desgStmts, "write");
+    }
+  }
+
+  const recepcion = await obtenerRecepcionPorIdWorker(client, recepcionId);
+  return {
+    recepcion,
+    productos_creados: productosCreados,
+    costos_actualizados: costosActualizados,
+    items_guardados: itemsCalc.length,
+    posible_duplicado,
+    mensaje: `Recepción #${recepcionId} guardada · ${costosActualizados} costo(s) actualizado(s) · ${productosCreados} producto(s) creado(s).`,
+  };
+}
+
+function mapearFilaRecepcionWorker(r, cantidadItems = 0) {
+  return {
+    id: Number(r.id),
+    fecha_recepcion: String(r.fecha_recepcion),
+    preventista: String(r.preventista),
+    es_sin_boleta: Number(r.es_sin_boleta || 0) === 1,
+    emisor_razon_social: r.emisor_razon_social !== null && r.emisor_razon_social !== undefined ? String(r.emisor_razon_social) : null,
+    emisor_cuit: r.emisor_cuit !== null && r.emisor_cuit !== undefined ? String(r.emisor_cuit) : null,
+    tipo_comprobante: r.tipo_comprobante !== null && r.tipo_comprobante !== undefined ? String(r.tipo_comprobante) : null,
+    numero_comprobante: r.numero_comprobante !== null && r.numero_comprobante !== undefined ? String(r.numero_comprobante) : null,
+    condicion_pago: r.condicion_pago !== null && r.condicion_pago !== undefined ? String(r.condicion_pago) : null,
+    subtotal_raw: round2(r.subtotal_raw || 0),
+    impuestos_percepciones: round2(r.impuestos_percepciones || 0),
+    total_final: round2(r.total_final || 0),
+    observaciones: r.observaciones !== null && r.observaciones !== undefined ? String(r.observaciones) : null,
+    usuario: r.usuario !== null && r.usuario !== undefined ? String(r.usuario) : null,
+    created_at: r.created_at !== null && r.created_at !== undefined ? String(r.created_at) : null,
+    cantidad_items: Number(cantidadItems || 0),
+  };
+}
+
+function mapearFilaItemWorker(r) {
+  return {
+    id: Number(r.id),
+    recepcion_id: Number(r.recepcion_id),
+    codigo_proveedor: r.codigo_proveedor !== null && r.codigo_proveedor !== undefined ? String(r.codigo_proveedor) : null,
+    descripcion_comprobante: String(r.descripcion_comprobante),
+    producto_id: r.producto_id !== null && r.producto_id !== undefined ? Number(r.producto_id) : null,
+    producto_nombre: r.producto_nombre !== null && r.producto_nombre !== undefined ? String(r.producto_nombre) : null,
+    es_desglose: Number(r.es_desglose || 0) === 1,
+    cantidad: Number(r.cantidad || 1),
+    unidades_por_bulto: Number(r.unidades_por_bulto || 1),
+    importe_linea_raw: round2(r.importe_linea_raw || 0),
+    importe_prorrateado: round2(r.importe_prorrateado || 0),
+    costo_unitario_final: round2(r.costo_unitario_final || 0),
+    tipo_costo: String(r.tipo_costo || "normal"),
+    actualizo_catalogo: Number(r.actualizo_catalogo || 0) === 1,
+  };
+}
+
+export async function listarRecepcionesWorker(
+  client,
+  { preventista = null, busqueda = null, desde = null, hasta = null, limit = 50, offset = 0 } = {}
+) {
+  const chk = await client.execute(
+    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='compras_recepciones';"
+  );
+  if (chk.rows.length === 0) {
+    return { total: 0, recepciones: [] };
+  }
+
+  const conds = ["1=1"];
+  const args = [];
+
+  if (preventista && String(preventista).trim() && String(preventista).trim().toUpperCase() !== "TODOS") {
+    conds.push("LOWER(TRIM(r.preventista)) = LOWER(TRIM(?))");
+    args.push(String(preventista).trim());
+  }
+  if (desde && String(desde).trim()) {
+    conds.push("r.fecha_recepcion >= ?");
+    args.push(normalizarFechaRecepcionWorker(desde));
+  }
+  if (hasta && String(hasta).trim()) {
+    conds.push("r.fecha_recepcion <= ?");
+    args.push(normalizarFechaRecepcionWorker(hasta));
+  }
+  if (busqueda && String(busqueda).trim()) {
+    const p = `%${String(busqueda).trim()}%`;
+    conds.push(
+      "(r.preventista LIKE ? OR COALESCE(r.numero_comprobante, '') LIKE ? " +
+        "OR COALESCE(r.emisor_razon_social, '') LIKE ? " +
+        "OR COALESCE(r.observaciones, '') LIKE ? " +
+        "OR EXISTS (SELECT 1 FROM compras_recepciones_items ri " +
+        "WHERE ri.recepcion_id = r.id AND (ri.descripcion_comprobante LIKE ? OR COALESCE(ri.producto_nombre, '') LIKE ?)))"
+    );
+    args.push(p, p, p, p, p, p);
+  }
+
+  const whereSql = conds.join(" AND ");
+  const cntRs = await client.execute({
+    sql: `SELECT COUNT(*) as total FROM compras_recepciones r WHERE ${whereSql};`,
+    args,
+  });
+  const total = Number(cntRs.rows[0]?.total || 0);
+
+  const lim = Math.max(1, Math.min(Number(limit || 50), 200));
+  const off = Math.max(0, Number(offset || 0));
+
+  const rowsRs = await client.execute({
+    sql: `SELECT
+            r.id, r.fecha_recepcion, r.preventista, r.es_sin_boleta,
+            r.emisor_razon_social, r.emisor_cuit, r.tipo_comprobante,
+            r.numero_comprobante, r.condicion_pago, r.subtotal_raw,
+            r.impuestos_percepciones, r.total_final, r.observaciones,
+            r.usuario, r.created_at,
+            (SELECT COUNT(*) FROM compras_recepciones_items ri WHERE ri.recepcion_id = r.id) AS cantidad_items
+          FROM compras_recepciones r
+          WHERE ${whereSql}
+          ORDER BY r.fecha_recepcion DESC, r.id DESC
+          LIMIT ? OFFSET ?;`,
+    args: [...args, lim, off],
+  });
+
+  const recepciones = rowsRs.rows.map((r) => mapearFilaRecepcionWorker(r, r.cantidad_items));
+  return { total, recepciones };
+}
+
+export async function obtenerRecepcionPorIdWorker(client, recepcionId) {
+  const idNum = Number(recepcionId);
+  if (!Number.isInteger(idNum) || idNum <= 0) return null;
+
+  const chk = await client.execute(
+    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='compras_recepciones';"
+  );
+  if (chk.rows.length === 0) return null;
+
+  const rs = await client.execute({
+    sql: `SELECT
+            id, fecha_recepcion, preventista, es_sin_boleta,
+            emisor_razon_social, emisor_cuit, tipo_comprobante,
+            numero_comprobante, condicion_pago, subtotal_raw,
+            impuestos_percepciones, total_final, observaciones,
+            usuario, created_at
+          FROM compras_recepciones
+          WHERE id = ?;`,
+    args: [idNum],
+  });
+  if (rs.rows.length === 0) return null;
+
+  const itemsRs = await client.execute({
+    sql: `SELECT
+            id, recepcion_id, codigo_proveedor, descripcion_comprobante,
+            producto_id, producto_nombre, es_desglose, cantidad,
+            unidades_por_bulto, importe_linea_raw, importe_prorrateado,
+            costo_unitario_final, tipo_costo, actualizo_catalogo
+          FROM compras_recepciones_items
+          WHERE recepcion_id = ?
+          ORDER BY id ASC;`,
+    args: [idNum],
+  });
+
+  const items = itemsRs.rows.map(mapearFilaItemWorker);
+  const cabecera = mapearFilaRecepcionWorker(rs.rows[0], items.length);
+  cabecera.items = items;
+  return cabecera;
+}
+
+export async function eliminarRecepcionWorker(client, recepcionId) {
+  await verificarTablasRecepcionWorker(client);
+  const idNum = Number(recepcionId);
+  if (!Number.isInteger(idNum) || idNum <= 0) {
+    throw new Error(`NOT_FOUND: No existe ninguna recepción con ID ${recepcionId}.`);
+  }
+
+  const rs = await client.execute({
+    sql: "SELECT id FROM compras_recepciones WHERE id = ?;",
+    args: [idNum],
+  });
+  if (rs.rows.length === 0) {
+    throw new Error(`NOT_FOUND: No existe ninguna recepción con ID ${recepcionId}.`);
+  }
+
+  await client.batch(
+    [
+      { sql: "DELETE FROM compras_recepciones_items WHERE recepcion_id = ?;", args: [idNum] },
+      { sql: "DELETE FROM compras_recepciones WHERE id = ?;", args: [idNum] },
+    ],
+    "write"
+  );
+
+  return {
+    status: "eliminada",
+    id: idNum,
+    mensaje: `Recepción #${idNum} eliminada correctamente.`,
+  };
+}

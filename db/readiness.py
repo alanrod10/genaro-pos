@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, Set
 
 logger = logging.getLogger(__name__)
 
-MIGRACIONES_REQUERIDAS: List[int] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+MIGRACIONES_REQUERIDAS: List[int] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
 
 TABLAS_REQUERIDAS: List[str] = [
     "productos",
@@ -32,6 +32,10 @@ TABLAS_REQUERIDAS: List[str] = [
     "commercial_adicionales_arqueo_turno",
     "tesoreria_prepay_cargo_diario",
     "tesoreria_prepay_coordinacion",
+    "proveedor_aliases",
+    "producto_proveedor_codigos",
+    "compras_recepciones",
+    "compras_recepciones_items",
 ]
 
 # Estructuras físicas requeridas por cada versión de migración
@@ -158,6 +162,78 @@ ESTRUCTURAS_POR_MIGRACION: Dict[int, Dict[str, Any]] = {
         },
         "indices": {},
     },
+    18: {
+        "tablas": [
+            "proveedor_aliases",
+            "producto_proveedor_codigos",
+            "compras_recepciones",
+            "compras_recepciones_items",
+        ],
+        "columnas": {
+            "proveedor_aliases": ["id", "preventista_real", "cuit", "razon_social_patron", "palabras_clave"],
+            "producto_proveedor_codigos": [
+                "id",
+                "preventista",
+                "codigo_proveedor",
+                "descripcion_normalizada",
+                "producto_id",
+                "unidades_por_bulto",
+                "desglose_json",
+            ],
+            "compras_recepciones": [
+                "id",
+                "fecha_recepcion",
+                "preventista",
+                "es_sin_boleta",
+                "numero_comprobante",
+                "total_final",
+            ],
+            "compras_recepciones_items": [
+                "id",
+                "recepcion_id",
+                "descripcion_comprobante",
+                "producto_id",
+                "cantidad",
+                "unidades_por_bulto",
+                "importe_prorrateado",
+                "costo_unitario_final",
+                "tipo_costo",
+                "actualizo_catalogo",
+            ],
+        },
+        "indices": {
+            "producto_proveedor_codigos": [
+                {
+                    "nombre": "idx_ppc_lookup",
+                    "columnas": ["preventista", "codigo_proveedor"],
+                    "unique": False,
+                    "partial": False,
+                }
+            ],
+            "compras_recepciones": [
+                {
+                    "nombre": "idx_recepciones_fecha",
+                    "columnas": ["fecha_recepcion"],
+                    "unique": False,
+                    "partial": False,
+                },
+                {
+                    "nombre": "idx_recepciones_dedup",
+                    "columnas": ["preventista", "numero_comprobante"],
+                    "unique": False,
+                    "partial": False,
+                },
+            ],
+            "compras_recepciones_items": [
+                {
+                    "nombre": "idx_recepciones_items_rec",
+                    "columnas": ["recepcion_id"],
+                    "unique": False,
+                    "partial": False,
+                }
+            ],
+        },
+    },
 }
 
 FOREIGN_KEYS_REQUERIDAS = [
@@ -169,6 +245,7 @@ FOREIGN_KEYS_REQUERIDAS = [
     {"tabla": "producto_proveedores", "from": "producto_id", "to_tabla": "productos", "to_col": "id"},
     {"tabla": "pedido_items", "from": "pedido_id", "to_tabla": "pedidos_proveedor", "to_col": "id"},
     {"tabla": "tesoreria_prepay_coordinacion", "from": "jornada_id", "to_tabla": "tesoreria_jornadas", "to_col": "id"},
+    {"tabla": "compras_recepciones_items", "from": "recepcion_id", "to_tabla": "compras_recepciones", "to_col": "id"},
 ]
 
 
@@ -609,6 +686,16 @@ def comprobar_preparacion_esquema(conn: Optional[Any] = None) -> Dict[str, Any]:
                     "Las columnas 'costo_normal'/'costo_promo' existen en 'producto_proveedores' pero la versión 17 no está registrada en _schema_migrations."
                 )
 
+        if (
+            "proveedor_aliases" in tablas_existentes
+            or "producto_proveedor_codigos" in tablas_existentes
+            or "compras_recepciones" in tablas_existentes
+            or "compras_recepciones_items" in tablas_existentes
+        ) and 18 not in versiones_set:
+            inconsistencias.append(
+                "Las tablas de Recepción de Mercadería existen físicamente pero la versión 18 no está registrada en _schema_migrations."
+            )
+
         # Clasificación del estado global
         if inconsistencias:
             status = "ESQUEMA_INCONSISTENTE"
@@ -634,7 +721,7 @@ def comprobar_preparacion_esquema(conn: Optional[Any] = None) -> Dict[str, Any]:
             listo = True
             mensaje = (
                 "El esquema de base de datos está 100% preparado y verificado "
-                "con las migraciones 001–017 (incluyendo 001–010 y 011–017)."
+                "con las migraciones 001–018 (incluyendo 001–010 y 011–018)."
             )
 
         return {

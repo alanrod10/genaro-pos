@@ -39,6 +39,7 @@ from api.routers import (
     health,
     historical,
     preventistas,
+    receptions,
     reports,
     sales,
     services,
@@ -202,6 +203,12 @@ app.include_router(
     catalog.router,
     prefix="/api/catalog",
     tags=["Catálogo"],
+    dependencies=[Depends(get_current_user)],
+)
+app.include_router(
+    receptions.router,
+    prefix="/api/receptions",
+    tags=["Recepción de Mercadería"],
     dependencies=[Depends(get_current_user)],
 )
 app.include_router(

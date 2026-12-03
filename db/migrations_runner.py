@@ -274,6 +274,29 @@ def _verificar_consistencia_previa(conn: Any, version: int, path_archivo: Path, 
                 "Se detiene la ejecución para prevenir alteraciones destructivas o fallos de columna duplicada."
             )
 
+    if version == 18 and 18 not in versiones_aplicadas:
+        problemas_18 = []
+        for tbl_18 in (
+            "proveedor_aliases",
+            "producto_proveedor_codigos",
+            "compras_recepciones",
+            "compras_recepciones_items",
+        ):
+            cur_18 = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?;",
+                (tbl_18,),
+            )
+            if cur_18.fetchone() is not None:
+                problemas_18.append(f"tabla '{tbl_18}' ya existe")
+
+        if problemas_18:
+            detalles_18 = "; ".join(problemas_18)
+            raise ErrorInconsistenciaEsquema(
+                f"Inconsistencia crítica de esquema: la versión 18 no figura registrada en _schema_migrations, "
+                f"pero se detectaron estructuras preexistentes ({detalles_18}). "
+                "Se detiene la ejecución para prevenir inconsistencias en el módulo de Recepción de Mercadería."
+            )
+
 
 def ejecutar_migraciones(
     conn: Any,

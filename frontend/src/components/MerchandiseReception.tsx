@@ -1,0 +1,2069 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { CATEGORIAS_CANONICAS, Producto } from "../types/catalog";
+import {
+  CANONICAL_PREVENTISTAS,
+  PROVEEDOR_SIN_BOLETA,
+  ReceptionCreateInput,
+  ReceptionDetail,
+  ReceptionExtractResponse,
+  ReceptionItemInput,
+  ReceptionSummary,
+  calcularProrrateoLive,
+  fechaHoyArgentina,
+} from "../types/receptions";
+import { getApiClient } from "../services/api";
+
+interface MerchandiseReceptionProps {
+  productos: Producto[];
+  proveedoresExistentes: string[];
+  onRefreshCatalog: () => Promise<void>;
+  onAddToast: (mensaje: string, tipo?: "info" | "success" | "warning" | "error") => void;
+  isDemo: boolean;
+}
+
+interface PendingFilePage {
+  id: string;
+  filename: string;
+  mime_type: string;
+  data_base64: string;
+  previewUrl: string | null;
+  sizeBytes: number;
+}
+
+interface DraftRow {
+  uid: string;
+  incluido: boolean;
+  codigo_proveedor: string;
+  descripcion_comprobante: string;
+  producto_id: number | null;
+  productSearch: string;
+  vinculo_memorizado: boolean;
+  es_informativo_cero: boolean;
+  es_desglose: boolean;
+  grupo_desglose: string | null;
+  cantidad_linea_original: number | null;
+  cantidad: string;
+  unidades_por_bulto: string;
+  importe_linea_raw: string;
+  tipo_costo: "normal" | "promo";
+  costo_normal_override: string;
+  actualizar_catalogo: boolean;
+  activar_como_actual: boolean;
+  // Alta inline de producto nuevo
+  crear_nuevo: boolean;
+  nuevo_nombre: string;
+  nuevo_categoria: string;
+  nuevo_unidad: string;
+  nuevo_precio_venta: string;
+}
+
+interface DesgloseDraftSub {
+  uid: string;
+  producto_id: number | null;
+  productSearch: string;
+  cantidad: string;
+  unidades_por_bulto: string;
+  porcentaje_importe: string;
+}
+
+const UNIDADES_VENTA = ["Unidad", "Kg", "100g", "Litro", "Hoja", "Paquete"];
+const MAX_UPLOAD_FILES = 6;
+
+function formatAr(val: number): string {
+  const num = Number(val || 0);
+  return num.toLocaleString("es-AR", {
+    minimumFractionDigits: Number.isInteger(num) ? 0 : 2,
+    maximumFractionDigits: 2,
+  });
+}
+
+function makeUid(prefix: string): string {
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+async function readFileAsBase64Raw(file: File): Promise<string> {
+  if (typeof file.arrayBuffer === "function") {
+    const buf = await file.arrayBuffer();
+    return arrayBufferToBase64(buf);
+  }
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const res = String(reader.result || "");
+      const idx = res.indexOf(",");
+      resolve(idx >= 0 ? res.slice(idx + 1) : res);
+    };
+    reader.onerror = () => reject(new Error("No se pudo leer el archivo seleccionado."));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function prepareFileForUpload(file: File): Promise<PendingFilePage> {
+  const isImage = file.type.startsWith("image/");
+  const isPdf = file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf");
+  const mime = isPdf ? "application/pdf" : file.type || "image/jpeg";
+  const isJsdom = typeof navigator !== "undefined" && /jsdom/i.test(navigator.userAgent || "");
+
+  // Comprimir imágenes pesadas (>350KB) en canvas cliente (max 1600px JPEG 0.82) en navegador real
+  if (isImage && !isJsdom && file.size > 350_000 && typeof document !== "undefined") {
+    try {
+      const compressed = await new Promise<{ base64: string; mime: string; dataUrl: string } | null>(
+        (resolve) => {
+          const url = URL.createObjectURL(file);
+          const img = new Image();
+          const timer = setTimeout(() => {
+            URL.revokeObjectURL(url);
+            resolve(null);
+          }, 2500);
+          img.onload = () => {
+            clearTimeout(timer);
+            try {
+              const maxDim = 1600;
+              let { width, height } = img;
+              if (width > maxDim || height > maxDim) {
+                const ratio = Math.min(maxDim / width, maxDim / height);
+                width = Math.max(1, Math.round(width * ratio));
+                height = Math.max(1, Math.round(height * ratio));
+              }
+              const canvas = document.createElement("canvas");
+              canvas.width = width;
+              canvas.height = height;
+              const ctx = canvas.getContext("2d");
+              if (!ctx) {
+                URL.revokeObjectURL(url);
+                resolve(null);
+                return;
+              }
+              ctx.drawImage(img, 0, 0, width, height);
+              const dataUrl = canvas.toDataURL("image/jpeg", 0.82);
+              const b64 = dataUrl.split(",")[1] || "";
+              URL.revokeObjectURL(url);
+              resolve(b64 ? { base64: b64, mime: "image/jpeg", dataUrl } : null);
+            } catch {
+              URL.revokeObjectURL(url);
+              resolve(null);
+            }
+          };
+          img.onerror = () => {
+            clearTimeout(timer);
+            URL.revokeObjectURL(url);
+            resolve(null);
+          };
+          img.src = url;
+        }
+      );
+
+      if (compressed) {
+        return {
+          id: makeUid("page"),
+          filename: file.name,
+          mime_type: compressed.mime,
+          data_base64: compressed.base64,
+          previewUrl: compressed.dataUrl,
+          sizeBytes: Math.floor((compressed.base64.length * 3) / 4),
+        };
+      }
+    } catch {
+      // Fallback al contenido original
+    }
+  }
+
+  const rawB64 = await readFileAsBase64Raw(file);
+  const previewUrl = isImage ? `data:${mime};base64,${rawB64}` : null;
+  return {
+    id: makeUid("page"),
+    filename: file.name,
+    mime_type: mime,
+    data_base64: rawB64,
+    previewUrl,
+    sizeBytes: file.size || Math.floor((rawB64.length * 3) / 4),
+  };
+}
+
+function createEmptyManualRow(): DraftRow {
+  return {
+    uid: makeUid("row"),
+    incluido: true,
+    codigo_proveedor: "",
+    descripcion_comprobante: "",
+    producto_id: null,
+    productSearch: "",
+    vinculo_memorizado: false,
+    es_informativo_cero: false,
+    es_desglose: false,
+    grupo_desglose: null,
+    cantidad_linea_original: null,
+    cantidad: "1",
+    unidades_por_bulto: "1",
+    importe_linea_raw: "",
+    tipo_costo: "normal",
+    costo_normal_override: "",
+    actualizar_catalogo: false,
+    activar_como_actual: true,
+    crear_nuevo: false,
+    nuevo_nombre: "",
+    nuevo_categoria: "Otros",
+    nuevo_unidad: "Unidad",
+    nuevo_precio_venta: "",
+  };
+}
+
+export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
+  productos,
+  proveedoresExistentes,
+  onRefreshCatalog,
+  onAddToast,
+  isDemo,
+}) => {
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // Modo superior: Nuevo Ingreso vs Historial
+  const [viewMode, setViewMode] = useState<"nuevo" | "historial">("nuevo");
+
+  // Estado de subida multiparte
+  const [pendingFiles, setPendingFiles] = useState<PendingFilePage[]>([]);
+  const [isExtracting, setIsExtracting] = useState(false);
+  const [extractError, setExtractError] = useState<string | null>(null);
+
+  // Estado de borrador activo (null => muestra tarjetas de entrada)
+  const [hasActiveDraft, setHasActiveDraft] = useState(false);
+  const [esSinBoleta, setEsSinBoleta] = useState(false);
+  const [fechaRecepcion, setFechaRecepcion] = useState<string>(() => fechaHoyArgentina());
+  const [preventista, setPreventista] = useState<string>("");
+  const [emisorRazonSocial, setEmisorRazonSocial] = useState<string | null>(null);
+  const [emisorCuit, setEmisorCuit] = useState<string | null>(null);
+  const [tipoComprobante, setTipoComprobante] = useState<string>("");
+  const [numeroComprobante, setNumeroComprobante] = useState<string>("");
+  const [condicionPago, setCondicionPago] = useState<string>("");
+  const [totalFinalStr, setTotalFinalStr] = useState<string>("");
+  const [totalFinalManualOverride, setTotalFinalManualOverride] = useState<boolean>(false);
+  const [observaciones, setObservaciones] = useState<string>("");
+  const [posibleDuplicado, setPosibleDuplicado] = useState<boolean>(false);
+  const [diferenciaMatematica, setDiferenciaMatematica] = useState<number>(0);
+  const [rows, setRows] = useState<DraftRow[]>([]);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [isSaving, setIsSaving] = useState<boolean>(false);
+
+  // Estado del editor de Desglose de combo
+  const [desgloseRowUid, setDesgloseRowUid] = useState<string | null>(null);
+  const [desgloseSubs, setDesgloseSubs] = useState<DesgloseDraftSub[]>([]);
+  const [desgloseError, setDesgloseError] = useState<string | null>(null);
+
+  // Estado de Historial de Recepciones
+  const [historyList, setHistoryList] = useState<ReceptionSummary[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyFilterProv, setHistoryFilterProv] = useState("TODOS");
+  const [historySearch, setHistorySearch] = useState("");
+  const [historyDesde, setHistoryDesde] = useState("");
+  const [historyHasta, setHistoryHasta] = useState("");
+  const [expandedDetailId, setExpandedDetailId] = useState<number | null>(null);
+  const [expandedDetail, setExpandedDetail] = useState<ReceptionDetail | null>(null);
+  const [loadingDetailId, setLoadingDetailId] = useState<number | null>(null);
+
+  // Lista combinada de preventistas para <datalist> y filtro historial
+  const preventistasDatalist = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of CANONICAL_PREVENTISTAS) {
+      map.set(p.toLowerCase(), p);
+    }
+    for (const p of proveedoresExistentes) {
+      if (p && p.trim()) map.set(p.trim().toLowerCase(), p.trim());
+    }
+    map.set(PROVEEDOR_SIN_BOLETA.toLowerCase(), PROVEEDOR_SIN_BOLETA);
+    return Array.from(map.values()).sort((a, b) => a.localeCompare(b, "es"));
+  }, [proveedoresExistentes]);
+
+  const productosPorId = useMemo(() => {
+    const map = new Map<number, Producto>();
+    for (const p of productos) {
+      map.set(p.id_producto, p);
+    }
+    return map;
+  }, [productos]);
+
+  const productosOrdenados = useMemo(() => {
+    return [...productos].sort((a, b) => a.nombre.localeCompare(b.nombre, "es"));
+  }, [productos]);
+
+  // Cálculo reactivo de prorrateo en tiempo real
+  const prorationInputRows = useMemo(() => {
+    return rows.map((r) => ({
+      incluido: r.incluido,
+      cantidad: Number(r.cantidad) > 0 ? Number(r.cantidad) : 1,
+      unidades_por_bulto: Number(r.unidades_por_bulto) > 0 ? Number(r.unidades_por_bulto) : 1,
+      importe_linea_raw: Number(r.importe_linea_raw) > 0 ? Number(r.importe_linea_raw) : 0,
+    }));
+  }, [rows]);
+
+  const parsedTotalFinalInput = useMemo(() => {
+    if (esSinBoleta && !totalFinalManualOverride) return null;
+    const trimmed = totalFinalStr.trim();
+    if (!trimmed) return null;
+    const n = Number(trimmed);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }, [esSinBoleta, totalFinalManualOverride, totalFinalStr]);
+
+  const liveProration = useMemo(() => {
+    return calcularProrrateoLive(prorationInputRows, parsedTotalFinalInput);
+  }, [prorationInputRows, parsedTotalFinalInput]);
+
+  // Carga del historial
+  const loadHistory = useCallback(async () => {
+    setHistoryLoading(true);
+    const api = getApiClient();
+    try {
+      const res = await api.listarRecepciones({
+        preventista: historyFilterProv !== "TODOS" ? historyFilterProv : undefined,
+        busqueda: historySearch.trim() || undefined,
+        desde: historyDesde || undefined,
+        hasta: historyHasta || undefined,
+      });
+      if (!mountedRef.current) return;
+      if (res.status === 200 && res.data) {
+        setHistoryList(res.data.recepciones);
+      } else if (res.error) {
+        onAddToast(res.error, "error");
+      }
+    } finally {
+      if (mountedRef.current) setHistoryLoading(false);
+    }
+  }, [historyFilterProv, historySearch, historyDesde, historyHasta, onAddToast]);
+
+  useEffect(() => {
+    if (viewMode === "historial") {
+      loadHistory();
+    }
+  }, [viewMode, loadHistory]);
+
+  // Manejo de archivos multiparte (PC + cámara móvil)
+  const handleAddFiles = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    setExtractError(null);
+    const remainingSlots = MAX_UPLOAD_FILES - pendingFiles.length;
+    if (remainingSlots <= 0) {
+      setExtractError(`Máximo ${MAX_UPLOAD_FILES} hojas/archivos por comprobante.`);
+      return;
+    }
+    const toProcess = Array.from(fileList).slice(0, remainingSlots);
+    const prepared: PendingFilePage[] = [];
+    for (const file of toProcess) {
+      try {
+        const page = await prepareFileForUpload(file);
+        prepared.push(page);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : "Error al procesar archivo.";
+        setExtractError(msg);
+      }
+    }
+    if (!mountedRef.current) return;
+    if (prepared.length > 0) {
+      setPendingFiles((prev) => [...prev, ...prepared].slice(0, MAX_UPLOAD_FILES));
+    }
+  };
+
+  const handleRemovePendingFile = (idx: number) => {
+    setPendingFiles((prev) => prev.filter((_, i) => i !== idx));
+    setExtractError(null);
+  };
+
+  // Hidratar pantalla de revisión desde respuesta de Gemini
+  const hydrateDraftFromExtraction = (data: ReceptionExtractResponse) => {
+    const newRows: DraftRow[] = [];
+
+    for (const item of data.items || []) {
+      // Si tiene desglose memorizado multi-producto, expandir automáticamente en sub-renglones
+      if (
+        item.es_desglose &&
+        Array.isArray(item.desglose_sugerido) &&
+        item.desglose_sugerido.length > 0
+      ) {
+        const grupoId = makeUid("grp");
+        const totalPct = item.desglose_sugerido.reduce(
+          (acc, s) => acc + (Number(s.porcentaje_importe) || 0),
+          0
+        );
+        const rawCentsTotal = Math.round((item.importe_linea_raw || 0) * 100);
+        let allocatedCents = 0;
+
+        item.desglose_sugerido.forEach((sub, sIdx) => {
+          const isLast = sIdx === item.desglose_sugerido!.length - 1;
+          const pct = totalPct > 0 ? (Number(sub.porcentaje_importe) || 0) / totalPct : 1 / item.desglose_sugerido!.length;
+          const subRawCents = isLast
+            ? rawCentsTotal - allocatedCents
+            : Math.round(rawCentsTotal * pct);
+          allocatedCents += subRawCents;
+
+          const subCant = Number(((item.cantidad || 1) * (sub.multiplicador_cantidad || 1)).toFixed(4));
+          newRows.push({
+            uid: makeUid("row"),
+            incluido: item.incluido,
+            codigo_proveedor: item.codigo_proveedor || "",
+            descripcion_comprobante: item.descripcion,
+            producto_id: sub.producto_id ?? null,
+            productSearch: "",
+            vinculo_memorizado: true,
+            es_informativo_cero: item.es_informativo_cero,
+            es_desglose: true,
+            grupo_desglose: grupoId,
+            cantidad_linea_original: item.cantidad || 1,
+            cantidad: String(subCant > 0 ? subCant : 1),
+            unidades_por_bulto: String(sub.unidades_por_bulto || 1),
+            importe_linea_raw: String(Number((subRawCents / 100).toFixed(2))),
+            tipo_costo: "normal",
+            costo_normal_override: "",
+            actualizar_catalogo: sub.producto_id != null,
+            activar_como_actual: true,
+            crear_nuevo: false,
+            nuevo_nombre: item.descripcion,
+            nuevo_categoria: "Otros",
+            nuevo_unidad: "Unidad",
+            nuevo_precio_venta: "",
+          });
+        });
+      } else {
+        newRows.push({
+          uid: makeUid("row"),
+          incluido: item.incluido,
+          codigo_proveedor: item.codigo_proveedor || "",
+          descripcion_comprobante: item.descripcion,
+          producto_id: item.producto_id ?? null,
+          productSearch: "",
+          vinculo_memorizado: Boolean(item.vinculo_memorizado),
+          es_informativo_cero: Boolean(item.es_informativo_cero),
+          es_desglose: false,
+          grupo_desglose: null,
+          cantidad_linea_original: null,
+          cantidad: String(item.cantidad || 1),
+          unidades_por_bulto: String(item.unidades_por_bulto || 1),
+          importe_linea_raw: String(item.importe_linea_raw ?? 0),
+          tipo_costo: "normal",
+          costo_normal_override: "",
+          actualizar_catalogo: item.producto_id != null,
+          activar_como_actual: true,
+          crear_nuevo: false,
+          nuevo_nombre: item.descripcion,
+          nuevo_categoria: "Otros",
+          nuevo_unidad: "Unidad",
+          nuevo_precio_venta: "",
+        });
+      }
+    }
+
+    setEsSinBoleta(false);
+    setFechaRecepcion(data.fecha_recepcion || fechaHoyArgentina());
+    setPreventista(data.preventista_sugerido || "");
+    setEmisorRazonSocial(data.emisor_razon_social ?? null);
+    setEmisorCuit(data.emisor_cuit ?? null);
+    setTipoComprobante(data.tipo_comprobante || "");
+    setNumeroComprobante(data.numero_comprobante || "");
+    setCondicionPago(data.condicion_pago || "");
+    setTotalFinalStr(data.total_final ? String(data.total_final) : "");
+    setTotalFinalManualOverride(true);
+    setObservaciones(data.observaciones_extraccion || "");
+    setPosibleDuplicado(Boolean(data.posible_duplicado));
+    setDiferenciaMatematica(Number(data.diferencia_matematica || 0));
+    setRows(newRows.length > 0 ? newRows : [createEmptyManualRow()]);
+    setSaveError(null);
+    setDesgloseRowUid(null);
+    setHasActiveDraft(true);
+  };
+
+  // Invocar Gemini API en backend (solo en memoria)
+  const handleAnalyzeWithGemini = async () => {
+    if (pendingFiles.length === 0 || isExtracting) return;
+    setExtractError(null);
+    setIsExtracting(true);
+    const api = getApiClient();
+    try {
+      const res = await api.extraerRecepcion({
+        files: pendingFiles.map((f) => ({
+          mime_type: f.mime_type,
+          data_base64: f.data_base64,
+          filename: f.filename,
+        })),
+      });
+      if (!mountedRef.current) return;
+      if (res.status === 200 && res.data) {
+        hydrateDraftFromExtraction(res.data);
+        // Descartar inmediatamente archivos de la memoria del navegador
+        setPendingFiles([]);
+        onAddToast(
+          `Comprobante analizado (${res.data.items.length} renglones detectados). Revisá antes de confirmar.`,
+          "info"
+        );
+      } else {
+        setExtractError(res.error || "No se pudo analizar el comprobante con Gemini.");
+      }
+    } catch (err: unknown) {
+      if (mountedRef.current) {
+        setExtractError(err instanceof Error ? err.message : "Error de conexión al analizar.");
+      }
+    } finally {
+      if (mountedRef.current) setIsExtracting(false);
+    }
+  };
+
+  // Abrir modo Carga Manual (Sin boleta -> Vendedor Ambulante, 100% offline/local)
+  const handleStartManual = () => {
+    setExtractError(null);
+    setSaveError(null);
+    setPendingFiles([]);
+    setEsSinBoleta(true);
+    setFechaRecepcion(fechaHoyArgentina());
+    setPreventista(PROVEEDOR_SIN_BOLETA);
+    setEmisorRazonSocial(null);
+    setEmisorCuit(null);
+    setTipoComprobante("SIN BOLETA");
+    setNumeroComprobante("");
+    setCondicionPago("CONTADO");
+    setTotalFinalStr("");
+    setTotalFinalManualOverride(false);
+    setObservaciones("");
+    setPosibleDuplicado(false);
+    setDiferenciaMatematica(0);
+    setRows([createEmptyManualRow()]);
+    setDesgloseRowUid(null);
+    setHasActiveDraft(true);
+  };
+
+  const handleResetDraft = () => {
+    setHasActiveDraft(false);
+    setRows([]);
+    setSaveError(null);
+    setDesgloseRowUid(null);
+    setPosibleDuplicado(false);
+  };
+
+  const updateRow = (uid: string, patch: Partial<DraftRow>) => {
+    setRows((prev) => prev.map((r) => (r.uid === uid ? { ...r, ...patch } : r)));
+  };
+
+  const handleSelectProductForRow = (uid: string, valStr: string) => {
+    const pid = valStr ? Number(valStr) : null;
+    updateRow(uid, {
+      producto_id: pid,
+      crear_nuevo: false,
+      actualizar_catalogo: pid !== null,
+      activar_como_actual: true,
+    });
+  };
+
+  const handleToggleCreateNew = (row: DraftRow) => {
+    const next = !row.crear_nuevo;
+    updateRow(row.uid, {
+      crear_nuevo: next,
+      producto_id: next ? null : row.producto_id,
+      nuevo_nombre: next ? (row.nuevo_nombre || row.descripcion_comprobante) : row.nuevo_nombre,
+      actualizar_catalogo: next ? true : row.producto_id !== null,
+      activar_como_actual: true,
+    });
+  };
+
+  const handleRemoveRow = (uid: string) => {
+    setRows((prev) => (prev.length > 1 ? prev.filter((r) => r.uid !== uid) : prev));
+    if (desgloseRowUid === uid) setDesgloseRowUid(null);
+  };
+
+  // Abrir editor de Desglose de combo para un renglón
+  const handleOpenDesglose = (row: DraftRow) => {
+    setDesgloseError(null);
+    setDesgloseRowUid(row.uid);
+    setDesgloseSubs([
+      {
+        uid: makeUid("sub"),
+        producto_id: row.producto_id,
+        productSearch: "",
+        cantidad: row.cantidad || "1",
+        unidades_por_bulto: row.unidades_por_bulto || "1",
+        porcentaje_importe: "100",
+      },
+    ]);
+  };
+
+  const handleAddDesgloseSub = () => {
+    setDesgloseSubs((prev) => {
+      const nextCount = prev.length + 1;
+      const evenPct = Number((100 / nextCount).toFixed(2));
+      const updated = prev.map((s) => ({ ...s, porcentaje_importe: String(evenPct) }));
+      const sumSoFar = evenPct * prev.length;
+      const lastPct = Number((100 - sumSoFar).toFixed(2));
+      return [
+        ...updated,
+        {
+          uid: makeUid("sub"),
+          producto_id: null,
+          productSearch: "",
+          cantidad: "1",
+          unidades_por_bulto: "1",
+          porcentaje_importe: String(lastPct > 0 ? lastPct : evenPct),
+        },
+      ];
+    });
+  };
+
+  const handleApplyDesglose = (parentUid: string) => {
+    setDesgloseError(null);
+    const parentRow = rows.find((r) => r.uid === parentUid);
+    if (!parentRow) return;
+
+    if (desgloseSubs.length === 0) {
+      setDesgloseError("Agregá al menos un producto al desglose.");
+      return;
+    }
+
+    let sumPct = 0;
+    for (const s of desgloseSubs) {
+      if (s.producto_id === null) {
+        setDesgloseError("Seleccioná el producto del catálogo para cada componente del desglose.");
+        return;
+      }
+      const c = Number(s.cantidad);
+      const b = Number(s.unidades_por_bulto);
+      const p = Number(s.porcentaje_importe);
+      if (!Number.isFinite(c) || c <= 0 || !Number.isFinite(b) || b <= 0) {
+        setDesgloseError("Cantidad y Unid./Bulto deben ser mayores a 0.");
+        return;
+      }
+      if (!Number.isFinite(p) || p <= 0) {
+        setDesgloseError("El porcentaje de reparto debe ser mayor a 0.");
+        return;
+      }
+      sumPct += p;
+    }
+
+    if (Math.abs(sumPct - 100) > 0.5) {
+      setDesgloseError(`La suma de porcentajes debe ser 100% (actual: ${sumPct.toFixed(2)}%).`);
+      return;
+    }
+
+    const grupoId = parentRow.grupo_desglose || makeUid("grp");
+    const parentRawCents = Math.round((Number(parentRow.importe_linea_raw) || 0) * 100);
+    const parentCant = Number(parentRow.cantidad) > 0 ? Number(parentRow.cantidad) : 1;
+    let allocated = 0;
+
+    const expandedRows: DraftRow[] = desgloseSubs.map((sub, idx) => {
+      const isLast = idx === desgloseSubs.length - 1;
+      const pctNorm = Number(sub.porcentaje_importe) / sumPct;
+      const subCents = isLast ? parentRawCents - allocated : Math.round(parentRawCents * pctNorm);
+      allocated += subCents;
+
+      return {
+        uid: makeUid("row"),
+        incluido: true,
+        codigo_proveedor: parentRow.codigo_proveedor,
+        descripcion_comprobante: parentRow.descripcion_comprobante,
+        producto_id: sub.producto_id,
+        productSearch: "",
+        vinculo_memorizado: parentRow.vinculo_memorizado,
+        es_informativo_cero: false,
+        es_desglose: true,
+        grupo_desglose: grupoId,
+        cantidad_linea_original: parentCant,
+        cantidad: sub.cantidad,
+        unidades_por_bulto: sub.unidades_por_bulto,
+        importe_linea_raw: String(Number((subCents / 100).toFixed(2))),
+        tipo_costo: parentRow.tipo_costo,
+        costo_normal_override: "",
+        actualizar_catalogo: true,
+        activar_como_actual: true,
+        crear_nuevo: false,
+        nuevo_nombre: "",
+        nuevo_categoria: "Otros",
+        nuevo_unidad: "Unidad",
+        nuevo_precio_venta: "",
+      };
+    });
+
+    setRows((prev) => {
+      const idx = prev.findIndex((r) => r.uid === parentUid);
+      if (idx === -1) return prev;
+      return [...prev.slice(0, idx), ...expandedRows, ...prev.slice(idx + 1)];
+    });
+    setDesgloseRowUid(null);
+    setDesgloseSubs([]);
+  };
+
+  // Determinar si un renglón en Promo requiere pedir Costo Normal inline
+  const getExistingNormalCostForRow = (row: DraftRow): number | null => {
+    if (row.producto_id === null) return null;
+    const prod = productosPorId.get(row.producto_id);
+    if (!prod) return null;
+    const provTarget = (esSinBoleta ? PROVEEDOR_SIN_BOLETA : preventista).trim().toLowerCase();
+    const supMatch = (prod.proveedores || []).find(
+      (s) => s.proveedor.trim().toLowerCase() === provTarget
+    );
+    if (supMatch) {
+      return Number(supMatch.costo_normal ?? supMatch.costo ?? 0);
+    }
+    return Number(prod.costo_normal ?? prod.costo ?? 0);
+  };
+
+  // Confirmar y Guardar Recepción
+  const handleSaveReception = async () => {
+    if (isSaving) return;
+    setSaveError(null);
+
+    const provFinal = esSinBoleta ? PROVEEDOR_SIN_BOLETA : preventista.trim();
+    if (!provFinal) {
+      setSaveError("Ingresá o seleccioná el preventista antes de guardar.");
+      return;
+    }
+
+    const activePairs = rows
+      .map((r, idx) => ({ row: r, computed: liveProration.items[idx] }))
+      .filter(({ row }) => row.incluido);
+
+    if (activePairs.length === 0) {
+      setSaveError("Debe haber al menos un ítem incluido para guardar la recepción.");
+      return;
+    }
+
+    const itemsPayload: ReceptionItemInput[] = [];
+    for (let i = 0; i < activePairs.length; i++) {
+      const { row, computed } = activePairs[i];
+      const desc = row.descripcion_comprobante.trim();
+      if (!desc) {
+        setSaveError(`Renglón #${i + 1}: la descripción no puede estar vacía.`);
+        return;
+      }
+      const cant = Number(row.cantidad);
+      const bulto = Number(row.unidades_por_bulto);
+      if (!Number.isFinite(cant) || cant <= 0 || !Number.isFinite(bulto) || bulto <= 0) {
+        setSaveError(`Renglón #${i + 1}: cantidad y unidades/bulto deben ser mayores a 0.`);
+        return;
+      }
+
+      const costoFinal = computed.costo_unitario_final;
+      let crearNuevoPayload = null;
+      let cnOverride: number | null = null;
+
+      if (row.crear_nuevo) {
+        const nom = row.nuevo_nombre.trim();
+        const pv = Number(row.nuevo_precio_venta);
+        if (!nom) {
+          setSaveError(`Renglón #${i + 1}: ingresá el nombre del producto nuevo.`);
+          return;
+        }
+        if (!Number.isFinite(pv) || pv <= 0) {
+          setSaveError(`Renglón #${i + 1}: ingresá un precio de venta válido mayor a 0.`);
+          return;
+        }
+        if (row.tipo_costo === "promo") {
+          const cn = Number(row.costo_normal_override);
+          if (!Number.isFinite(cn) || cn <= costoFinal) {
+            setSaveError(
+              `Renglón #${i + 1}: en Promo, el Costo Normal ($${row.costo_normal_override || 0}) debe ser estrictamente mayor al costo promocional ($${formatAr(costoFinal)}).`
+            );
+            return;
+          }
+          cnOverride = Number(cn.toFixed(2));
+        }
+        crearNuevoPayload = {
+          nombre: nom,
+          categoria: row.nuevo_categoria || "Otros",
+          unidad: row.nuevo_unidad || "Unidad",
+          precio_venta: Math.round(pv),
+          costo_normal_opcional: cnOverride,
+        };
+      } else if (row.producto_id !== null && row.actualizar_catalogo && row.tipo_costo === "promo") {
+        const overrideStr = row.costo_normal_override.trim();
+        if (overrideStr !== "") {
+          const cn = Number(overrideStr);
+          if (!Number.isFinite(cn) || cn <= costoFinal) {
+            setSaveError(
+              `Renglón #${i + 1}: el Costo Normal debe ser estrictamente mayor al costo promocional ($${formatAr(costoFinal)}).`
+            );
+            return;
+          }
+          cnOverride = Number(cn.toFixed(2));
+        } else {
+          const existingCn = getExistingNormalCostForRow(row);
+          if (existingCn === null || existingCn <= costoFinal) {
+            setSaveError(
+              `Renglón #${i + 1}: el producto no tiene un Costo Normal mayor a $${formatAr(costoFinal)}. Ingresá el Costo Normal (sin desc.).`
+            );
+            return;
+          }
+        }
+      }
+
+      const prodObj = row.producto_id !== null ? productosPorId.get(row.producto_id) : undefined;
+      itemsPayload.push({
+        incluido: true,
+        codigo_proveedor: row.codigo_proveedor.trim() || null,
+        descripcion_comprobante: desc,
+        producto_id: row.crear_nuevo ? null : row.producto_id,
+        producto_nombre: row.crear_nuevo ? row.nuevo_nombre.trim() : prodObj?.nombre ?? null,
+        crear_producto_nuevo: crearNuevoPayload,
+        es_desglose: row.es_desglose,
+        grupo_desglose: row.grupo_desglose,
+        cantidad_linea_original: row.cantidad_linea_original,
+        cantidad: cant,
+        unidades_por_bulto: bulto,
+        importe_linea_raw: Number((Number(row.importe_linea_raw) || 0).toFixed(2)),
+        importe_prorrateado: computed.importe_prorrateado,
+        costo_unitario_final: costoFinal,
+        tipo_costo: row.tipo_costo,
+        costo_normal_override: cnOverride,
+        actualizar_catalogo: row.crear_nuevo ? true : row.actualizar_catalogo,
+        activar_como_actual: row.activar_como_actual,
+      });
+    }
+
+    const payload: ReceptionCreateInput = {
+      fecha_recepcion: fechaRecepcion || fechaHoyArgentina(),
+      preventista: provFinal,
+      es_sin_boleta: esSinBoleta,
+      emisor_razon_social: esSinBoleta ? null : emisorRazonSocial,
+      emisor_cuit: esSinBoleta ? null : emisorCuit,
+      tipo_comprobante: tipoComprobante.trim() || (esSinBoleta ? "SIN BOLETA" : null),
+      numero_comprobante: esSinBoleta ? null : numeroComprobante.trim() || null,
+      condicion_pago: condicionPago.trim() || null,
+      subtotal_raw: liveProration.sumaSubtotalesActivos,
+      impuestos_percepciones: liveProration.diferenciaProrrateo,
+      total_final: liveProration.totalFinalEfectivo,
+      observaciones: observaciones.trim() || null,
+      items: itemsPayload,
+    };
+
+    setIsSaving(true);
+    const api = getApiClient();
+    try {
+      const res = await api.guardarRecepcion(payload);
+      if (!mountedRef.current) return;
+      if ((res.status === 200 || res.status === 201) && res.data) {
+        await onRefreshCatalog();
+        if (!mountedRef.current) return;
+        const { costos_actualizados, productos_creados } = res.data;
+        const partes = ["Recepción guardada"];
+        if (costos_actualizados > 0) {
+          partes.push(`${costos_actualizados} ${costos_actualizados === 1 ? "costo actualizado" : "costos actualizados"}`);
+        }
+        if (productos_creados > 0) {
+          partes.push(`${productos_creados} ${productos_creados === 1 ? "producto creado" : "productos creados"}`);
+        }
+        onAddToast(partes.join(" · "), "success");
+        handleResetDraft();
+        setViewMode("historial");
+      } else {
+        setSaveError(res.error || "No se pudo guardar la recepción.");
+      }
+    } catch (err: unknown) {
+      if (mountedRef.current) {
+        setSaveError(err instanceof Error ? err.message : "Error inesperado al guardar.");
+      }
+    } finally {
+      if (mountedRef.current) setIsSaving(false);
+    }
+  };
+
+  // Historial: ver detalle expandible y eliminar
+  const handleToggleDetail = async (id: number) => {
+    if (expandedDetailId === id) {
+      setExpandedDetailId(null);
+      setExpandedDetail(null);
+      return;
+    }
+    setLoadingDetailId(id);
+    const api = getApiClient();
+    try {
+      const res = await api.obtenerRecepcionDetalle(id);
+      if (!mountedRef.current) return;
+      if (res.status === 200 && res.data) {
+        setExpandedDetailId(id);
+        setExpandedDetail(res.data);
+      } else {
+        onAddToast(res.error || "No se pudo cargar el detalle.", "error");
+      }
+    } finally {
+      if (mountedRef.current) setLoadingDetailId(null);
+    }
+  };
+
+  const handleDeleteReception = async (rec: ReceptionSummary) => {
+    const ok =
+      typeof window !== "undefined" && typeof window.confirm === "function"
+        ? window.confirm(
+            `¿Eliminar la recepción #${rec.id} de "${rec.preventista}" ($${formatAr(rec.total_final)})?\n\nEsto borra el registro de recepción sin modificar productos ni ventas históricas.`
+          )
+        : true;
+    if (!ok) return;
+
+    const api = getApiClient();
+    const res = await api.eliminarRecepcion(rec.id);
+    if (!mountedRef.current) return;
+    if (res.status === 200) {
+      onAddToast(`Recepción #${rec.id} eliminada.`, "info");
+      if (expandedDetailId === rec.id) {
+        setExpandedDetailId(null);
+        setExpandedDetail(null);
+      }
+      await loadHistory();
+    } else {
+      onAddToast(res.error || "No se pudo eliminar la recepción.", "error");
+    }
+  };
+
+  const showLiveProrationBadge =
+    liveProration.activosCount > 0 && Math.abs(liveProration.diferenciaProrrateo) >= 0.01;
+
+  return (
+    <div className="space-y-4" data-testid="merchandise-reception-container">
+      {/* Selector de modo: Nuevo Ingreso vs Historial */}
+      <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#E5D9CF] dark:border-[#3A3F48]">
+        <div className="inline-flex rounded-xl p-1 bg-[#F5EFE7] dark:bg-[#1D2026] border border-[#E5D9CF] dark:border-[#3A3F48]">
+          <button
+            type="button"
+            onClick={() => setViewMode("nuevo")}
+            className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+              viewMode === "nuevo"
+                ? "bg-[#C64F32] dark:bg-[#E66F50] text-white shadow-sm"
+                : "text-stone-600 dark:text-stone-300 hover:text-stone-900 dark:hover:text-white"
+            }`}
+            data-testid="reception-mode-new"
+          >
+            ➕ Nuevo Ingreso
+          </button>
+          <button
+            type="button"
+            onClick={() => setViewMode("historial")}
+            className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+              viewMode === "historial"
+                ? "bg-[#C64F32] dark:bg-[#E66F50] text-white shadow-sm"
+                : "text-stone-600 dark:text-stone-300 hover:text-stone-900 dark:hover:text-white"
+            }`}
+            data-testid="reception-mode-history"
+          >
+            📋 Historial de Recepciones
+          </button>
+        </div>
+
+        <span className="text-[11px] text-stone-500 dark:text-stone-400">
+          {isDemo
+            ? "🧪 Modo Demo: recepciones locales simuladas"
+            : "🔒 Procesamiento en memoria: nunca se almacenan PDFs ni fotos"}
+        </span>
+      </div>
+
+      {/* ================================================================== */}
+      {/* MODO 1: NUEVO INGRESO                                              */}
+      {/* ================================================================== */}
+      {viewMode === "nuevo" && !hasActiveDraft && (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4" data-testid="reception-entry-cards">
+          {/* Tarjeta 1: Escanear / Subir Comprobante */}
+          <div
+            className="p-5 rounded-2xl border border-[#E5D9CF] dark:border-[#3A3F48] bg-white dark:bg-[#25282E] shadow-sm space-y-4"
+            data-testid="card-upload-invoice"
+          >
+            <div>
+              <h3 className="text-base font-bold text-[#292522] dark:text-[#F4F0EA]">
+                📄 Escanear / Subir Comprobante (Gemini)
+              </h3>
+              <p className="text-xs text-stone-500 dark:text-stone-400 mt-1">
+                Subí 1 o varias hojas (PDF o fotos de celular, hasta {MAX_UPLOAD_FILES} páginas). Se leen en memoria y se descartan al instante.
+              </p>
+            </div>
+
+            {extractError && (
+              <div className="alert-box-error text-xs py-2 px-3" data-testid="extract-error-banner">
+                ⚠️ {extractError}
+              </div>
+            )}
+
+            <div className="flex flex-wrap gap-2">
+              <label className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold bg-[#F5EFE7] dark:bg-[#1D2026] text-[#292522] dark:text-[#F4F0EA] border border-[#E5D9CF] dark:border-[#3A3F48] hover:border-[#C64F32] cursor-pointer transition-colors">
+                📁 Seleccionar PDF / Fotos
+                <input
+                  type="file"
+                  accept="application/pdf,image/*"
+                  multiple
+                  className="hidden"
+                  onChange={(e) => {
+                    handleAddFiles(e.target.files);
+                    e.target.value = "";
+                  }}
+                  data-testid="input-reception-files"
+                />
+              </label>
+
+              <label className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/35 hover:bg-amber-500/25 cursor-pointer transition-colors">
+                📷 Tomar Foto
+                <input
+                  type="file"
+                  accept="image/*"
+                  capture="environment"
+                  className="hidden"
+                  onChange={(e) => {
+                    handleAddFiles(e.target.files);
+                    e.target.value = "";
+                  }}
+                  data-testid="input-reception-camera"
+                />
+              </label>
+            </div>
+
+            {/* Vista previa de hojas cargadas */}
+            {pendingFiles.length > 0 && (
+              <div className="space-y-2" data-testid="pending-files-list">
+                <div className="text-[11px] font-semibold text-stone-500 dark:text-stone-400">
+                  Páginas listas ({pendingFiles.length}/{MAX_UPLOAD_FILES}):
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                  {pendingFiles.map((page, idx) => (
+                    <div
+                      key={page.id}
+                      className="relative p-2 rounded-xl border border-[#E5D9CF] dark:border-[#3A3F48] bg-[#FAF7F2] dark:bg-[#1D2026] flex flex-col items-center gap-1"
+                      data-testid={`pending-file-item-${idx}`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleRemovePendingFile(idx)}
+                        aria-label={`Quitar hoja ${idx + 1}`}
+                        className="absolute -top-2 -right-2 h-6 w-6 rounded-full bg-rose-600 text-white text-xs font-bold flex items-center justify-center shadow cursor-pointer hover:bg-rose-700"
+                        data-testid={`btn-remove-file-${idx}`}
+                      >
+                        ×
+                      </button>
+                      {page.previewUrl ? (
+                        <img
+                          src={page.previewUrl}
+                          alt={`Hoja ${idx + 1}`}
+                          className="h-14 w-full object-cover rounded-lg"
+                        />
+                      ) : (
+                        <div className="h-14 w-full flex items-center justify-center rounded-lg bg-stone-200/70 dark:bg-stone-800 text-lg">
+                          📑 PDF
+                        </div>
+                      )}
+                      <span className="text-[11px] font-semibold text-stone-700 dark:text-stone-200 truncate w-full text-center">
+                        Hoja {idx + 1} · {page.filename}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={handleAnalyzeWithGemini}
+              disabled={pendingFiles.length === 0 || isExtracting}
+              className="w-full py-2.5 px-4 rounded-xl text-sm font-bold bg-[#C64F32] dark:bg-[#E66F50] text-white hover:opacity-90 disabled:opacity-50 cursor-pointer transition-opacity"
+              data-testid="btn-analyze-gemini"
+            >
+              {isExtracting ? "⏳ Analizando con Gemini 2.5 Flash..." : "✨ Analizar con Gemini"}
+            </button>
+          </div>
+
+          {/* Tarjeta 2: Carga Manual (Sin boleta) */}
+          <div
+            className="p-5 rounded-2xl border border-[#E5D9CF] dark:border-[#3A3F48] bg-white dark:bg-[#25282E] shadow-sm flex flex-col justify-between gap-4"
+            data-testid="card-manual-reception"
+          >
+            <div>
+              <h3 className="text-base font-bold text-[#292522] dark:text-[#F4F0EA]">
+                📝 Carga Manual (Sin boleta)
+              </h3>
+              <p className="text-xs text-stone-500 dark:text-stone-400 mt-1">
+                Para compras rápidas a vendedores ambulantes o sin comprobante impreso. Funciona 100% local sin depender de Gemini API.
+              </p>
+              <ul className="mt-3 space-y-1 text-xs text-stone-600 dark:text-stone-300">
+                <li>• Asigna automáticamente proveedor <strong>{PROVEEDOR_SIN_BOLETA}</strong></li>
+                <li>• Permite anotar nombre del vendedor o detalle en <em>Observaciones</em></li>
+                <li>• Actualiza costos del catálogo y permite crear productos inline</li>
+              </ul>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleStartManual}
+              className="w-full py-2.5 px-4 rounded-xl text-sm font-bold bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer transition-colors"
+              data-testid="btn-start-manual-reception"
+            >
+              📝 Carga Manual (Sin boleta)
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================== */}
+      {/* PANTALLA DE REVISIÓN Y PRORRATEO                                   */}
+      {/* ================================================================== */}
+      {viewMode === "nuevo" && hasActiveDraft && (
+        <div
+          className="space-y-4 p-4 rounded-2xl border border-[#E5D9CF] dark:border-[#3A3F48] bg-white dark:bg-[#25282E] shadow-sm"
+          data-testid="reception-review-panel"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#E5D9CF] dark:border-[#3A3F48]">
+            <div className="flex items-center gap-2 flex-wrap">
+              <h3 className="text-base font-bold text-[#292522] dark:text-[#F4F0EA]">
+                {esSinBoleta
+                  ? "📝 Recepción Manual — Vendedor Ambulante"
+                  : "🧾 Revisión y Prorrateo de Comprobante"}
+              </h3>
+              {esSinBoleta && (
+                <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/35">
+                  Sin boleta · Local
+                </span>
+              )}
+              {posibleDuplicado && (
+                <span
+                  className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/20 text-amber-800 dark:text-amber-300 border border-amber-500/40"
+                  data-testid="badge-duplicate-warning"
+                >
+                  ⚠️ Posible comprobante duplicado para este preventista
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={handleResetDraft}
+              className="px-3 py-1 rounded-lg text-xs font-semibold bg-stone-200/80 dark:bg-stone-700 text-stone-700 dark:text-stone-200 hover:bg-stone-300 dark:hover:bg-stone-600 cursor-pointer"
+              data-testid="btn-cancel-reception-draft"
+            >
+              ← Volver / Nueva carga
+            </button>
+          </div>
+
+          {saveError && (
+            <div className="alert-box-error text-xs py-2 px-3" data-testid="reception-save-error">
+              ⚠️ {saveError}
+            </div>
+          )}
+
+          {/* Cabecera compacta */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
+            <div>
+              <label className="block text-[11px] font-semibold text-stone-600 dark:text-stone-300 mb-1">
+                Fecha de recepción *
+              </label>
+              <input
+                type="date"
+                className="form-input !h-9 !py-1 text-xs w-full"
+                value={fechaRecepcion}
+                onChange={(e) => setFechaRecepcion(e.target.value)}
+                data-testid="input-rec-fecha"
+              />
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-semibold text-stone-600 dark:text-stone-300 mb-1">
+                Preventista *
+              </label>
+              <input
+                type="text"
+                list="rec-preventistas-list"
+                className="form-input !h-9 !py-1 text-xs w-full"
+                value={esSinBoleta ? PROVEEDOR_SIN_BOLETA : preventista}
+                readOnly={esSinBoleta}
+                disabled={esSinBoleta}
+                placeholder="Ej: Coca Cola, Arcor..."
+                onChange={(e) => setPreventista(e.target.value)}
+                data-testid="input-rec-preventista"
+              />
+              <datalist id="rec-preventistas-list">
+                {preventistasDatalist.map((p) => (
+                  <option key={p} value={p} />
+                ))}
+              </datalist>
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-semibold text-stone-600 dark:text-stone-300 mb-1">
+                N° Comprobante
+              </label>
+              <input
+                type="text"
+                className="form-input !h-9 !py-1 text-xs w-full"
+                placeholder={esSinBoleta ? "Sin boleta" : "Ej: 0001-00045812"}
+                disabled={esSinBoleta}
+                value={numeroComprobante}
+                onChange={(e) => setNumeroComprobante(e.target.value)}
+                data-testid="input-rec-comprobante"
+              />
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-semibold text-stone-600 dark:text-stone-300 mb-1">
+                Condición de pago
+              </label>
+              <input
+                type="text"
+                className="form-input !h-9 !py-1 text-xs w-full"
+                placeholder="Contado / Cta. Cte."
+                value={condicionPago}
+                onChange={(e) => setCondicionPago(e.target.value)}
+                data-testid="input-rec-condicion"
+              />
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-semibold text-stone-600 dark:text-stone-300 mb-1">
+                Total Final ($) *
+              </label>
+              <input
+                type="number"
+                min="0"
+                step="0.01"
+                className="form-input !h-9 !py-1 text-xs w-full font-bold"
+                placeholder={String(liveProration.sumaSubtotalesActivos || 0)}
+                value={
+                  esSinBoleta && !totalFinalManualOverride
+                    ? liveProration.sumaSubtotalesActivos > 0
+                      ? String(liveProration.sumaSubtotalesActivos)
+                      : ""
+                    : totalFinalStr
+                }
+                onChange={(e) => {
+                  setTotalFinalManualOverride(true);
+                  setTotalFinalStr(e.target.value);
+                }}
+                data-testid="input-rec-total-final"
+              />
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-semibold text-stone-600 dark:text-stone-300 mb-1">
+                Observaciones
+              </label>
+              <input
+                type="text"
+                className="form-input !h-9 !py-1 text-xs w-full"
+                placeholder={esSinBoleta ? "Nombre del vendedor / detalle" : "Notas opcionales"}
+                value={observaciones}
+                onChange={(e) => setObservaciones(e.target.value)}
+                data-testid="input-rec-observaciones"
+              />
+            </div>
+          </div>
+
+          {/* Indicador de prorrateo en vivo */}
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs px-3 py-2 rounded-xl bg-[#FAF7F2] dark:bg-[#1D2026] border border-[#E5D9CF] dark:border-[#3A3F48]">
+            <div className="flex flex-wrap items-center gap-3">
+              <span>
+                Suma renglones activos: <strong>${formatAr(liveProration.sumaSubtotalesActivos)}</strong>
+              </span>
+              <span>
+                Total Final a prorratear: <strong>${formatAr(liveProration.totalFinalEfectivo)}</strong>
+              </span>
+              {showLiveProrationBadge && (
+                <span
+                  className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-sky-500/15 text-sky-800 dark:text-sky-300 border border-sky-500/35"
+                  data-testid="proration-live-badge"
+                >
+                  ⚖️ Prorrateo activo: {liveProration.diferenciaProrrateo >= 0 ? "+" : "-"}$
+                  {formatAr(Math.abs(liveProration.diferenciaProrrateo))} (
+                  {liveProration.porcentajeProrrateo >= 0 ? "+" : ""}
+                  {liveProration.porcentajeProrrateo}%) distribuidos entre {liveProration.activosCount}{" "}
+                  {liveProration.activosCount === 1 ? "ítem" : "ítems"}
+                </span>
+              )}
+              {Math.abs(diferenciaMatematica) > 0.05 && (
+                <span className="text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+                  ℹ️ Dif. lectura original: ${formatAr(diferenciaMatematica)}
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setRows((prev) => [...prev, createEmptyManualRow()])}
+              className="px-2.5 py-1 rounded-lg text-xs font-bold bg-[#F5EFE7] dark:bg-[#2E333C] text-[#292522] dark:text-[#F4F0EA] border border-[#E5D9CF] dark:border-[#3A3F48] hover:border-[#C64F32] cursor-pointer"
+              data-testid="btn-add-reception-row"
+            >
+              + Agregar renglón
+            </button>
+          </div>
+
+          {/* Tabla de ítems revisables */}
+          <div className="overflow-x-auto">
+            <table
+              className="w-full text-left text-xs border-collapse"
+              data-testid="reception-items-table"
+            >
+              <thead>
+                <tr className="border-b border-[#E5D9CF] dark:border-[#3A3F48] text-[11px] uppercase tracking-wide text-stone-500 dark:text-stone-400 bg-[#FAF7F2] dark:bg-[#1D2026]">
+                  <th className="py-2 px-2 text-center">Inc.</th>
+                  <th className="py-2 px-2 min-w-[180px]">Comprobante / Cód.</th>
+                  <th className="py-2 px-2 min-w-[230px]">Producto Catálogo / + Nuevo</th>
+                  <th className="py-2 px-2 w-20 text-right">Cant.</th>
+                  <th className="py-2 px-2 w-24 text-right">Unid./Bulto</th>
+                  <th className="py-2 px-2 w-28 text-right">Importe ($)</th>
+                  <th className="py-2 px-2 min-w-[130px] text-right">Costo Unit. Final</th>
+                  <th className="py-2 px-2 min-w-[125px]">Tipo Costo</th>
+                  <th className="py-2 px-2 min-w-[135px]">Catálogo</th>
+                  <th className="py-2 px-2 text-right">Acciones</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((row, idx) => {
+                  const computed = liveProration.items[idx] || {
+                    importe_prorrateado: 0,
+                    costo_unitario_final: 0,
+                  };
+                  const linkedProd = row.producto_id !== null ? productosPorId.get(row.producto_id) : undefined;
+                  const existingNormalCost = getExistingNormalCostForRow(row);
+                  const needsNormalCostInput =
+                    row.tipo_costo === "promo" &&
+                    (row.crear_nuevo ||
+                      existingNormalCost === null ||
+                      existingNormalCost <= computed.costo_unitario_final);
+
+                  const filteredCatalog = row.productSearch.trim()
+                    ? productosOrdenados.filter((p) =>
+                        p.nombre.toLowerCase().includes(row.productSearch.trim().toLowerCase())
+                      )
+                    : productosOrdenados;
+
+                  const showCostDelta =
+                    row.incluido &&
+                    linkedProd &&
+                    Number(linkedProd.costo || 0) > 0 &&
+                    computed.costo_unitario_final > 0;
+                  const deltaPct = showCostDelta
+                    ? Number(
+                        (
+                          ((computed.costo_unitario_final - Number(linkedProd!.costo)) /
+                            Number(linkedProd!.costo)) *
+                          100
+                        ).toFixed(1)
+                      )
+                    : 0;
+
+                  const isDesgloseOpen = desgloseRowUid === row.uid;
+
+                  return (
+                    <React.Fragment key={row.uid}>
+                      <tr
+                        className={`border-b border-[#E5D9CF]/70 dark:border-[#3A3F48]/70 align-top ${
+                          !row.incluido ? "opacity-55 bg-stone-50 dark:bg-stone-900/40" : ""
+                        }`}
+                        data-testid={`reception-row-${idx}`}
+                      >
+                        {/* Inclusión */}
+                        <td className="py-2 px-2 text-center">
+                          <input
+                            type="checkbox"
+                            checked={row.incluido}
+                            onChange={(e) => updateRow(row.uid, { incluido: e.target.checked })}
+                            data-testid={`chk-rec-include-${idx}`}
+                          />
+                        </td>
+
+                        {/* Descripción comprobante + código */}
+                        <td className="py-2 px-2 space-y-1">
+                          <input
+                            type="text"
+                            className="form-input !h-8 !py-1 !px-2 text-xs w-full"
+                            placeholder="Descripción del renglón"
+                            value={row.descripcion_comprobante}
+                            onChange={(e) =>
+                              updateRow(row.uid, { descripcion_comprobante: e.target.value })
+                            }
+                            data-testid={`input-rec-desc-${idx}`}
+                          />
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            {row.codigo_proveedor && (
+                              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-stone-200/80 dark:bg-stone-700 text-stone-700 dark:text-stone-200">
+                                Cód: {row.codigo_proveedor}
+                              </span>
+                            )}
+                            {row.vinculo_memorizado && (
+                              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+                                🧠 Aprendido
+                              </span>
+                            )}
+                            {row.es_desglose && (
+                              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-purple-500/15 text-purple-700 dark:text-purple-300">
+                                ✂ Desglose
+                              </span>
+                            )}
+                            {row.es_informativo_cero && (
+                              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-stone-200 dark:bg-stone-700 text-stone-500">
+                                Informativo $0
+                              </span>
+                            )}
+                          </div>
+                        </td>
+
+                        {/* Producto catálogo + botón + Nuevo inline */}
+                        <td className="py-2 px-2 space-y-1.5">
+                          <div className="flex items-center gap-1">
+                            {!row.crear_nuevo ? (
+                              <div className="flex-1 space-y-1">
+                                <input
+                                  type="text"
+                                  className="form-input !h-7 !py-0.5 !px-2 text-[11px] w-full"
+                                  placeholder="🔍 Filtrar catálogo..."
+                                  value={row.productSearch}
+                                  onChange={(e) =>
+                                    updateRow(row.uid, { productSearch: e.target.value })
+                                  }
+                                  data-testid={`input-filter-prod-${idx}`}
+                                />
+                                <select
+                                  className="form-input !h-8 !py-1 !px-2 text-xs w-full"
+                                  value={row.producto_id ?? ""}
+                                  onChange={(e) => handleSelectProductForRow(row.uid, e.target.value)}
+                                  data-testid={`select-rec-product-${idx}`}
+                                >
+                                  <option value="">— Sin vincular —</option>
+                                  {filteredCatalog.map((p) => (
+                                    <option key={p.id_producto} value={p.id_producto}>
+                                      {p.nombre} (${formatAr(p.costo)})
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            ) : (
+                              <div
+                                className="flex-1 p-2 rounded-xl border border-emerald-500/40 bg-emerald-500/5 space-y-1.5"
+                                data-testid={`inline-new-prod-box-${idx}`}
+                              >
+                                <div className="text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
+                                  ✨ Crear producto nuevo en catálogo
+                                </div>
+                                <input
+                                  type="text"
+                                  className="form-input !h-7 !py-0.5 !px-2 text-xs w-full"
+                                  placeholder="Nombre del producto *"
+                                  value={row.nuevo_nombre}
+                                  onChange={(e) =>
+                                    updateRow(row.uid, { nuevo_nombre: e.target.value })
+                                  }
+                                  data-testid={`input-new-prod-nombre-${idx}`}
+                                />
+                                <div className="grid grid-cols-2 gap-1">
+                                  <select
+                                    className="form-input !h-7 !py-0.5 !px-1.5 text-[11px]"
+                                    value={row.nuevo_categoria}
+                                    onChange={(e) =>
+                                      updateRow(row.uid, { nuevo_categoria: e.target.value })
+                                    }
+                                    data-testid={`select-new-prod-cat-${idx}`}
+                                  >
+                                    {CATEGORIAS_CANONICAS.map((cat) => (
+                                      <option key={cat} value={cat}>
+                                        {cat}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <select
+                                    className="form-input !h-7 !py-0.5 !px-1.5 text-[11px]"
+                                    value={row.nuevo_unidad}
+                                    onChange={(e) =>
+                                      updateRow(row.uid, { nuevo_unidad: e.target.value })
+                                    }
+                                    data-testid={`select-new-prod-unidad-${idx}`}
+                                  >
+                                    {UNIDADES_VENTA.map((u) => (
+                                      <option key={u} value={u}>
+                                        {u}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+                                <input
+                                  type="number"
+                                  min="1"
+                                  step="50"
+                                  className="form-input !h-7 !py-0.5 !px-2 text-xs w-full"
+                                  placeholder="Precio Venta ($) *"
+                                  value={row.nuevo_precio_venta}
+                                  onChange={(e) =>
+                                    updateRow(row.uid, { nuevo_precio_venta: e.target.value })
+                                  }
+                                  data-testid={`input-new-prod-precio-${idx}`}
+                                />
+                              </div>
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={() => handleToggleCreateNew(row)}
+                              className={`shrink-0 px-2 py-1 rounded-lg text-[11px] font-bold cursor-pointer border transition-colors ${
+                                row.crear_nuevo
+                                  ? "bg-stone-200 dark:bg-stone-700 text-stone-700 dark:text-stone-200 border-stone-300"
+                                  : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/35 hover:bg-emerald-500/25"
+                              }`}
+                              data-testid={`btn-inline-new-prod-${idx}`}
+                            >
+                              {row.crear_nuevo ? "✕" : "+ Nuevo"}
+                            </button>
+                          </div>
+                        </td>
+
+                        {/* Cantidad */}
+                        <td className="py-2 px-2">
+                          <input
+                            type="number"
+                            min="0.01"
+                            step="any"
+                            className="form-input !h-8 !py-1 !px-2 text-xs text-right w-16"
+                            value={row.cantidad}
+                            onChange={(e) => updateRow(row.uid, { cantidad: e.target.value })}
+                            data-testid={`input-rec-cant-${idx}`}
+                          />
+                        </td>
+
+                        {/* Unidades por bulto */}
+                        <td className="py-2 px-2">
+                          <input
+                            type="number"
+                            min="0.01"
+                            step="any"
+                            className="form-input !h-8 !py-1 !px-2 text-xs text-right w-20"
+                            value={row.unidades_por_bulto}
+                            onChange={(e) =>
+                              updateRow(row.uid, { unidades_por_bulto: e.target.value })
+                            }
+                            data-testid={`input-rec-bulto-${idx}`}
+                          />
+                        </td>
+
+                        {/* Importe línea raw */}
+                        <td className="py-2 px-2">
+                          <input
+                            type="number"
+                            min="0"
+                            step="0.01"
+                            className="form-input !h-8 !py-1 !px-2 text-xs text-right w-24"
+                            placeholder="0.00"
+                            value={row.importe_linea_raw}
+                            onChange={(e) =>
+                              updateRow(row.uid, { importe_linea_raw: e.target.value })
+                            }
+                            data-testid={`input-rec-importe-${idx}`}
+                          />
+                        </td>
+
+                        {/* Costo unitario final + comparativa */}
+                        <td className="py-2 px-2 text-right font-mono whitespace-nowrap">
+                          <div
+                            className="font-bold text-[#292522] dark:text-[#F4F0EA]"
+                            data-testid={`cell-costo-final-${idx}`}
+                          >
+                            ${formatAr(computed.costo_unitario_final)}
+                          </div>
+                          {row.incluido &&
+                            Math.abs(computed.importe_prorrateado - (Number(row.importe_linea_raw) || 0)) >=
+                              0.01 && (
+                              <div className="text-[10px] text-sky-700 dark:text-sky-300">
+                                Prorr.: ${formatAr(computed.importe_prorrateado)}
+                              </div>
+                            )}
+                          {showCostDelta && linkedProd && (
+                            <div
+                              className={`text-[10px] font-semibold ${
+                                deltaPct > 0
+                                  ? "text-rose-600 dark:text-rose-400"
+                                  : deltaPct < 0
+                                  ? "text-emerald-600 dark:text-emerald-400"
+                                  : "text-stone-500"
+                              }`}
+                              data-testid={`cost-delta-${idx}`}
+                            >
+                              ${formatAr(linkedProd.costo)} → ${formatAr(computed.costo_unitario_final)} (
+                              {deltaPct > 0 ? `+${deltaPct}%` : `${deltaPct}%`})
+                            </div>
+                          )}
+                        </td>
+
+                        {/* Tipo Costo: Normal vs Promo */}
+                        <td className="py-2 px-2 space-y-1">
+                          <select
+                            className="form-input !h-8 !py-1 !px-1.5 text-xs w-full"
+                            value={row.tipo_costo}
+                            onChange={(e) =>
+                              updateRow(row.uid, {
+                                tipo_costo: e.target.value as "normal" | "promo",
+                              })
+                            }
+                            data-testid={`select-rec-tipo-costo-${idx}`}
+                          >
+                            <option value="normal">Normal</option>
+                            <option value="promo">Promo</option>
+                          </select>
+                          {row.tipo_costo === "promo" && (
+                            <input
+                              type="number"
+                              min="0"
+                              step="0.01"
+                              className="form-input !h-7 !py-0.5 !px-1.5 text-[11px] w-full"
+                              placeholder={
+                                needsNormalCostInput
+                                  ? "Costo Normal $ *"
+                                  : `Normal: $${formatAr(existingNormalCost || 0)}`
+                              }
+                              value={row.costo_normal_override}
+                              onChange={(e) =>
+                                updateRow(row.uid, { costo_normal_override: e.target.value })
+                              }
+                              data-testid={`input-rec-costo-normal-${idx}`}
+                            />
+                          )}
+                        </td>
+
+                        {/* Checkboxes Actualizar catálogo & Activar preventista */}
+                        <td className="py-2 px-2 space-y-1">
+                          <label className="flex items-center gap-1.5 text-[11px] cursor-pointer select-none">
+                            <input
+                              type="checkbox"
+                              checked={row.crear_nuevo ? true : row.actualizar_catalogo}
+                              disabled={row.crear_nuevo || row.producto_id === null}
+                              onChange={(e) =>
+                                updateRow(row.uid, { actualizar_catalogo: e.target.checked })
+                              }
+                              data-testid={`chk-rec-update-cat-${idx}`}
+                            />
+                            <span>Actualizar cat.</span>
+                          </label>
+                          <label className="flex items-center gap-1.5 text-[11px] cursor-pointer select-none">
+                            <input
+                              type="checkbox"
+                              checked={row.activar_como_actual}
+                              onChange={(e) =>
+                                updateRow(row.uid, { activar_como_actual: e.target.checked })
+                              }
+                              data-testid={`chk-rec-activar-${idx}`}
+                            />
+                            <span>Activar prev.</span>
+                          </label>
+                        </td>
+
+                        {/* Acciones: Desglosar / Quitar */}
+                        <td className="py-2 px-2 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => handleOpenDesglose(row)}
+                              title="Desglosar combo en 1 o varios productos reales"
+                              className="px-2 py-1 rounded-lg text-[11px] font-bold bg-purple-500/15 text-purple-700 dark:text-purple-300 border border-purple-500/30 hover:bg-purple-500/25 cursor-pointer"
+                              data-testid={`btn-desglosar-${idx}`}
+                            >
+                              ✂ Desglosar
+                            </button>
+                            {rows.length > 1 && (
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveRow(row.uid)}
+                                title="Quitar renglón"
+                                className="px-2 py-1 rounded-lg text-[11px] font-bold bg-rose-500/15 text-rose-600 dark:text-rose-400 hover:bg-rose-500/25 cursor-pointer"
+                                data-testid={`btn-remove-row-${idx}`}
+                              >
+                                ×
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+
+                      {/* Panel inline de Desglose de Combo */}
+                      {isDesgloseOpen && (
+                        <tr className="bg-purple-50/70 dark:bg-purple-950/20 border-b border-purple-300/60 dark:border-purple-700/60">
+                          <td colSpan={10} className="p-3">
+                            <div
+                              className="space-y-2.5"
+                              data-testid={`desglose-panel-${idx}`}
+                            >
+                              <div className="flex items-center justify-between gap-2 flex-wrap">
+                                <div>
+                                  <strong className="text-xs text-purple-900 dark:text-purple-200">
+                                    ✂ Desglosar renglón: "{row.descripcion_comprobante}"
+                                  </strong>
+                                  <span className="ml-2 text-[11px] text-stone-600 dark:text-stone-400">
+                                    Importe prorrateado a repartir: <strong>${formatAr(computed.importe_prorrateado)}</strong>
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={handleAddDesgloseSub}
+                                    className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-purple-600 text-white hover:bg-purple-700 cursor-pointer"
+                                    data-testid={`btn-add-desglose-sub-${idx}`}
+                                  >
+                                    + Agregar componente
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setDesgloseRowUid(null)}
+                                    className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-stone-200 dark:bg-stone-700 text-stone-700 dark:text-stone-200 cursor-pointer"
+                                  >
+                                    Cancelar
+                                  </button>
+                                </div>
+                              </div>
+
+                              {desgloseError && (
+                                <div className="alert-box-error text-xs py-1 px-2.5">
+                                  ⚠️ {desgloseError}
+                                </div>
+                              )}
+
+                              <div className="space-y-1.5">
+                                {desgloseSubs.map((sub, sIdx) => (
+                                  <div
+                                    key={sub.uid}
+                                    className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center"
+                                  >
+                                    <select
+                                      className="form-input sm:col-span-5 !h-8 !py-1 text-xs"
+                                      value={sub.producto_id ?? ""}
+                                      onChange={(e) => {
+                                        const val = e.target.value ? Number(e.target.value) : null;
+                                        setDesgloseSubs((prev) =>
+                                          prev.map((x) =>
+                                            x.uid === sub.uid ? { ...x, producto_id: val } : x
+                                          )
+                                        );
+                                      }}
+                                      data-testid={`desglose-select-prod-${sIdx}`}
+                                    >
+                                      <option value="">Seleccionar producto real...</option>
+                                      {productosOrdenados.map((p) => (
+                                        <option key={p.id_producto} value={p.id_producto}>
+                                          {p.nombre}
+                                        </option>
+                                      ))}
+                                    </select>
+                                    <div className="sm:col-span-2 flex items-center gap-1">
+                                      <span className="text-[10px] text-stone-500">Cant:</span>
+                                      <input
+                                        type="number"
+                                        min="0.01"
+                                        step="any"
+                                        className="form-input !h-8 !py-1 text-xs w-full text-right"
+                                        value={sub.cantidad}
+                                        onChange={(e) =>
+                                          setDesgloseSubs((prev) =>
+                                            prev.map((x) =>
+                                              x.uid === sub.uid ? { ...x, cantidad: e.target.value } : x
+                                            )
+                                          )
+                                        }
+                                        data-testid={`desglose-input-cant-${sIdx}`}
+                                      />
+                                    </div>
+                                    <div className="sm:col-span-2 flex items-center gap-1">
+                                      <span className="text-[10px] text-stone-500">Bulto(÷):</span>
+                                      <input
+                                        type="number"
+                                        min="0.01"
+                                        step="any"
+                                        className="form-input !h-8 !py-1 text-xs w-full text-right"
+                                        value={sub.unidades_por_bulto}
+                                        onChange={(e) =>
+                                          setDesgloseSubs((prev) =>
+                                            prev.map((x) =>
+                                              x.uid === sub.uid
+                                                ? { ...x, unidades_por_bulto: e.target.value }
+                                                : x
+                                            )
+                                          )
+                                        }
+                                        data-testid={`desglose-input-bulto-${sIdx}`}
+                                      />
+                                    </div>
+                                    <div className="sm:col-span-2 flex items-center gap-1">
+                                      <span className="text-[10px] text-stone-500">% Imp:</span>
+                                      <input
+                                        type="number"
+                                        min="1"
+                                        max="100"
+                                        step="0.01"
+                                        className="form-input !h-8 !py-1 text-xs w-full text-right"
+                                        value={sub.porcentaje_importe}
+                                        onChange={(e) =>
+                                          setDesgloseSubs((prev) =>
+                                            prev.map((x) =>
+                                              x.uid === sub.uid
+                                                ? { ...x, porcentaje_importe: e.target.value }
+                                                : x
+                                            )
+                                          )
+                                        }
+                                        data-testid={`desglose-input-pct-${sIdx}`}
+                                      />
+                                    </div>
+                                    <div className="sm:col-span-1 text-right">
+                                      {desgloseSubs.length > 1 && (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setDesgloseSubs((prev) =>
+                                              prev.filter((x) => x.uid !== sub.uid)
+                                            )
+                                          }
+                                          className="px-2 py-1 rounded bg-rose-500/15 text-rose-600 text-xs font-bold cursor-pointer"
+                                        >
+                                          ×
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+
+                              <div className="flex justify-end">
+                                <button
+                                  type="button"
+                                  onClick={() => handleApplyDesglose(row.uid)}
+                                  className="px-3.5 py-1.5 rounded-xl text-xs font-bold bg-emerald-600 text-white hover:bg-emerald-700 cursor-pointer"
+                                  data-testid={`btn-apply-desglose-${idx}`}
+                                >
+                                  ✓ Aplicar Desglose
+                                </button>
+                              </div>
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                    </React.Fragment>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          {/* Pie con botón Confirmar y Guardar */}
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-[#E5D9CF] dark:border-[#3A3F48]">
+            <div className="text-xs text-stone-500 dark:text-stone-400">
+              Ítems activos: <strong>{liveProration.activosCount}</strong> · Total Final:{" "}
+              <strong className="text-sm text-[#292522] dark:text-[#F4F0EA]">
+                ${formatAr(liveProration.totalFinalEfectivo)}
+              </strong>
+            </div>
+            <button
+              type="button"
+              onClick={handleSaveReception}
+              disabled={isSaving}
+              className="px-5 py-2.5 rounded-xl text-sm font-bold bg-[#C64F32] dark:bg-[#E66F50] text-white hover:opacity-90 disabled:opacity-50 cursor-pointer shadow-sm transition-opacity"
+              data-testid="btn-save-reception"
+            >
+              {isSaving ? "Guardando..." : "✅ Confirmar y Guardar Recepción"}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================== */}
+      {/* MODO 2: HISTORIAL DE RECEPCIONES                                   */}
+      {/* ================================================================== */}
+      {viewMode === "historial" && (
+        <div
+          className="space-y-3 p-4 rounded-2xl border border-[#E5D9CF] dark:border-[#3A3F48] bg-white dark:bg-[#25282E] shadow-sm"
+          data-testid="reception-history-panel"
+        >
+          {/* Filtros */}
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              className="admin-filter-select text-xs"
+              value={historyFilterProv}
+              onChange={(e) => setHistoryFilterProv(e.target.value)}
+              data-testid="filter-rec-preventista"
+            >
+              <option value="TODOS">Todos los Preventistas</option>
+              {preventistasDatalist.map((p) => (
+                <option key={p} value={p}>
+                  {p}
+                </option>
+              ))}
+            </select>
+
+            <input
+              type="search"
+              className="admin-search-input text-xs"
+              placeholder="🔍 Buscar comprobante, producto u obs..."
+              value={historySearch}
+              onChange={(e) => setHistorySearch(e.target.value)}
+              data-testid="filter-rec-search"
+            />
+
+            <input
+              type="date"
+              className="form-input !h-9 !py-1 text-xs"
+              value={historyDesde}
+              onChange={(e) => setHistoryDesde(e.target.value)}
+              aria-label="Desde"
+              data-testid="filter-rec-desde"
+            />
+            <input
+              type="date"
+              className="form-input !h-9 !py-1 text-xs"
+              value={historyHasta}
+              onChange={(e) => setHistoryHasta(e.target.value)}
+              aria-label="Hasta"
+              data-testid="filter-rec-hasta"
+            />
+            <button
+              type="button"
+              onClick={loadHistory}
+              className="px-3 py-1.5 rounded-lg text-xs font-bold bg-[#F5EFE7] dark:bg-[#1D2026] border border-[#E5D9CF] dark:border-[#3A3F48] cursor-pointer"
+              data-testid="btn-refresh-rec-history"
+            >
+              🔄 Actualizar
+            </button>
+          </div>
+
+          {historyLoading ? (
+            <div className="py-8 text-center text-xs text-stone-500">Cargando historial...</div>
+          ) : historyList.length === 0 ? (
+            <div className="py-8 text-center text-xs text-stone-500" data-testid="history-empty-state">
+              No hay recepciones registradas con los filtros seleccionados.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table
+                className="w-full text-left text-xs border-collapse"
+                data-testid="reception-history-table"
+              >
+                <thead>
+                  <tr className="border-b border-[#E5D9CF] dark:border-[#3A3F48] text-[11px] uppercase text-stone-500 dark:text-stone-400 bg-[#FAF7F2] dark:bg-[#1D2026]">
+                    <th className="py-2 px-2">Fecha recepción</th>
+                    <th className="py-2 px-2">Preventista</th>
+                    <th className="py-2 px-2">Comprobante / Tipo</th>
+                    <th className="py-2 px-2 text-right">Ítems</th>
+                    <th className="py-2 px-2 text-right">Total Final</th>
+                    <th className="py-2 px-2 text-right">Acciones</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {historyList.map((rec) => {
+                    const isExpanded = expandedDetailId === rec.id && expandedDetail?.id === rec.id;
+                    return (
+                      <React.Fragment key={rec.id}>
+                        <tr
+                          className="border-b border-[#E5D9CF]/70 dark:border-[#3A3F48]/70 hover:bg-[#FAF7F2]/60 dark:hover:bg-[#1D2026]/50"
+                          data-testid={`history-row-${rec.id}`}
+                        >
+                          <td className="py-2 px-2 font-mono">{rec.fecha_recepcion}</td>
+                          <td className="py-2 px-2 font-semibold">
+                            <span>{rec.preventista}</span>
+                            {rec.es_sin_boleta && (
+                              <span className="ml-1.5 px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+                                Sin boleta
+                              </span>
+                            )}
+                            {rec.observaciones && (
+                              <div className="text-[11px] font-normal text-stone-500 dark:text-stone-400">
+                                {rec.observaciones}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-2 px-2">
+                            {rec.tipo_comprobante || "Comprobante"}{" "}
+                            {rec.numero_comprobante ? `· ${rec.numero_comprobante}` : ""}
+                          </td>
+                          <td className="py-2 px-2 text-right">{rec.cantidad_items}</td>
+                          <td className="py-2 px-2 text-right font-mono font-bold">
+                            ${formatAr(rec.total_final)}
+                          </td>
+                          <td className="py-2 px-2 text-right whitespace-nowrap space-x-1">
+                            <button
+                              type="button"
+                              onClick={() => handleToggleDetail(rec.id)}
+                              disabled={loadingDetailId === rec.id}
+                              className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-stone-200/80 dark:bg-stone-700 hover:bg-stone-300 dark:hover:bg-stone-600 cursor-pointer"
+                              data-testid={`btn-view-rec-${rec.id}`}
+                            >
+                              {isExpanded ? "▲ Ocultar" : "▼ Detalle"}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteReception(rec)}
+                              className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-rose-500/15 text-rose-600 dark:text-rose-400 hover:bg-rose-500/25 cursor-pointer"
+                              data-testid={`btn-delete-rec-${rec.id}`}
+                            >
+                              🗑️ Eliminar
+                            </button>
+                          </td>
+                        </tr>
+                        {isExpanded && expandedDetail && (
+                          <tr
+                            className="bg-[#FAF7F2]/80 dark:bg-[#1D2026]/80 border-b border-[#E5D9CF] dark:border-[#3A3F48]"
+                            data-testid={`history-detail-${rec.id}`}
+                          >
+                            <td colSpan={6} className="p-3">
+                              <div className="space-y-2">
+                                <div className="flex flex-wrap gap-3 text-[11px] text-stone-600 dark:text-stone-300">
+                                  <span>Subtotal raw: <strong>${formatAr(expandedDetail.subtotal_raw)}</strong></span>
+                                  <span>Impuestos/Perc.: <strong>${formatAr(expandedDetail.impuestos_percepciones)}</strong></span>
+                                  <span>Total Final: <strong>${formatAr(expandedDetail.total_final)}</strong></span>
+                                  {expandedDetail.condicion_pago && (
+                                    <span>Condición: <strong>{expandedDetail.condicion_pago}</strong></span>
+                                  )}
+                                </div>
+                                <table className="w-full text-[11px] border-collapse">
+                                  <thead>
+                                    <tr className="border-b border-stone-300 dark:border-stone-700 text-stone-500">
+                                      <th className="py-1 text-left">Comprobante</th>
+                                      <th className="py-1 text-left">Producto Catálogo</th>
+                                      <th className="py-1 text-right">Cant × Bulto</th>
+                                      <th className="py-1 text-right">Prorrateado</th>
+                                      <th className="py-1 text-right">Costo Unit.</th>
+                                      <th className="py-1 text-center">Tipo</th>
+                                      <th className="py-1 text-center">Catálogo</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody>
+                                    {expandedDetail.items.map((it) => (
+                                      <tr
+                                        key={it.id}
+                                        className="border-b border-stone-200/60 dark:border-stone-800/60"
+                                      >
+                                        <td className="py-1">
+                                          {it.codigo_proveedor ? `[${it.codigo_proveedor}] ` : ""}
+                                          {it.descripcion_comprobante}
+                                        </td>
+                                        <td className="py-1 font-semibold">
+                                          {it.producto_nombre || "—"}
+                                        </td>
+                                        <td className="py-1 text-right font-mono">
+                                          {it.cantidad} × {it.unidades_por_bulto}
+                                        </td>
+                                        <td className="py-1 text-right font-mono">
+                                          ${formatAr(it.importe_prorrateado)}
+                                        </td>
+                                        <td className="py-1 text-right font-mono font-bold">
+                                          ${formatAr(it.costo_unitario_final)}
+                                        </td>
+                                        <td className="py-1 text-center uppercase">{it.tipo_costo}</td>
+                                        <td className="py-1 text-center">
+                                          {it.actualizo_catalogo ? "✅ Sí" : "—"}
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+                      </React.Fragment>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};

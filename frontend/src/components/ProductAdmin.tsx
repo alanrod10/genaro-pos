@@ -11,6 +11,7 @@ import {
   ordenarProductosPorBusqueda,
   renderHighlightedText,
 } from "../utils/search";
+import { MerchandiseReception } from "./MerchandiseReception";
 
 export interface InfoAntiguedadFecha {
   tieneRegistro: boolean;
@@ -173,6 +174,9 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
   onAddToast,
   isDemo,
 }) => {
+  // Sub-pestaña interna dentro de 📦 Productos: Catálogo (default) | Recepción de Mercadería
+  const [subTab, setSubTab] = useState<"catalogo" | "recepcion">("catalogo");
+
   // Filtros
   const [busqueda, setBusqueda] = useState<string>("");
   const [categoriaFiltro, setCategoriaFiltro] = useState<string>("TODAS");
@@ -809,7 +813,48 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
         </div>
       )}
 
-      {/* Barra de Controles y Filtros */}
+      {/* Barra de sub-pestañas de Productos: Catálogo | Recepción de Mercadería */}
+      <div
+        className="flex flex-wrap items-center gap-2 mb-3 pb-2 border-b border-[#E5D9CF] dark:border-[#3A3F48]"
+        data-testid="productos-subtabs"
+      >
+        <button
+          type="button"
+          onClick={() => setSubTab("catalogo")}
+          className={`px-4 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer border ${
+            subTab === "catalogo"
+              ? "bg-[#C64F32] dark:bg-[#E66F50] text-white border-transparent shadow-sm"
+              : "bg-[#F5EFE7] dark:bg-[#1D2026] text-[#292522] dark:text-[#F4F0EA] border-[#E5D9CF] dark:border-[#3A3F48] hover:border-[#C64F32]"
+          }`}
+          data-testid="subtab-catalogo"
+        >
+          📦 Catálogo
+        </button>
+        <button
+          type="button"
+          onClick={() => setSubTab("recepcion")}
+          className={`px-4 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer border ${
+            subTab === "recepcion"
+              ? "bg-[#C64F32] dark:bg-[#E66F50] text-white border-transparent shadow-sm"
+              : "bg-[#F5EFE7] dark:bg-[#1D2026] text-[#292522] dark:text-[#F4F0EA] border-[#E5D9CF] dark:border-[#3A3F48] hover:border-[#C64F32]"
+          }`}
+          data-testid="subtab-recepcion"
+        >
+          🧾 Recepción de Mercadería
+        </button>
+      </div>
+
+      {subTab === "recepcion" ? (
+        <MerchandiseReception
+          productos={productos}
+          proveedoresExistentes={proveedoresExistentes}
+          onRefreshCatalog={onRefresh}
+          onAddToast={onAddToast}
+          isDemo={isDemo}
+        />
+      ) : (
+        <>
+          {/* Barra de Controles y Filtros */}
       <div className="admin-toolbar">
         <div className="admin-toolbar-left">
           <input
@@ -1861,6 +1906,8 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
             </form>
           </div>
         </div>
+      )}
+        </>
       )}
     </div>
   );
