@@ -1420,7 +1420,85 @@ export class MockApiClient implements IApiClient {
     const id = this.demoRecepcionSeq++;
     let creados = 0;
     let actualizados = 0;
+    let preciosVentaActualizados = 0;
+    let itemSeq = 1;
     const savedItems = [];
+
+    const syncEntryDemo = async (
+      entry: {
+        producto_id?: number | null;
+        producto_nombre?: string | null;
+        crear_producto_nuevo?: {
+          nombre: string;
+          categoria: string;
+          unidad: string;
+          precio_venta: number;
+          costo_normal_opcional?: number | null;
+        } | null;
+        tipo_costo: "normal" | "promo";
+        costo_normal_override?: number | null;
+        precio_venta?: number | null;
+        precio_venta_nuevo?: number | null;
+        actualizar_catalogo: boolean;
+        activar_como_actual?: boolean;
+        activar_preventista?: boolean;
+      },
+      costoFinal: number
+    ) => {
+      let pid = entry.producto_id ?? null;
+      let pnom = entry.producto_nombre ?? null;
+      let actFlag = false;
+
+      if (entry.crear_producto_nuevo) {
+        const resC = await this.crearProducto({
+          nombre: entry.crear_producto_nuevo.nombre,
+          categoria: entry.crear_producto_nuevo.categoria,
+          proveedor: preventista,
+          unidad: entry.crear_producto_nuevo.unidad,
+          costo_normal:
+            entry.tipo_costo === "promo"
+              ? (entry.crear_producto_nuevo.costo_normal_opcional ?? entry.costo_normal_override ?? costoFinal)
+              : costoFinal,
+          costo_promo: entry.tipo_costo === "promo" ? costoFinal : null,
+          precio_venta: entry.crear_producto_nuevo.precio_venta,
+          activo: true,
+        });
+        if (resC.status !== 201 || !resC.data) {
+          return { error: { status: resC.status || 400, error: resC.error || "Error al crear producto inline." } };
+        }
+        pid = resC.data.id_producto;
+        pnom = resC.data.nombre;
+        actFlag = true;
+        creados++;
+      } else if (pid !== null && entry.actualizar_catalogo) {
+        const activar = entry.activar_preventista ?? entry.activar_como_actual ?? true;
+        const catBefore = await this.obtenerCatalogo(true);
+        const prevProd = catBefore.data?.productos.find((p) => p.id_producto === pid);
+        const prevPv = Number(prevProd?.precio_venta ?? prevProd?.precio_dia ?? 0);
+
+        const resUp = await this.agregarProveedorProducto(pid, {
+          proveedor: preventista,
+          costo_normal: entry.tipo_costo === "promo" ? (entry.costo_normal_override ?? undefined) : costoFinal,
+          costo: costoFinal,
+          costo_promo: entry.tipo_costo === "promo" ? costoFinal : null,
+          activar,
+        });
+        if (resUp.status === 200 && resUp.data) {
+          pnom = resUp.data.nombre;
+          actFlag = true;
+          actualizados++;
+        }
+
+        const pvIn = entry.precio_venta ?? entry.precio_venta_nuevo ?? null;
+        if (pvIn !== null && Number.isFinite(Number(pvIn)) && Number(pvIn) > 0 && Math.abs(Number(pvIn) - prevPv) > 0.005) {
+          const resPv = await this.editarProducto(pid, { precio_venta: Number(pvIn) });
+          if (resPv.status === 200) {
+            preciosVentaActualizados++;
+          }
+        }
+      }
+      return { pid, pnom, actFlag };
+    };
 
     for (let i = 0; i < activos.length; i++) {
       const it = activos[i];
@@ -1428,53 +1506,19 @@ export class MockApiClient implements IApiClient {
       const impProrr = it.importe_prorrateado ?? comp.importe_prorrateado;
       const divisor = (it.cantidad || 1) * (it.unidades_por_bulto || 1);
       const costoFinal = Number((impProrr / (divisor > 0 ? divisor : 1)).toFixed(2));
-      let pid = it.producto_id ?? null;
-      let pnom = it.producto_nombre ?? null;
-      let actFlag = false;
 
-      if (it.crear_producto_nuevo) {
-        const resC = await this.crearProducto({
-          nombre: it.crear_producto_nuevo.nombre,
-          categoria: it.crear_producto_nuevo.categoria,
-          proveedor: preventista,
-          unidad: it.crear_producto_nuevo.unidad,
-          costo_normal:
-            it.tipo_costo === "promo"
-              ? (it.crear_producto_nuevo.costo_normal_opcional ?? it.costo_normal_override ?? costoFinal)
-              : costoFinal,
-          costo_promo: it.tipo_costo === "promo" ? costoFinal : null,
-          precio_venta: it.crear_producto_nuevo.precio_venta,
-          activo: true,
-        });
-        if (resC.status !== 201 || !resC.data) {
-          return { status: resC.status || 400, error: resC.error || "Error al crear producto inline." };
-        }
-        pid = resC.data.id_producto;
-        pnom = resC.data.nombre;
-        actFlag = true;
-        creados++;
-      } else if (pid !== null && it.actualizar_catalogo) {
-        const resUp = await this.agregarProveedorProducto(pid, {
-          proveedor: preventista,
-          costo_normal: it.tipo_costo === "promo" ? (it.costo_normal_override ?? undefined) : costoFinal,
-          costo: costoFinal,
-          costo_promo: it.tipo_costo === "promo" ? costoFinal : null,
-          activar: it.activar_como_actual ?? true,
-        });
-        if (resUp.status === 200 && resUp.data) {
-          pnom = resUp.data.nombre;
-          actFlag = true;
-          actualizados++;
-        }
+      const syncedMain = await syncEntryDemo(it, costoFinal);
+      if ("error" in syncedMain && syncedMain.error) {
+        return syncedMain.error;
       }
 
       savedItems.push({
-        id: i + 1,
+        id: itemSeq++,
         recepcion_id: id,
         codigo_proveedor: it.codigo_proveedor ?? null,
         descripcion_comprobante: it.descripcion_comprobante,
-        producto_id: pid,
-        producto_nombre: pnom,
+        producto_id: syncedMain.pid,
+        producto_nombre: syncedMain.pnom,
         es_desglose: Boolean(it.es_desglose),
         cantidad: it.cantidad,
         unidades_por_bulto: it.unidades_por_bulto,
@@ -1482,8 +1526,36 @@ export class MockApiClient implements IApiClient {
         importe_prorrateado: impProrr,
         costo_unitario_final: costoFinal,
         tipo_costo: it.tipo_costo,
-        actualizo_catalogo: actFlag,
+        actualizo_catalogo: syncedMain.actFlag,
       });
+
+      if (Array.isArray(it.presentaciones) && it.presentaciones.length > 0) {
+        for (const pres of it.presentaciones) {
+          const bultoPres = pres.unidades_por_bulto > 0 ? pres.unidades_por_bulto : 1;
+          const divPres = (it.cantidad || 1) * bultoPres;
+          const costoPres = Number((impProrr / (divPres > 0 ? divPres : 1)).toFixed(2));
+          const syncedPres = await syncEntryDemo(pres, costoPres);
+          if ("error" in syncedPres && syncedPres.error) {
+            return syncedPres.error;
+          }
+          savedItems.push({
+            id: itemSeq++,
+            recepcion_id: id,
+            codigo_proveedor: it.codigo_proveedor ?? null,
+            descripcion_comprobante: it.descripcion_comprobante,
+            producto_id: syncedPres.pid,
+            producto_nombre: syncedPres.pnom,
+            es_desglose: 2,
+            cantidad: it.cantidad,
+            unidades_por_bulto: bultoPres,
+            importe_linea_raw: 0,
+            importe_prorrateado: 0,
+            costo_unitario_final: costoPres,
+            tipo_costo: pres.tipo_costo,
+            actualizo_catalogo: syncedPres.actFlag,
+          });
+        }
+      }
     }
 
     const detail: ReceptionDetail = {
@@ -1512,7 +1584,9 @@ export class MockApiClient implements IApiClient {
       data: {
         recepcion: detail,
         productos_creados: creados,
+        productos_actualizados: actualizados,
         costos_actualizados: actualizados,
+        precios_venta_actualizados: preciosVentaActualizados,
         items_guardados: savedItems.length,
         posible_duplicado: false,
         mensaje: `Recepción #${id} guardada · ${actualizados} costo(s) actualizado(s) · ${creados} producto(s) creado(s).`,

@@ -34,6 +34,18 @@ export interface ReceptionDesgloseSugerido {
   precio_venta_actual?: number | null;
 }
 
+export interface ReceptionPresentacionSugerida {
+  producto_id: number;
+  producto_nombre: string;
+  unidades_por_bulto: number;
+  tipo_costo: "normal" | "promo" | string;
+  costo_unitario_final?: number;
+  costo_actual?: number | null;
+  costo_normal_actual?: number | null;
+  costo_promo_actual?: number | null;
+  precio_venta_actual?: number | null;
+}
+
 export interface ReceptionExtractedItem {
   incluido: boolean;
   codigo_proveedor?: string | null;
@@ -49,6 +61,7 @@ export interface ReceptionExtractedItem {
   vinculo_memorizado: boolean;
   es_desglose: boolean;
   desglose_sugerido?: ReceptionDesgloseSugerido[] | null;
+  presentaciones_sugeridas?: ReceptionPresentacionSugerida[] | null;
   costo_actual?: number | null;
   costo_normal_actual?: number | null;
   costo_promo_actual?: number | null;
@@ -86,6 +99,19 @@ export interface NuevoProductoInlineInput {
   costo_normal_opcional?: number | null;
 }
 
+export interface ReceptionPresentacionInput {
+  producto_id?: number | null;
+  producto_nombre?: string | null;
+  crear_producto_nuevo?: NuevoProductoInlineInput | null;
+  unidades_por_bulto: number;
+  costo_unitario_final: number;
+  tipo_costo: "normal" | "promo";
+  costo_normal_override?: number | null;
+  precio_venta?: number | null;
+  actualizar_catalogo: boolean;
+  activar_preventista: boolean;
+}
+
 export interface ReceptionItemInput {
   incluido: boolean;
   codigo_proveedor?: string | null;
@@ -103,9 +129,12 @@ export interface ReceptionItemInput {
   costo_unitario_final?: number;
   tipo_costo: "normal" | "promo";
   costo_normal_override?: number | null;
+  precio_venta?: number | null;
   precio_venta_nuevo?: number | null;
   actualizar_catalogo: boolean;
   activar_como_actual: boolean;
+  activar_preventista?: boolean;
+  presentaciones?: ReceptionPresentacionInput[];
 }
 
 export interface ReceptionCreateInput {
@@ -250,7 +279,7 @@ export interface ReceptionItemRecord {
   descripcion_comprobante: string;
   producto_id?: number | null;
   producto_nombre?: string | null;
-  es_desglose: boolean;
+  es_desglose: boolean | number;
   cantidad: number;
   unidades_por_bulto: number;
   importe_linea_raw: number;
@@ -286,7 +315,9 @@ export interface ReceptionDetail extends ReceptionSummary {
 export interface ReceptionSaveResponse {
   recepcion: ReceptionDetail;
   productos_creados: number;
+  productos_actualizados?: number;
   costos_actualizados: number;
+  precios_venta_actualizados?: number;
   items_guardados: number;
   posible_duplicado: boolean;
   mensaje: string;

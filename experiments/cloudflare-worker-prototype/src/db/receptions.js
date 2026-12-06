@@ -804,12 +804,15 @@ export async function extraerComprobanteRecepcionWorker(client, body, env) {
     let vinculo_memorizado = false;
     let es_desglose = false;
     let desglose_sugerido = null;
+    const presentaciones_sugeridas = [];
     let costo_actual = null;
     let costo_normal_actual = null;
     let costo_promo_actual = null;
     let precio_venta_actual = null;
 
     if (mem) {
+      let esModoPresentaciones = false;
+      let rawPresMem = [];
       if (mem.desglose_json) {
         try {
           const parsedDesg = JSON.parse(mem.desglose_json);
@@ -841,6 +844,16 @@ export async function extraerComprobanteRecepcionWorker(client, body, env) {
               costo_promo_actual = hidratado[0].costo_promo_actual;
               precio_venta_actual = hidratado[0].precio_venta_actual;
             }
+          } else if (
+            parsedDesg &&
+            typeof parsedDesg === "object" &&
+            !Array.isArray(parsedDesg) &&
+            parsedDesg.tipo === "presentaciones"
+          ) {
+            esModoPresentaciones = true;
+            if (Array.isArray(parsedDesg.items)) {
+              rawPresMem = parsedDesg.items.filter((x) => x && typeof x === "object");
+            }
           }
         } catch {
           desglose_sugerido = null;
@@ -860,6 +873,39 @@ export async function extraerComprobanteRecepcionWorker(client, body, env) {
           vinculo_memorizado = true;
         }
       }
+
+      if (esModoPresentaciones && rawPresMem.length > 0) {
+        const vistosPres = new Set(producto_id !== null ? [Number(producto_id)] : []);
+        for (const pMem of rawPresMem) {
+          if (pMem.producto_id === null || pMem.producto_id === undefined) continue;
+          const pPid = Number(pMem.producto_id);
+          if (!Number.isInteger(pPid) || pPid <= 0 || vistosPres.has(pPid)) continue;
+          const snapPres = await getProdSnap(pPid);
+          if (!snapPres) {
+            // Ignorar silenciosamente productos eliminados o inexistentes
+            continue;
+          }
+          vistosPres.add(pPid);
+          let bultoPres = Number(pMem.unidades_por_bulto || 1);
+          if (!Number.isFinite(bultoPres) || bultoPres <= 0) bultoPres = 1;
+          const tcPresRaw = String(pMem.tipo_costo || "normal").trim().toLowerCase();
+          const tcPres = tcPresRaw === "promo" ? "promo" : "normal";
+          presentaciones_sugeridas.push({
+            producto_id: snapPres.producto_id,
+            producto_nombre: snapPres.producto_nombre,
+            unidades_por_bulto: bultoPres,
+            tipo_costo: tcPres,
+            costo_unitario_final: 0,
+            costo_actual: snapPres.costo_actual,
+            costo_normal_actual: snapPres.costo_normal_actual,
+            costo_promo_actual: snapPres.costo_promo_actual,
+            precio_venta_actual: snapPres.precio_venta_actual,
+          });
+        }
+        if (presentaciones_sugeridas.length > 0) {
+          vinculo_memorizado = true;
+        }
+      }
     }
 
     itemsEnriquecidos.push({
@@ -875,6 +921,7 @@ export async function extraerComprobanteRecepcionWorker(client, body, env) {
       vinculo_memorizado,
       es_desglose,
       desglose_sugerido,
+      presentaciones_sugeridas,
       costo_actual,
       costo_normal_actual,
       costo_promo_actual,
@@ -885,6 +932,16 @@ export async function extraerComprobanteRecepcionWorker(client, body, env) {
   const impuestosPercep = round2(extraido.impuestos_percepciones || 0);
   const totalFinalRaw = round2(extraido.total_final || 0);
   const prorr = calcularProrrateoItemsWorker(itemsEnriquecidos, totalFinalRaw);
+  for (const itOut of prorr.items) {
+    const impP = Number(itOut.importe_prorrateado || 0);
+    const cantP = Number(itOut.cantidad || 1);
+    if (Array.isArray(itOut.presentaciones_sugeridas)) {
+      for (const ps of itOut.presentaciones_sugeridas) {
+        const divPs = cantP * Number(ps.unidades_por_bulto || 1);
+        ps.costo_unitario_final = impP > 0 && divPs > 0 ? round2(impP / divPs) : 0;
+      }
+    }
+  }
   const sumaActivos = prorr.suma_subtotales_activos;
   const totalEfectivo = prorr.total_final_efectivo;
   const difMatematica = round2(totalEfectivo - round2(sumaActivos + impuestosPercep));
@@ -911,6 +968,480 @@ export async function extraerComprobanteRecepcionWorker(client, body, env) {
     observaciones_extraccion: obsExt,
     items: prorr.items,
   };
+}
+
+function resolverPrecioVentaInputWorker(entry) {
+  if (entry?.precio_venta !== undefined && entry?.precio_venta !== null) {
+    return entry.precio_venta;
+  }
+  if (entry?.precio_venta_nuevo !== undefined && entry?.precio_venta_nuevo !== null) {
+    return entry.precio_venta_nuevo;
+  }
+  return null;
+}
+
+function resolverActivarPreventistaWorker(entry) {
+  if (entry?.activar_preventista !== undefined && entry?.activar_preventista !== null) {
+    return Boolean(entry.activar_preventista);
+  }
+  if (entry?.activar_como_actual !== undefined && entry?.activar_como_actual !== null) {
+    return Boolean(entry.activar_como_actual);
+  }
+  return true;
+}
+
+function validarPrecioVentaPositivoWorker(pvRaw, etiqueta) {
+  if (
+    typeof pvRaw === "boolean" ||
+    pvRaw === null ||
+    pvRaw === undefined ||
+    (typeof pvRaw === "string" && !pvRaw.trim())
+  ) {
+    throw new Error(`INVALID_INPUT: ${etiqueta}: el precio de venta debe ser un número mayor a cero.`);
+  }
+  const pvNum = round2(Number(pvRaw));
+  if (!Number.isFinite(pvNum) || pvNum <= 0) {
+    throw new Error(`INVALID_INPUT: ${etiqueta}: el precio de venta debe ser un número mayor a cero.`);
+  }
+  return pvNum;
+}
+
+async function prevalidarEntradaCatalogoWorker({
+  client,
+  entry,
+  costoU,
+  preventista,
+  etiqueta,
+  nombresNuevosVistos,
+  pidsEnTarjeta,
+  prodsExistentesMap,
+  exigirVinculo = false,
+}) {
+  const tipoCosto = String(entry.tipo_costo || "normal").trim().toLowerCase();
+  if (tipoCosto !== "normal" && tipoCosto !== "promo") {
+    throw new Error(`INVALID_INPUT: ${etiqueta}: tipo_costo debe ser 'normal' o 'promo'.`);
+  }
+  entry.tipo_costo = tipoCosto;
+
+  if (entry.crear_producto_nuevo) {
+    const np = entry.crear_producto_nuevo;
+    const nomNuevo = String(np.nombre || "").trim();
+    if (!nomNuevo) {
+      throw new Error(`INVALID_INPUT: ${etiqueta}: el nombre del nuevo producto es obligatorio.`);
+    }
+    if (nombresNuevosVistos.has(nomNuevo.toLowerCase())) {
+      throw new Error(`CONFLICT: El producto nuevo '${nomNuevo}' aparece duplicado en la misma recepción.`);
+    }
+    nombresNuevosVistos.add(nomNuevo.toLowerCase());
+
+    const dupRs = await client.execute({
+      sql: "SELECT id FROM productos WHERE nombre = ? COLLATE NOCASE;",
+      args: [nomNuevo],
+    });
+    if (dupRs.rows.length > 0) {
+      throw new Error(`CONFLICT: Ya existe un producto en el catálogo con el nombre '${nomNuevo}'.`);
+    }
+
+    const pvRaw = np.precio_venta ?? resolverPrecioVentaInputWorker(entry);
+    validarPrecioVentaPositivoWorker(pvRaw, etiqueta);
+
+    if (tipoCosto === "promo") {
+      const cnRaw = np.costo_normal_opcional ?? entry.costo_normal_override;
+      if (cnRaw === undefined || cnRaw === null || (typeof cnRaw === "string" && !cnRaw.trim())) {
+        throw new Error(
+          `INVALID_INPUT: ${etiqueta}: al crear un producto en Promo debe indicar el Costo Normal (sin desc.).`
+        );
+      }
+      validarParCostosRec(cnRaw, costoU);
+    } else {
+      validarParCostosRec(costoU, null);
+    }
+  } else if (entry.producto_id !== undefined && entry.producto_id !== null) {
+    const pid = Number(entry.producto_id);
+    if (!Number.isInteger(pid) || pid <= 0) {
+      throw new Error(`INVALID_INPUT: ${etiqueta}: producto_id inválido.`);
+    }
+    if (pidsEnTarjeta.has(pid)) {
+      throw new Error(
+        `INVALID_INPUT: ${etiqueta}: el producto #${pid} está duplicado dentro del mismo renglón y sus presentaciones.`
+      );
+    }
+    pidsEnTarjeta.add(pid);
+
+    if (!prodsExistentesMap.has(pid)) {
+      const pDet = await obtenerProductoDetalle(client, pid);
+      if (!pDet) {
+        throw new Error(`NOT_FOUND: ${etiqueta}: no existe ningún producto con ID ${pid}.`);
+      }
+      prodsExistentesMap.set(pid, {
+        ...pDet,
+        proveedores: (pDet.proveedores || []).map((s) => ({ ...s })),
+      });
+    }
+
+    if (entry.actualizar_catalogo !== false) {
+      const prodState = prodsExistentesMap.get(pid);
+      if (tipoCosto === "promo") {
+        const existingSup = prodState.proveedores.find(
+          (s) => s.proveedor.trim().toLowerCase() === preventista.toLowerCase()
+        );
+        const cnCheck =
+          entry.costo_normal_override !== undefined && entry.costo_normal_override !== null
+            ? entry.costo_normal_override
+            : (existingSup ? (existingSup.costo_normal ?? existingSup.costo) : (prodState.costo_normal ?? prodState.costo));
+        validarParCostosRec(cnCheck, costoU);
+      } else {
+        validarParCostosRec(costoU, null);
+      }
+
+      const pvIn = resolverPrecioVentaInputWorker(entry);
+      if (pvIn !== null) {
+        validarPrecioVentaPositivoWorker(pvIn, etiqueta);
+      }
+    }
+  } else if (exigirVinculo) {
+    throw new Error(`INVALID_INPUT: ${etiqueta}: debe vincular un producto del catálogo o crear uno nuevo.`);
+  }
+}
+
+function prepararStatementsSincronizarCatalogoWorker({
+  entry,
+  costoU,
+  preventista,
+  nowUtc,
+  usuario,
+  prodsExistentesMap,
+  statements,
+  seqIdx,
+}) {
+  const tipoCosto = entry.tipo_costo;
+  const activar = resolverActivarPreventistaWorker(entry);
+  const actualizarCatalogo = entry.actualizar_catalogo !== undefined ? Boolean(entry.actualizar_catalogo) : true;
+  let productoNombre = entry.producto_nombre ? String(entry.producto_nombre).trim() : null;
+
+  if (entry.crear_producto_nuevo) {
+    const np = entry.crear_producto_nuevo;
+    const nomNuevo = String(np.nombre).trim();
+    const catNueva = String(np.categoria || "Otros").trim() || "Otros";
+    const uniNueva = String(np.unidad || "Unidad").trim() || "Unidad";
+    const pvNuevo = validarPrecioVentaPositivoWorker(
+      np.precio_venta ?? resolverPrecioVentaInputWorker(entry),
+      nomNuevo
+    );
+    const cnRaw = tipoCosto === "promo" ? (np.costo_normal_opcional ?? entry.costo_normal_override) : costoU;
+    const cpRaw = tipoCosto === "promo" ? costoU : null;
+    const { costoNormal: cnVal, costoPromo: cpVal, costo: costoEf } = validarParCostosRec(cnRaw, cpRaw);
+
+    statements.push({
+      sql: `INSERT INTO productos (
+              nombre, categoria, proveedor, unidad, costo, costo_normal, costo_promo,
+              precio_dia, precio_noche, activo, fecha_actualizacion,
+              fecha_costo_actualizado, fecha_precio_actualizado
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?);`,
+      args: [
+        nomNuevo,
+        catNueva,
+        preventista,
+        uniNueva,
+        costoEf,
+        cnVal,
+        cpVal,
+        pvNuevo,
+        pvNuevo,
+        nowUtc,
+        nowUtc,
+        nowUtc,
+      ],
+    });
+    statements.push({
+      sql: `INSERT OR IGNORE INTO producto_proveedores (
+              producto_id, proveedor, costo, costo_normal, costo_promo,
+              nota, fecha_actualizacion_costo, es_principal
+            )
+            VALUES ((SELECT id FROM productos WHERE nombre = ? COLLATE NOCASE LIMIT 1), ?, ?, ?, ?, NULL, ?, 1);`,
+      args: [nomNuevo, preventista, costoEf, cnVal, cpVal, nowUtc],
+    });
+    statements.push({
+      sql: `INSERT INTO productos_auditoria (producto_id, accion, valores_anteriores, valores_nuevos, fecha_utc, actor)
+            VALUES (
+              (SELECT id FROM productos WHERE nombre = ? COLLATE NOCASE LIMIT 1),
+              'CREAR', NULL, ?, ?, ?
+            );`,
+      args: [
+        nomNuevo,
+        JSON.stringify({
+          nombre: nomNuevo,
+          categoria: catNueva,
+          proveedor: preventista,
+          unidad: uniNueva,
+          costo: costoEf,
+          costo_normal: cnVal,
+          costo_promo: cpVal,
+          precio_venta: pvNuevo,
+          activo: true,
+        }),
+        nowUtc,
+        usuario,
+      ],
+    });
+
+    return {
+      productoIdRef: { nombreNuevo: nomNuevo },
+      productoNombre: nomNuevo,
+      actualizoFlag: 1,
+      creado: true,
+      actualizado: false,
+      pvActualizado: false,
+    };
+  }
+
+  if (entry.producto_id !== undefined && entry.producto_id !== null) {
+    const pid = Number(entry.producto_id);
+    const prodState = prodsExistentesMap.get(pid);
+    productoNombre = prodState.nombre;
+
+    if (actualizarCatalogo) {
+      const anteriorSnap = JSON.parse(JSON.stringify(prodState));
+      const existingSup = prodState.proveedores.find(
+        (s) => s.proveedor.trim().toLowerCase() === preventista.toLowerCase()
+      );
+
+      let cnVal;
+      let cpVal;
+      let costoEf;
+      if (tipoCosto === "promo") {
+        const cnIn =
+          entry.costo_normal_override !== undefined && entry.costo_normal_override !== null
+            ? entry.costo_normal_override
+            : (existingSup ? (existingSup.costo_normal ?? existingSup.costo) : (prodState.costo_normal ?? prodState.costo));
+        const resC = validarParCostosRec(cnIn, costoU);
+        cnVal = resC.costoNormal;
+        cpVal = resC.costoPromo;
+        costoEf = resC.costo;
+      } else {
+        const resC = validarParCostosRec(costoU, null);
+        cnVal = resC.costoNormal;
+        cpVal = null;
+        costoEf = resC.costo;
+      }
+
+      if (existingSup) {
+        const cambioSupCosto = huboCambioCostosRec(
+          existingSup.costo_normal ?? existingSup.costo,
+          existingSup.costo_promo,
+          existingSup.costo,
+          cnVal,
+          cpVal,
+          costoEf
+        );
+        const nuevaFechaSup = cambioSupCosto ? nowUtc : (existingSup.fecha_actualizacion_costo ?? null);
+        statements.push({
+          sql: `UPDATE producto_proveedores
+                SET proveedor = ?, costo = ?, costo_normal = ?, costo_promo = ?, fecha_actualizacion_costo = ?
+                WHERE producto_id = ? AND proveedor = ? COLLATE NOCASE;`,
+          args: [preventista, costoEf, cnVal, cpVal, nuevaFechaSup, pid, existingSup.proveedor],
+        });
+        if (activar) {
+          statements.push({
+            sql: `UPDATE producto_proveedores
+                  SET es_principal = CASE WHEN proveedor = ? COLLATE NOCASE THEN 1 ELSE 0 END
+                  WHERE producto_id = ?;`,
+            args: [preventista, pid],
+          });
+          for (const s of prodState.proveedores) {
+            s.es_principal = s.proveedor.trim().toLowerCase() === preventista.toLowerCase();
+          }
+        }
+        existingSup.proveedor = preventista;
+        existingSup.costo = costoEf;
+        existingSup.costo_normal = cnVal;
+        existingSup.costo_promo = cpVal;
+        existingSup.fecha_actualizacion_costo = nuevaFechaSup;
+      } else {
+        if (activar) {
+          statements.push({
+            sql: "UPDATE producto_proveedores SET es_principal = 0 WHERE producto_id = ?;",
+            args: [pid],
+          });
+          for (const s of prodState.proveedores) s.es_principal = false;
+        }
+        const hasAnyPrincipal = prodState.proveedores.some((s) => s.es_principal);
+        const becomesPrincipal = activar || !hasAnyPrincipal;
+        statements.push({
+          sql: `INSERT INTO producto_proveedores (
+                  producto_id, proveedor, costo, costo_normal, costo_promo,
+                  nota, fecha_actualizacion_costo, es_principal
+                )
+                VALUES (?, ?, ?, ?, ?, NULL, ?, ?);`,
+          args: [pid, preventista, costoEf, cnVal, cpVal, nowUtc, becomesPrincipal ? 1 : 0],
+        });
+        prodState.proveedores.push({
+          id: -1 - seqIdx,
+          proveedor: preventista,
+          costo: costoEf,
+          costo_normal: cnVal,
+          costo_promo: cpVal,
+          nota: null,
+          fecha_actualizacion_costo: nowUtc,
+          es_principal: becomesPrincipal,
+        });
+      }
+
+      const ganador = prodState.proveedores.find((s) => s.es_principal) || prodState.proveedores[0];
+      const cambioProdCosto = huboCambioCostosRec(
+        prodState.costo_normal ?? prodState.costo,
+        prodState.costo_promo,
+        prodState.costo,
+        ganador.costo_normal ?? ganador.costo,
+        ganador.costo_promo,
+        ganador.costo
+      );
+      const cambioProdProv = ganador.proveedor !== prodState.proveedor;
+
+      const pvIn = resolverPrecioVentaInputWorker(entry);
+      const nuevoPv = pvIn !== null ? validarPrecioVentaPositivoWorker(pvIn, productoNombre) : null;
+      const pvActualDb = Number(prodState.precio_venta ?? prodState.precio_dia ?? 0);
+      const cambioPv = nuevoPv !== null && nuevoPv > 0 && Math.abs(nuevoPv - pvActualDb) > 0.005;
+
+      if (cambioProdCosto || cambioProdProv || cambioPv) {
+        const updCols = ["proveedor = ?", "costo = ?", "costo_normal = ?", "costo_promo = ?", "fecha_actualizacion = ?"];
+        const updArgs = [
+          ganador.proveedor,
+          ganador.costo,
+          ganador.costo_normal ?? ganador.costo,
+          ganador.costo_promo ?? null,
+          nowUtc,
+        ];
+        if (cambioProdCosto) {
+          updCols.push("fecha_costo_actualizado = ?");
+          updArgs.push(nowUtc);
+          prodState.fecha_costo_actualizado = nowUtc;
+        }
+        if (cambioPv) {
+          updCols.push("precio_dia = ?", "precio_noche = ?", "fecha_precio_actualizado = ?");
+          updArgs.push(nuevoPv, nuevoPv, nowUtc);
+          prodState.precio_venta = nuevoPv;
+          prodState.precio_dia = nuevoPv;
+          prodState.fecha_precio_actualizado = nowUtc;
+        }
+        updArgs.push(pid);
+        statements.push({
+          sql: `UPDATE productos SET ${updCols.join(", ")} WHERE id = ?;`,
+          args: updArgs,
+        });
+        prodState.proveedor = ganador.proveedor;
+        prodState.costo = ganador.costo;
+        prodState.costo_normal = ganador.costo_normal ?? ganador.costo;
+        prodState.costo_promo = ganador.costo_promo ?? null;
+      }
+
+      statements.push({
+        sql: `INSERT INTO productos_auditoria (producto_id, accion, valores_anteriores, valores_nuevos, fecha_utc, actor)
+              VALUES (?, 'EDITAR', ?, ?, ?, ?);`,
+        args: [pid, JSON.stringify(anteriorSnap), JSON.stringify(prodState), nowUtc, usuario],
+      });
+
+      return {
+        productoIdRef: pid,
+        productoNombre,
+        actualizoFlag: 1,
+        creado: false,
+        actualizado: true,
+        pvActualizado: cambioPv,
+      };
+    }
+
+    return {
+      productoIdRef: pid,
+      productoNombre,
+      actualizoFlag: 0,
+      creado: false,
+      actualizado: false,
+      pvActualizado: false,
+    };
+  }
+
+  return {
+    productoIdRef: null,
+    productoNombre,
+    actualizoFlag: 0,
+    creado: false,
+    actualizado: false,
+    pvActualizado: false,
+  };
+}
+
+function pushInsertReceptionItemStmtWorker(statements, {
+  codProv,
+  descripcionComprobante,
+  productoIdRef,
+  productoNombre,
+  esDesgFlag,
+  cantidad,
+  unidadesPorBulto,
+  importeLineaRaw,
+  importeProrrateado,
+  costoU,
+  tipoCosto,
+  actualizoFlag,
+}) {
+  if (productoIdRef && typeof productoIdRef === "object") {
+    statements.push({
+      sql: `INSERT INTO compras_recepciones_items (
+              recepcion_id, codigo_proveedor, descripcion_comprobante, producto_id,
+              producto_nombre, es_desglose, cantidad, unidades_por_bulto,
+              importe_linea_raw, importe_prorrateado, costo_unitario_final,
+              tipo_costo, actualizo_catalogo
+            )
+            VALUES (
+              (SELECT MAX(id) FROM compras_recepciones),
+              ?, ?, (SELECT id FROM productos WHERE nombre = ? COLLATE NOCASE LIMIT 1),
+              ?, ?, ?, ?, ?, ?, ?, ?, ?
+            );`,
+      args: [
+        codProv,
+        descripcionComprobante,
+        productoIdRef.nombreNuevo,
+        productoNombre,
+        esDesgFlag,
+        cantidad,
+        unidadesPorBulto,
+        importeLineaRaw,
+        importeProrrateado,
+        costoU,
+        tipoCosto,
+        actualizoFlag,
+      ],
+    });
+  } else {
+    statements.push({
+      sql: `INSERT INTO compras_recepciones_items (
+              recepcion_id, codigo_proveedor, descripcion_comprobante, producto_id,
+              producto_nombre, es_desglose, cantidad, unidades_por_bulto,
+              importe_linea_raw, importe_prorrateado, costo_unitario_final,
+              tipo_costo, actualizo_catalogo
+            )
+            VALUES (
+              (SELECT MAX(id) FROM compras_recepciones),
+              ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            );`,
+      args: [
+        codProv,
+        descripcionComprobante,
+        productoIdRef,
+        productoNombre,
+        esDesgFlag,
+        cantidad,
+        unidadesPorBulto,
+        importeLineaRaw,
+        importeProrrateado,
+        costoU,
+        tipoCosto,
+        actualizoFlag,
+      ],
+    });
+  }
 }
 
 export async function guardarRecepcionWorker(client, body, usuario = "sistema") {
@@ -1011,7 +1542,7 @@ export async function guardarRecepcionWorker(client, body, usuario = "sistema") 
 
   const { posible_duplicado } = await verificarDuplicadoWorker(client, preventista, numComp);
 
-  // PRE-LECTURA Y PRE-VALIDACIÓN COMPLETA ANTES DE ARMAR EL BATCH ATÓMICO
+  // PRE-LECTURA Y PRE-VALIDACIÓN COMPLETA (ÍTEMS PRINCIPALES + PRESENTACIONES) ANTES DEL BATCH ATÓMICO
   const nowUtc = new Date().toISOString();
   const nombresNuevosVistos = new Set();
   const prodsExistentesMap = new Map();
@@ -1023,67 +1554,58 @@ export async function guardarRecepcionWorker(client, body, usuario = "sistema") 
       throw new Error(`INVALID_INPUT: Ítem #${i + 1}: la descripción del comprobante es obligatoria.`);
     }
     it.descripcion_comprobante = desc;
-    const tipoCosto = String(it.tipo_costo || "normal").trim().toLowerCase();
-    if (tipoCosto !== "normal" && tipoCosto !== "promo") {
-      throw new Error(`INVALID_INPUT: Ítem #${i + 1}: tipo_costo debe ser 'normal' o 'promo'.`);
+
+    const rawPresList = it.presentaciones !== undefined && it.presentaciones !== null ? it.presentaciones : [];
+    if (!Array.isArray(rawPresList)) {
+      throw new Error(`INVALID_INPUT: Ítem #${i + 1}: 'presentaciones' debe ser un arreglo.`);
     }
-    it.tipo_costo = tipoCosto;
+    if (Boolean(it.es_desglose) && rawPresList.length > 0) {
+      throw new Error(
+        `INVALID_INPUT: Ítem #${i + 1}: no se puede combinar desglose de combo y presentaciones adicionales en el mismo renglón.`
+      );
+    }
 
-    if (it.crear_producto_nuevo) {
-      const np = it.crear_producto_nuevo;
-      const nomNuevo = String(np.nombre || "").trim();
-      if (!nomNuevo) {
-        throw new Error(`INVALID_INPUT: Ítem #${i + 1}: el nombre del nuevo producto es obligatorio.`);
-      }
-      if (nombresNuevosVistos.has(nomNuevo.toLowerCase())) {
-        throw new Error(`CONFLICT: El producto nuevo '${nomNuevo}' aparece duplicado en la misma recepción.`);
-      }
-      nombresNuevosVistos.add(nomNuevo.toLowerCase());
+    const pidsEnTarjeta = new Set();
+    await prevalidarEntradaCatalogoWorker({
+      client,
+      entry: it,
+      costoU: round2(it.costo_unitario_final),
+      preventista,
+      etiqueta: `Ítem #${i + 1}`,
+      nombresNuevosVistos,
+      pidsEnTarjeta,
+      prodsExistentesMap,
+      exigirVinculo: false,
+    });
 
-      const dupRs = await client.execute({
-        sql: "SELECT id FROM productos WHERE nombre = ? COLLATE NOCASE;",
-        args: [nomNuevo],
+    const presPreparadas = [];
+    const cantPadre = Number(it.cantidad);
+    const impProrrPadre = Number(it.importe_prorrateado);
+    for (let pIdx = 0; pIdx < rawPresList.length; pIdx++) {
+      const pres = rawPresList[pIdx] && typeof rawPresList[pIdx] === "object" ? { ...rawPresList[pIdx] } : {};
+      const bultoPres = Number(pres.unidades_por_bulto || 0);
+      if (!Number.isFinite(cantPadre) || cantPadre <= 0 || !Number.isFinite(bultoPres) || bultoPres <= 0) {
+        throw new Error(
+          `INVALID_INPUT: Ítem #${i + 1} · Presentación #${pIdx + 1}: unidades por bulto debe ser mayor a cero.`
+        );
+      }
+      const costoPres = round2(impProrrPadre / (cantPadre * bultoPres));
+      pres.unidades_por_bulto = bultoPres;
+      pres.costo_unitario_final = costoPres;
+      await prevalidarEntradaCatalogoWorker({
+        client,
+        entry: pres,
+        costoU: costoPres,
+        preventista,
+        etiqueta: `Ítem #${i + 1} · Presentación #${pIdx + 1}`,
+        nombresNuevosVistos,
+        pidsEnTarjeta,
+        prodsExistentesMap,
+        exigirVinculo: true,
       });
-      if (dupRs.rows.length > 0) {
-        throw new Error(`CONFLICT: Ya existe un producto en el catálogo con el nombre '${nomNuevo}'.`);
-      }
-
-      const pv = Number(np.precio_venta);
-      if (!Number.isFinite(pv) || pv <= 0) {
-        throw new Error(`INVALID_INPUT: Ítem #${i + 1}: el precio de venta debe ser mayor a cero.`);
-      }
-
-      const costoU = round2(it.costo_unitario_final);
-      if (tipoCosto === "promo") {
-        const cnRaw = np.costo_normal_opcional ?? it.costo_normal_override;
-        if (cnRaw === undefined || cnRaw === null || (typeof cnRaw === "string" && !cnRaw.trim())) {
-          throw new Error(
-            `INVALID_INPUT: Ítem #${i + 1}: al crear un producto en Promo debe indicar el Costo Normal (sin desc.).`
-          );
-        }
-        validarParCostosRec(cnRaw, costoU);
-      } else {
-        validarParCostosRec(costoU, null);
-      }
-    } else if (it.producto_id !== undefined && it.producto_id !== null) {
-      const pid = Number(it.producto_id);
-      if (!prodsExistentesMap.has(pid)) {
-        const pDet = await obtenerProductoDetalle(client, pid);
-        if (!pDet) {
-          throw new Error(`NOT_FOUND: Ítem #${i + 1}: no existe ningún producto con ID ${pid}.`);
-        }
-        prodsExistentesMap.set(pid, {
-          ...pDet,
-          proveedores: (pDet.proveedores || []).map((s) => ({ ...s })),
-        });
-      }
-      if (it.actualizar_catalogo !== false && it.precio_venta_nuevo !== undefined && it.precio_venta_nuevo !== null) {
-        const pvn = Number(it.precio_venta_nuevo);
-        if (!Number.isFinite(pvn) || pvn <= 0) {
-          throw new Error(`INVALID_INPUT: Ítem #${i + 1}: precio_venta_nuevo debe ser mayor a cero.`);
-        }
-      }
+      presPreparadas.push(pres);
     }
+    it._presentacionesCalc = presPreparadas;
   }
 
   // Cargar memoria existente de códigos y preparar upsert limpio de alias para el batch
@@ -1129,305 +1651,95 @@ export async function guardarRecepcionWorker(client, body, usuario = "sistema") 
 
   let productosCreados = 0;
   let costosActualizados = 0;
+  let preciosVentaActualizados = 0;
+  let itemsGuardados = 0;
+  let seqIdx = 0;
   const desgloseGrupos = new Map();
   const memoriaPendiente = [];
+  const memoriaPresentacionesDiferida = [];
 
   for (let i = 0; i < itemsCalc.length; i++) {
     const it = itemsCalc[i];
     const costoU = round2(it.costo_unitario_final);
     const tipoCosto = it.tipo_costo;
-    const activar = it.activar_como_actual !== undefined ? Boolean(it.activar_como_actual) : true;
-    const actualizarCatalogo = it.actualizar_catalogo !== undefined ? Boolean(it.actualizar_catalogo) : true;
     const esDesgFlag = it.es_desglose ? 1 : 0;
     const codProv = limpiarCodigoProveedor(it.codigo_proveedor);
 
-    let productoIdRef = null; // número si existente, o { nombreNuevo } si recién creado en este batch
-    let productoNombre = it.producto_nombre ? String(it.producto_nombre).trim() : null;
-    let actualizoFlag = 0;
+    const syncMain = prepararStatementsSincronizarCatalogoWorker({
+      entry: it,
+      costoU,
+      preventista,
+      nowUtc,
+      usuario,
+      prodsExistentesMap,
+      statements,
+      seqIdx: seqIdx++,
+    });
+    if (syncMain.creado) productosCreados++;
+    if (syncMain.actualizado) costosActualizados++;
+    if (syncMain.pvActualizado) preciosVentaActualizados++;
 
-    if (it.crear_producto_nuevo) {
-      const np = it.crear_producto_nuevo;
-      const nomNuevo = String(np.nombre).trim();
-      const catNueva = String(np.categoria || "Otros").trim() || "Otros";
-      const uniNueva = String(np.unidad || "Unidad").trim() || "Unidad";
-      const pvNuevo = Math.round(Number(np.precio_venta));
-      const cnRaw = tipoCosto === "promo" ? (np.costo_normal_opcional ?? it.costo_normal_override) : costoU;
-      const cpRaw = tipoCosto === "promo" ? costoU : null;
-      const { costoNormal: cnVal, costoPromo: cpVal, costo: costoEf } = validarParCostosRec(cnRaw, cpRaw);
+    pushInsertReceptionItemStmtWorker(statements, {
+      codProv,
+      descripcionComprobante: it.descripcion_comprobante,
+      productoIdRef: syncMain.productoIdRef,
+      productoNombre: syncMain.productoNombre,
+      esDesgFlag,
+      cantidad: it.cantidad,
+      unidadesPorBulto: it.unidades_por_bulto,
+      importeLineaRaw: it.importe_linea_raw,
+      importeProrrateado: it.importe_prorrateado,
+      costoU,
+      tipoCosto,
+      actualizoFlag: syncMain.actualizoFlag,
+    });
+    itemsGuardados++;
 
-      statements.push({
-        sql: `INSERT INTO productos (
-                nombre, categoria, proveedor, unidad, costo, costo_normal, costo_promo,
-                precio_dia, precio_noche, activo, fecha_actualizacion,
-                fecha_costo_actualizado, fecha_precio_actualizado
-              )
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?);`,
-        args: [
-          nomNuevo,
-          catNueva,
-          preventista,
-          uniNueva,
-          costoEf,
-          cnVal,
-          cpVal,
-          pvNuevo,
-          pvNuevo,
-          nowUtc,
-          nowUtc,
-          nowUtc,
-        ],
+    const presMemRefs = [];
+    for (const pres of it._presentacionesCalc || []) {
+      const costoPres = round2(pres.costo_unitario_final);
+      const syncPres = prepararStatementsSincronizarCatalogoWorker({
+        entry: pres,
+        costoU: costoPres,
+        preventista,
+        nowUtc,
+        usuario,
+        prodsExistentesMap,
+        statements,
+        seqIdx: seqIdx++,
       });
-      statements.push({
-        sql: `INSERT OR IGNORE INTO producto_proveedores (
-                producto_id, proveedor, costo, costo_normal, costo_promo,
-                nota, fecha_actualizacion_costo, es_principal
-              )
-              VALUES ((SELECT id FROM productos WHERE nombre = ? COLLATE NOCASE LIMIT 1), ?, ?, ?, ?, NULL, ?, 1);`,
-        args: [nomNuevo, preventista, costoEf, cnVal, cpVal, nowUtc],
+      if (syncPres.creado) productosCreados++;
+      if (syncPres.actualizado) costosActualizados++;
+      if (syncPres.pvActualizado) preciosVentaActualizados++;
+
+      pushInsertReceptionItemStmtWorker(statements, {
+        codProv,
+        descripcionComprobante: it.descripcion_comprobante,
+        productoIdRef: syncPres.productoIdRef,
+        productoNombre: syncPres.productoNombre,
+        esDesgFlag: 2,
+        cantidad: it.cantidad,
+        unidadesPorBulto: pres.unidades_por_bulto,
+        importeLineaRaw: 0,
+        importeProrrateado: 0,
+        costoU: costoPres,
+        tipoCosto: pres.tipo_costo,
+        actualizoFlag: syncPres.actualizoFlag,
       });
-      statements.push({
-        sql: `INSERT INTO productos_auditoria (producto_id, accion, valores_anteriores, valores_nuevos, fecha_utc, actor)
-              VALUES (
-                (SELECT id FROM productos WHERE nombre = ? COLLATE NOCASE LIMIT 1),
-                'CREAR', NULL, ?, ?, ?
-              );`,
-        args: [
-          nomNuevo,
-          JSON.stringify({
-            nombre: nomNuevo,
-            categoria: catNueva,
-            proveedor: preventista,
-            unidad: uniNueva,
-            costo: costoEf,
-            costo_normal: cnVal,
-            costo_promo: cpVal,
-            precio_venta: pvNuevo,
-            activo: true,
-          }),
-          nowUtc,
-          usuario,
-        ],
-      });
+      itemsGuardados++;
 
-      productoIdRef = { nombreNuevo: nomNuevo };
-      productoNombre = nomNuevo;
-      actualizoFlag = 1;
-      productosCreados++;
-    } else if (it.producto_id !== undefined && it.producto_id !== null) {
-      const pid = Number(it.producto_id);
-      const prodState = prodsExistentesMap.get(pid);
-      productoIdRef = pid;
-      productoNombre = prodState.nombre;
-
-      if (actualizarCatalogo) {
-        const anteriorSnap = JSON.parse(JSON.stringify(prodState));
-        const existingSup = prodState.proveedores.find(
-          (s) => s.proveedor.trim().toLowerCase() === preventista.toLowerCase()
-        );
-
-        let cnVal;
-        let cpVal;
-        let costoEf;
-        if (tipoCosto === "promo") {
-          const cnIn =
-            it.costo_normal_override !== undefined && it.costo_normal_override !== null
-              ? it.costo_normal_override
-              : (existingSup ? (existingSup.costo_normal ?? existingSup.costo) : (prodState.costo_normal ?? prodState.costo));
-          const resC = validarParCostosRec(cnIn, costoU);
-          cnVal = resC.costoNormal;
-          cpVal = resC.costoPromo;
-          costoEf = resC.costo;
-        } else {
-          const resC = validarParCostosRec(costoU, null);
-          cnVal = resC.costoNormal;
-          cpVal = null;
-          costoEf = resC.costo;
-        }
-
-        if (existingSup) {
-          const cambioSupCosto = huboCambioCostosRec(
-            existingSup.costo_normal ?? existingSup.costo,
-            existingSup.costo_promo,
-            existingSup.costo,
-            cnVal,
-            cpVal,
-            costoEf
-          );
-          const nuevaFechaSup = cambioSupCosto ? nowUtc : (existingSup.fecha_actualizacion_costo ?? null);
-          statements.push({
-            sql: `UPDATE producto_proveedores
-                  SET proveedor = ?, costo = ?, costo_normal = ?, costo_promo = ?, fecha_actualizacion_costo = ?
-                  WHERE producto_id = ? AND proveedor = ? COLLATE NOCASE;`,
-            args: [preventista, costoEf, cnVal, cpVal, nuevaFechaSup, pid, existingSup.proveedor],
-          });
-          if (activar) {
-            statements.push({
-              sql: `UPDATE producto_proveedores
-                    SET es_principal = CASE WHEN proveedor = ? COLLATE NOCASE THEN 1 ELSE 0 END
-                    WHERE producto_id = ?;`,
-              args: [preventista, pid],
-            });
-            for (const s of prodState.proveedores) {
-              s.es_principal = s.proveedor.trim().toLowerCase() === preventista.toLowerCase();
-            }
-          }
-          existingSup.proveedor = preventista;
-          existingSup.costo = costoEf;
-          existingSup.costo_normal = cnVal;
-          existingSup.costo_promo = cpVal;
-          existingSup.fecha_actualizacion_costo = nuevaFechaSup;
-        } else {
-          if (activar) {
-            statements.push({
-              sql: "UPDATE producto_proveedores SET es_principal = 0 WHERE producto_id = ?;",
-              args: [pid],
-            });
-            for (const s of prodState.proveedores) s.es_principal = false;
-          }
-          const hasAnyPrincipal = prodState.proveedores.some((s) => s.es_principal);
-          const becomesPrincipal = activar || !hasAnyPrincipal;
-          statements.push({
-            sql: `INSERT INTO producto_proveedores (
-                    producto_id, proveedor, costo, costo_normal, costo_promo,
-                    nota, fecha_actualizacion_costo, es_principal
-                  )
-                  VALUES (?, ?, ?, ?, ?, NULL, ?, ?);`,
-            args: [pid, preventista, costoEf, cnVal, cpVal, nowUtc, becomesPrincipal ? 1 : 0],
-          });
-          prodState.proveedores.push({
-            id: -1 - i,
-            proveedor: preventista,
-            costo: costoEf,
-            costo_normal: cnVal,
-            costo_promo: cpVal,
-            nota: null,
-            fecha_actualizacion_costo: nowUtc,
-            es_principal: becomesPrincipal,
-          });
-        }
-
-        // Sincronizar productos con el proveedor activo
-        const ganador = prodState.proveedores.find((s) => s.es_principal) || prodState.proveedores[0];
-        const cambioProdCosto = huboCambioCostosRec(
-          prodState.costo_normal ?? prodState.costo,
-          prodState.costo_promo,
-          prodState.costo,
-          ganador.costo_normal ?? ganador.costo,
-          ganador.costo_promo,
-          ganador.costo
-        );
-        const cambioProdProv = ganador.proveedor !== prodState.proveedor;
-
-        const nuevoPv =
-          it.precio_venta_nuevo !== undefined && it.precio_venta_nuevo !== null
-            ? Math.round(Number(it.precio_venta_nuevo))
-            : null;
-        const cambioPv = nuevoPv !== null && nuevoPv !== Number(prodState.precio_venta);
-
-        if (cambioProdCosto || cambioProdProv || cambioPv) {
-          const updCols = ["proveedor = ?", "costo = ?", "costo_normal = ?", "costo_promo = ?", "fecha_actualizacion = ?"];
-          const updArgs = [
-            ganador.proveedor,
-            ganador.costo,
-            ganador.costo_normal ?? ganador.costo,
-            ganador.costo_promo ?? null,
-            nowUtc,
-          ];
-          if (cambioProdCosto) {
-            updCols.push("fecha_costo_actualizado = ?");
-            updArgs.push(nowUtc);
-            prodState.fecha_costo_actualizado = nowUtc;
-          }
-          if (cambioPv) {
-            updCols.push("precio_dia = ?", "precio_noche = ?", "fecha_precio_actualizado = ?");
-            updArgs.push(nuevoPv, nuevoPv, nowUtc);
-            prodState.precio_venta = nuevoPv;
-            prodState.precio_dia = nuevoPv;
-            prodState.fecha_precio_actualizado = nowUtc;
-          }
-          updArgs.push(pid);
-          statements.push({
-            sql: `UPDATE productos SET ${updCols.join(", ")} WHERE id = ?;`,
-            args: updArgs,
-          });
-          prodState.proveedor = ganador.proveedor;
-          prodState.costo = ganador.costo;
-          prodState.costo_normal = ganador.costo_normal ?? ganador.costo;
-          prodState.costo_promo = ganador.costo_promo ?? null;
-        }
-
-        statements.push({
-          sql: `INSERT INTO productos_auditoria (producto_id, accion, valores_anteriores, valores_nuevos, fecha_utc, actor)
-                VALUES (?, 'EDITAR', ?, ?, ?, ?);`,
-          args: [pid, JSON.stringify(anteriorSnap), JSON.stringify(prodState), nowUtc, usuario],
+      if (syncPres.productoIdRef !== null) {
+        presMemRefs.push({
+          producto_id_ref: syncPres.productoIdRef,
+          unidades_por_bulto: pres.unidades_por_bulto,
+          tipo_costo: pres.tipo_costo,
         });
-
-        actualizoFlag = 1;
-        costosActualizados++;
       }
     }
 
-    // Insertar ítem de recepción
-    if (productoIdRef && typeof productoIdRef === "object") {
-      statements.push({
-        sql: `INSERT INTO compras_recepciones_items (
-                recepcion_id, codigo_proveedor, descripcion_comprobante, producto_id,
-                producto_nombre, es_desglose, cantidad, unidades_por_bulto,
-                importe_linea_raw, importe_prorrateado, costo_unitario_final,
-                tipo_costo, actualizo_catalogo
-              )
-              VALUES (
-                (SELECT MAX(id) FROM compras_recepciones),
-                ?, ?, (SELECT id FROM productos WHERE nombre = ? COLLATE NOCASE LIMIT 1),
-                ?, ?, ?, ?, ?, ?, ?, ?, ?
-              );`,
-        args: [
-          codProv,
-          it.descripcion_comprobante,
-          productoIdRef.nombreNuevo,
-          productoNombre,
-          esDesgFlag,
-          it.cantidad,
-          it.unidades_por_bulto,
-          it.importe_linea_raw,
-          it.importe_prorrateado,
-          costoU,
-          tipoCosto,
-          actualizoFlag,
-        ],
-      });
-    } else {
-      statements.push({
-        sql: `INSERT INTO compras_recepciones_items (
-                recepcion_id, codigo_proveedor, descripcion_comprobante, producto_id,
-                producto_nombre, es_desglose, cantidad, unidades_por_bulto,
-                importe_linea_raw, importe_prorrateado, costo_unitario_final,
-                tipo_costo, actualizo_catalogo
-              )
-              VALUES (
-                (SELECT MAX(id) FROM compras_recepciones),
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-              );`,
-        args: [
-          codProv,
-          it.descripcion_comprobante,
-          productoIdRef,
-          productoNombre,
-          esDesgFlag,
-          it.cantidad,
-          it.unidades_por_bulto,
-          it.importe_linea_raw,
-          it.importe_prorrateado,
-          costoU,
-          tipoCosto,
-          actualizoFlag,
-        ],
-      });
-    }
-
-    // Memoria de vínculos (solo cuando no es sin boleta y tiene producto)
-    if (!esSinBoleta && productoIdRef !== null) {
-      if (esDesgFlag) {
+    // Memoria de vínculos (solo cuando no es sin boleta)
+    if (!esSinBoleta && (syncMain.productoIdRef !== null || presMemRefs.length > 0)) {
+      if (esDesgFlag === 1 && syncMain.productoIdRef !== null) {
         const gkey = String(
           it.grupo_desglose || `${codProv || ""}|${normalizarDescripcionWorker(it.descripcion_comprobante)}`
         );
@@ -1435,18 +1747,47 @@ export async function guardarRecepcionWorker(client, body, usuario = "sistema") 
         desgloseGrupos.get(gkey).push({
           codigo_proveedor: codProv,
           descripcion_comprobante: it.descripcion_comprobante,
-          producto_id_ref: productoIdRef,
-          producto_nombre: productoNombre,
+          producto_id_ref: syncMain.productoIdRef,
+          producto_nombre: syncMain.productoNombre,
           cantidad: it.cantidad,
           cantidad_linea_original: Number(it.cantidad_linea_original || it.cantidad || 1),
           unidades_por_bulto: it.unidades_por_bulto,
           importe_prorrateado: it.importe_prorrateado,
         });
+      } else if (presMemRefs.length > 0) {
+        const tieneNuevoEnPres = presMemRefs.some(
+          (pm) => pm.producto_id_ref && typeof pm.producto_id_ref === "object"
+        );
+        if (!tieneNuevoEnPres) {
+          const desgJson = JSON.stringify({
+            tipo: "presentaciones",
+            items: presMemRefs.map((pm) => ({
+              producto_id: Number(pm.producto_id_ref),
+              unidades_por_bulto: pm.unidades_por_bulto,
+              tipo_costo: pm.tipo_costo,
+            })),
+          });
+          memoriaPendiente.push({
+            codigo_proveedor: codProv,
+            descripcion_comprobante: it.descripcion_comprobante,
+            producto_id_ref: syncMain.productoIdRef,
+            unidades_por_bulto: it.unidades_por_bulto,
+            desglose_json: desgJson,
+          });
+        } else {
+          memoriaPresentacionesDiferida.push({
+            codigo_proveedor: codProv,
+            descripcion_comprobante: it.descripcion_comprobante,
+            producto_id_ref: syncMain.productoIdRef,
+            unidades_por_bulto: it.unidades_por_bulto,
+            presMemRefs,
+          });
+        }
       } else {
         memoriaPendiente.push({
           codigo_proveedor: codProv,
           descripcion_comprobante: it.descripcion_comprobante,
-          producto_id_ref: productoIdRef,
+          producto_id_ref: syncMain.productoIdRef,
           unidades_por_bulto: it.unidades_por_bulto,
           desglose_json: null,
         });
@@ -1454,8 +1795,11 @@ export async function guardarRecepcionWorker(client, body, usuario = "sistema") 
     }
   }
 
-  // Agregar memoria de códigos simples al batch atómico
-  const pushUpsertMemoriaStmt = ({ codigo_proveedor, descripcion_comprobante, producto_id_ref, unidades_por_bulto, desglose_json }) => {
+  // Agregar memoria de códigos simples y presentaciones resueltas al batch atómico
+  const pushUpsertMemoriaStmt = (
+    targetStmts,
+    { codigo_proveedor, descripcion_comprobante, producto_id_ref, unidades_por_bulto, desglose_json }
+  ) => {
     const descNorm = normalizarDescripcionWorker(descripcion_comprobante);
     if (!descNorm) return;
     const existingMem = codigo_proveedor
@@ -1470,14 +1814,14 @@ export async function guardarRecepcionWorker(client, body, usuario = "sistema") 
       : producto_id_ref;
 
     if (existingMem) {
-      statements.push({
+      targetStmts.push({
         sql: `UPDATE producto_proveedor_codigos
               SET descripcion_normalizada = ?, producto_id = ${pidExpr}, unidades_por_bulto = ?, desglose_json = ?, updated_at = ?
               WHERE id = ?;`,
         args: [descNorm, pidArg, unidades_por_bulto, desglose_json, nowUtc, existingMem.id],
       });
     } else {
-      statements.push({
+      targetStmts.push({
         sql: `INSERT INTO producto_proveedor_codigos (
                 preventista, codigo_proveedor, descripcion_normalizada,
                 producto_id, unidades_por_bulto, desglose_json, updated_at
@@ -1490,7 +1834,7 @@ export async function guardarRecepcionWorker(client, body, usuario = "sistema") 
 
   if (!esSinBoleta) {
     for (const memItem of memoriaPendiente) {
-      pushUpsertMemoriaStmt(memItem);
+      pushUpsertMemoriaStmt(statements, memItem);
     }
 
     for (const aliasStmt of aliasUpsertStmts) {
@@ -1501,22 +1845,26 @@ export async function guardarRecepcionWorker(client, body, usuario = "sistema") 
   const batchRes = await client.batch(statements, "write");
   const recepcionId = Number(batchRes[0].lastInsertRowid);
 
-  // Persistir memoria de desgloses de combos (ya con IDs reales resueltos de productos nuevos si los hubo)
-  if (!esSinBoleta && desgloseGrupos.size > 0) {
-    const desgStmts = [];
+  // Persistir memoria diferida de desgloses de combos o presentaciones con alta inline recién creada
+  if (!esSinBoleta && (desgloseGrupos.size > 0 || memoriaPresentacionesDiferida.length > 0)) {
+    const postStmts = [];
+    const resolveRefId = async (ref) => {
+      if (ref && typeof ref === "object") {
+        const rP = await client.execute({
+          sql: "SELECT id FROM productos WHERE nombre = ? COLLATE NOCASE LIMIT 1;",
+          args: [ref.nombreNuevo],
+        });
+        return rP.rows.length > 0 ? Number(rP.rows[0].id) : null;
+      }
+      return ref !== null && ref !== undefined ? Number(ref) : null;
+    };
+
     for (const subs of desgloseGrupos.values()) {
       const totalGrupoImp = subs.reduce((acc, s) => acc + s.importe_prorrateado, 0);
       const cantOrig = subs[0].cantidad_linea_original || 1;
       const plantilla = [];
       for (const s of subs) {
-        let resolvedPid = s.producto_id_ref;
-        if (resolvedPid && typeof resolvedPid === "object") {
-          const rP = await client.execute({
-            sql: "SELECT id FROM productos WHERE nombre = ? COLLATE NOCASE LIMIT 1;",
-            args: [resolvedPid.nombreNuevo],
-          });
-          resolvedPid = rP.rows.length > 0 ? Number(rP.rows[0].id) : null;
-        }
+        const resolvedPid = await resolveRefId(s.producto_id_ref);
         const pct = totalGrupoImp > 0
           ? Number(((s.importe_prorrateado / totalGrupoImp) * 100).toFixed(4))
           : Number((100 / subs.length).toFixed(4));
@@ -1528,44 +1876,64 @@ export async function guardarRecepcionWorker(client, body, usuario = "sistema") 
           porcentaje_importe: pct,
         });
       }
-      const descNorm = normalizarDescripcionWorker(subs[0].descripcion_comprobante);
-      const cod = subs[0].codigo_proveedor;
-      const existingMem = cod ? memPorCod.get(cod.toLowerCase()) : memPorDesc.get(descNorm);
       const primPid = plantilla.length === 1 ? plantilla[0].producto_id : null;
       const primBulto = plantilla.length === 1 ? plantilla[0].unidades_por_bulto : 1;
-      const desgJson = JSON.stringify(plantilla);
-
-      if (existingMem) {
-        desgStmts.push({
-          sql: `UPDATE producto_proveedor_codigos
-                SET descripcion_normalizada = ?, producto_id = ?, unidades_por_bulto = ?, desglose_json = ?, updated_at = ?
-                WHERE id = ?;`,
-          args: [descNorm, primPid, primBulto, desgJson, nowUtc, existingMem.id],
-        });
-      } else {
-        desgStmts.push({
-          sql: `INSERT INTO producto_proveedor_codigos (
-                  preventista, codigo_proveedor, descripcion_normalizada,
-                  producto_id, unidades_por_bulto, desglose_json, updated_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?);`,
-          args: [preventista, cod, descNorm, primPid, primBulto, desgJson, nowUtc],
-        });
-      }
+      pushUpsertMemoriaStmt(postStmts, {
+        codigo_proveedor: subs[0].codigo_proveedor,
+        descripcion_comprobante: subs[0].descripcion_comprobante,
+        producto_id_ref: primPid,
+        unidades_por_bulto: primBulto,
+        desglose_json: JSON.stringify(plantilla),
+      });
     }
-    if (desgStmts.length > 0) {
-      await client.batch(desgStmts, "write");
+
+    for (const defPres of memoriaPresentacionesDiferida) {
+      const mainPid = await resolveRefId(defPres.producto_id_ref);
+      const resolvedPresItems = [];
+      for (const pm of defPres.presMemRefs) {
+        const rPid = await resolveRefId(pm.producto_id_ref);
+        if (rPid !== null) {
+          resolvedPresItems.push({
+            producto_id: rPid,
+            unidades_por_bulto: pm.unidades_por_bulto,
+            tipo_costo: pm.tipo_costo,
+          });
+        }
+      }
+      pushUpsertMemoriaStmt(postStmts, {
+        codigo_proveedor: defPres.codigo_proveedor,
+        descripcion_comprobante: defPres.descripcion_comprobante,
+        producto_id_ref: mainPid,
+        unidades_por_bulto: defPres.unidades_por_bulto,
+        desglose_json: resolvedPresItems.length > 0
+          ? JSON.stringify({ tipo: "presentaciones", items: resolvedPresItems })
+          : null,
+      });
+    }
+
+    if (postStmts.length > 0) {
+      await client.batch(postStmts, "write");
     }
   }
 
   const recepcion = await obtenerRecepcionPorIdWorker(client, recepcionId);
+  const partesMsg = [
+    `Recepción #${recepcionId} guardada`,
+    `${costosActualizados} costo(s) actualizado(s)`,
+  ];
+  if (preciosVentaActualizados > 0) {
+    partesMsg.push(`${preciosVentaActualizados} precio(s) de venta actualizado(s)`);
+  }
+  partesMsg.push(`${productosCreados} producto(s) creado(s).`);
   return {
     recepcion,
     productos_creados: productosCreados,
+    productos_actualizados: costosActualizados,
     costos_actualizados: costosActualizados,
-    items_guardados: itemsCalc.length,
+    precios_venta_actualizados: preciosVentaActualizados,
+    items_guardados: itemsGuardados,
     posible_duplicado,
-    mensaje: `Recepción #${recepcionId} guardada · ${costosActualizados} costo(s) actualizado(s) · ${productosCreados} producto(s) creado(s).`,
+    mensaje: partesMsg.join(" · "),
   };
 }
 
@@ -1591,6 +1959,8 @@ function mapearFilaRecepcionWorker(r, cantidadItems = 0) {
 }
 
 function mapearFilaItemWorker(r) {
+  const rawDesg = Number(r.es_desglose || 0);
+  const esDesgloseOut = rawDesg === 2 ? 2 : rawDesg === 1;
   return {
     id: Number(r.id),
     recepcion_id: Number(r.recepcion_id),
@@ -1598,7 +1968,7 @@ function mapearFilaItemWorker(r) {
     descripcion_comprobante: String(r.descripcion_comprobante),
     producto_id: r.producto_id !== null && r.producto_id !== undefined ? Number(r.producto_id) : null,
     producto_nombre: r.producto_nombre !== null && r.producto_nombre !== undefined ? String(r.producto_nombre) : null,
-    es_desglose: Number(r.es_desglose || 0) === 1,
+    es_desglose: esDesgloseOut,
     cantidad: Number(r.cantidad || 1),
     unidades_por_bulto: Number(r.unidades_por_bulto || 1),
     importe_linea_raw: round2(r.importe_linea_raw || 0),

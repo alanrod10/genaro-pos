@@ -608,7 +608,7 @@ def _mapear_fila_producto(
     p_prov = str(fila[3]).strip() if fila[3] is not None else "General"
     p_uni = str(fila[4]).strip() if fila[4] is not None else "Unidad"
     p_costo = _normalizar_monto(fila[5])
-    p_dia = int(fila[6]) if fila[6] is not None else 0
+    p_dia = _normalizar_monto(fila[6]) if fila[6] is not None else 0
     p_activo = bool(fila[7]) if fila[7] is not None else True
     p_fecha = str(fila[8]) if fila[8] is not None else ""
     p_fecha_costo = (

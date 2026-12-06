@@ -6,6 +6,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictBool,
     field_validator,
     model_validator,
 )
@@ -116,15 +117,15 @@ class ProductoCatalogo(BaseModel):
     costo_normal: Union[int, float]
     costo_promo: Optional[Union[int, float]] = None
     margen_porcentaje: float
-    precio_venta: int = Field(
+    precio_venta: Union[int, float] = Field(
         ...,
         description="Precio único de venta canónico (independiente de la hora)",
     )
-    precio_dia: int = Field(
+    precio_dia: Union[int, float] = Field(
         ...,
         description="Campo de compatibilidad histórica (igual a precio_venta)",
     )
-    precio_noche: int = Field(
+    precio_noche: Union[int, float] = Field(
         ...,
         description="Campo de compatibilidad histórica (igual a precio_venta)",
     )
@@ -137,7 +138,9 @@ class ProductoCatalogo(BaseModel):
     @classmethod
     def from_adapter_dict(cls, data: Dict[str, Any]) -> "ProductoCatalogo":
         # La fuente canónica única del precio de venta es PRECIO_DIA
-        p_canonico = int(data.get("PRECIO_DIA", data.get("precio_dia", 0)))
+        p_canonico: Union[int, float] = _normalizar_monto_schema(
+            data.get("PRECIO_DIA", data.get("precio_dia", 0)) or 0
+        )
         raw_costo = data.get("COSTO", data.get("costo", 0))
         costo_val: Union[int, float] = _normalizar_monto_schema(raw_costo if raw_costo is not None else 0.0)
 
@@ -1135,7 +1138,19 @@ class ReceptionDesgloseSugeridoOut(BaseModel):
     costo_actual: Optional[Union[int, float]] = None
     costo_normal_actual: Optional[Union[int, float]] = None
     costo_promo_actual: Optional[Union[int, float]] = None
-    precio_venta_actual: Optional[int] = None
+    precio_venta_actual: Optional[Union[int, float]] = None
+
+
+class ReceptionPresentacionSugeridaOut(BaseModel):
+    producto_id: int
+    producto_nombre: str = ""
+    unidades_por_bulto: float = 1.0
+    tipo_costo: str = "normal"
+    costo_unitario_final: Union[int, float] = 0.0
+    costo_actual: Optional[Union[int, float]] = None
+    costo_normal_actual: Optional[Union[int, float]] = None
+    costo_promo_actual: Optional[Union[int, float]] = None
+    precio_venta_actual: Optional[Union[int, float]] = None
 
 
 class ReceptionExtractedItemOut(BaseModel):
@@ -1153,10 +1168,11 @@ class ReceptionExtractedItemOut(BaseModel):
     vinculo_memorizado: bool = False
     es_desglose: bool = False
     desglose_sugerido: Optional[List[ReceptionDesgloseSugeridoOut]] = None
+    presentaciones_sugeridas: List[ReceptionPresentacionSugeridaOut] = Field(default_factory=list)
     costo_actual: Optional[Union[int, float]] = None
     costo_normal_actual: Optional[Union[int, float]] = None
     costo_promo_actual: Optional[Union[int, float]] = None
-    precio_venta_actual: Optional[int] = None
+    precio_venta_actual: Optional[Union[int, float]] = None
 
 
 class ReceptionExtractOut(BaseModel):
@@ -1183,33 +1199,51 @@ class ReceptionExtractOut(BaseModel):
 
 
 class NuevoProductoInlineIn(BaseModel):
-    nombre: str = Field(..., min_length=1)
+    nombre: str = Field(default="")
     categoria: str = Field(default="Otros")
     unidad: str = Field(default="Unidad")
-    precio_venta: int = Field(..., gt=0)
+    precio_venta: Optional[Union[int, float]] = None
     costo_normal_opcional: Optional[Union[int, float]] = None
+
+
+class ReceptionPresentacionIn(BaseModel):
+    producto_id: Optional[int] = None
+    producto_nombre: Optional[str] = None
+    crear_producto_nuevo: Optional[NuevoProductoInlineIn] = None
+    unidades_por_bulto: float = Field(default=1.0)
+    costo_unitario_final: Optional[Union[int, float]] = Field(default=None)
+    tipo_costo: str = Field(default="normal")
+    costo_normal_override: Optional[Union[int, float]] = None
+    precio_venta: Optional[Union[int, float]] = None
+    precio_venta_nuevo: Optional[Union[int, float]] = None
+    actualizar_catalogo: bool = True
+    activar_preventista: bool = True
+    activar_como_actual: Optional[bool] = None
 
 
 class ReceptionItemIn(BaseModel):
     incluido: bool = True
     codigo_proveedor: Optional[str] = None
-    descripcion_comprobante: str = Field(..., min_length=1)
+    descripcion_comprobante: str = Field(default="")
     producto_id: Optional[int] = None
     producto_nombre: Optional[str] = None
     crear_producto_nuevo: Optional[NuevoProductoInlineIn] = None
     es_desglose: bool = False
     grupo_desglose: Optional[str] = None
     cantidad_linea_original: Optional[float] = None
-    cantidad: float = Field(default=1.0, gt=0)
-    unidades_por_bulto: float = Field(default=1.0, gt=0)
-    importe_linea_raw: float = Field(default=0.0, ge=0)
-    importe_prorrateado: Optional[float] = Field(default=None, ge=0)
-    costo_unitario_final: Optional[Union[int, float]] = Field(default=None, ge=0)
+    cantidad: float = Field(default=1.0)
+    unidades_por_bulto: float = Field(default=1.0)
+    importe_linea_raw: float = Field(default=0.0)
+    importe_prorrateado: Optional[float] = Field(default=None)
+    costo_unitario_final: Optional[Union[int, float]] = Field(default=None)
     tipo_costo: str = Field(default="normal")
     costo_normal_override: Optional[Union[int, float]] = None
-    precio_venta_nuevo: Optional[int] = None
+    precio_venta: Optional[Union[int, float]] = None
+    precio_venta_nuevo: Optional[Union[int, float]] = None
     actualizar_catalogo: bool = True
     activar_como_actual: bool = True
+    activar_preventista: Optional[bool] = None
+    presentaciones: Optional[List[ReceptionPresentacionIn]] = None
 
 
 class ReceptionCreateIn(BaseModel):
@@ -1261,7 +1295,7 @@ class ReceptionItemOut(BaseModel):
     descripcion_comprobante: str
     producto_id: Optional[int] = None
     producto_nombre: Optional[str] = None
-    es_desglose: bool = False
+    es_desglose: Union[StrictBool, int] = False
     cantidad: float
     unidades_por_bulto: float
     importe_linea_raw: float
@@ -1297,7 +1331,9 @@ class ReceptionOut(ReceptionSummaryOut):
 class ReceptionSaveOut(BaseModel):
     recepcion: ReceptionOut
     productos_creados: int = 0
+    productos_actualizados: int = 0
     costos_actualizados: int = 0
+    precios_venta_actualizados: int = 0
     items_guardados: int = 0
     posible_duplicado: bool = False
     mensaje: str

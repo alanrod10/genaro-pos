@@ -937,4 +937,265 @@ def test_9_alias_preventista_post_aliases_upsert_y_reextraccion(db_y_cliente, mo
     assert ext2["preventista_sugerido"] == "Secco"
 
 
+def test_10_pvp_manual_fechas_presentaciones_bonafide_memoria_y_validaciones(db_y_cliente, monkeypatch):
+    """Verifica PVP manual + regla fecha_precio_actualizado, caso real Bonafide (#121 y #122),
+    SUM(importe_prorrateado) sin duplicación, memoria presentaciones_sugeridas resiliente a borrados
+    y validación atómica previa ante duplicados o PVP <= 0.
+    """
+    conn, client = db_y_cliente
+    monkeypatch.setenv("GEMINI_API_KEY", "test-fake-key-only")
+
+    fecha_previa_122 = "2026-10-01T12:00:00Z"
+    conn.execute(
+        """
+        INSERT INTO productos (
+            id, nombre, categoria, proveedor, unidad,
+            costo, costo_normal, costo_promo, precio_dia, precio_noche,
+            activo, fecha_costo_actualizado, fecha_precio_actualizado
+        )
+        VALUES
+            (121, 'Caja X 18 Saquitos Bonafide Sensaciones', 'Bebidas e Infusiones', 'General', 'Unidad',
+             3500, 3500, NULL, 5000, 5000, 1, '2026-09-15T10:00:00Z', NULL),
+            (122, 'Saquito Café Bonafide Unidad', 'Bebidas e Infusiones', 'General', 'Unidad',
+             200, 200, NULL, 300, 300, 1, '2026-09-15T10:00:00Z', ?);
+        """,
+        (fecha_previa_122,),
+    )
+    conn.commit()
+
+    # 1. Guardar recepción Condar Café Bonafide ($3.900, Cant=1):
+    #    - Principal #121: ÷1 -> $3.900, PVP $5.000 -> $5.200 (cambia -> actualiza fecha_precio_actualizado)
+    #    - Presentación #122: ÷18 -> $216,67, PVP $300 -> $300 (sin cambio -> NO toca fecha_precio_actualizado)
+    res_save = client.post(
+        "/api/receptions",
+        json={
+            "fecha_recepcion": "2026-12-06",
+            "preventista": "Condar",
+            "emisor_razon_social": "CONDAR DISTRIBUCIONES S.A.",
+            "emisor_cuit": "30-71122334-5",
+            "tipo_comprobante": "FACTURA B",
+            "numero_comprobante": "0003-00088100",
+            "condicion_pago": "Efectivo",
+            "total_final": 3900.0,
+            "recordar_alias": True,
+            "items": [
+                {
+                    "incluido": True,
+                    "codigo_proveedor": "4001",
+                    "descripcion_comprobante": "CAFE EN SAQUITOS BONAFIDE SENSACIONES 18 UNID",
+                    "producto_id": 121,
+                    "cantidad": 1,
+                    "unidades_por_bulto": 1,
+                    "importe_linea_raw": 3900.0,
+                    "tipo_costo": "normal",
+                    "precio_venta": 5200.0,
+                    "actualizar_catalogo": True,
+                    "activar_preventista": True,
+                    "presentaciones": [
+                        {
+                            "producto_id": 122,
+                            "unidades_por_bulto": 18,
+                            "costo_unitario_final": 216.67,
+                            "tipo_costo": "normal",
+                            "precio_venta": 300.0,
+                            "actualizar_catalogo": True,
+                            "activar_preventista": True,
+                        }
+                    ],
+                }
+            ],
+        },
+    )
+    assert res_save.status_code == 201, res_save.text
+    body_save = res_save.json()
+    assert body_save["productos_actualizados"] == 2
+    assert body_save["costos_actualizados"] == 2
+    assert body_save["precios_venta_actualizados"] == 1
+    assert body_save["items_guardados"] == 2
+
+    rec_id = body_save["recepcion"]["id"]
+    assert body_save["recepcion"]["total_final"] == 3900.0
+
+    # Verificar integridad contable en compras_recepciones y compras_recepciones_items
+    row_rec = conn.execute(
+        "SELECT total_final FROM compras_recepciones WHERE id = ?;", (rec_id,)
+    ).fetchone()
+    assert float(row_rec[0]) == 3900.0
+
+    sum_prorr = conn.execute(
+        "SELECT ROUND(SUM(importe_prorrateado), 2), ROUND(SUM(importe_linea_raw), 2) "
+        "FROM compras_recepciones_items WHERE recepcion_id = ?;",
+        (rec_id,),
+    ).fetchone()
+    assert float(sum_prorr[0]) == 3900.0
+    assert float(sum_prorr[1]) == 3900.0
+
+    items_out = body_save["recepcion"]["items"]
+    assert len(items_out) == 2
+    assert items_out[0]["producto_id"] == 121
+    assert items_out[0]["es_desglose"] is False
+    assert items_out[0]["importe_prorrateado"] == 3900.0
+    assert items_out[0]["costo_unitario_final"] == 3900.0
+
+    assert items_out[1]["producto_id"] == 122
+    assert items_out[1]["es_desglose"] == 2
+    assert items_out[1]["importe_linea_raw"] == 0.0
+    assert items_out[1]["importe_prorrateado"] == 0.0
+    assert items_out[1]["unidades_por_bulto"] == 18.0
+    assert items_out[1]["costo_unitario_final"] == 216.67
+
+    # Verificar costos, PVPs y regla estricta de fecha_precio_actualizado en productos y producto_proveedores
+    p121 = conn.execute(
+        "SELECT costo, precio_dia, proveedor, fecha_precio_actualizado FROM productos WHERE id = 121;"
+    ).fetchone()
+    assert float(p121[0]) == 3900.0
+    assert float(p121[1]) == 5200.0
+    assert p121[2] == "Condar"
+    assert p121[3] is not None  # PVP cambió (5000 -> 5200): actualizó fecha_precio_actualizado
+
+    p122 = conn.execute(
+        "SELECT costo, precio_dia, proveedor, fecha_precio_actualizado FROM productos WHERE id = 122;"
+    ).fetchone()
+    assert float(p122[0]) == 216.67
+    assert float(p122[1]) == 300.0
+    assert p122[2] == "Condar"
+    assert p122[3] == fecha_previa_122  # PVP NO cambió (300 -> 300): fecha_precio_actualizado intacta
+
+    pp122 = conn.execute(
+        "SELECT costo, costo_normal FROM producto_proveedores WHERE producto_id = 122 AND proveedor = 'Condar';"
+    ).fetchone()
+    assert pp122 is not None
+    assert float(pp122[0]) == 216.67
+    assert float(pp122[1]) == 216.67
+
+    # 2. Segunda extracción del código 4001 devuelve #121 + presentaciones_sugeridas con #122 (÷18)
+    mock_condar = {
+        "emisor_razon_social": "CONDAR DISTRIBUCIONES S.A.",
+        "emisor_cuit": "30-71122334-5",
+        "tipo_comprobante": "FACTURA B",
+        "numero_comprobante": "0003-00088101",
+        "condicion_pago": "CONTADO",
+        "subtotal_items": 3900.0,
+        "impuestos_percepciones": 0.0,
+        "total_final": 3900.0,
+        "items": [
+            {
+                "codigo_proveedor": "4001",
+                "descripcion": "CAFE EN SAQUITOS BONAFIDE SENSACIONES 18 UNID",
+                "cantidad": 1,
+                "importe_linea": 3900.0,
+                "es_informativo_cero": False,
+            }
+        ],
+    }
+
+    with patch("db.receptions.llamar_gemini_extraccion", return_value=mock_condar):
+        ext_bonafide = client.post(
+            "/api/receptions/extract",
+            json={"files": [{"mime_type": "application/pdf", "data_base64": SAMPLE_B64}]},
+        )
+    assert ext_bonafide.status_code == 200
+    it_ext = ext_bonafide.json()["items"][0]
+    assert it_ext["producto_id"] == 121
+    assert it_ext["unidades_por_bulto"] == 1.0
+    assert it_ext["vinculo_memorizado"] is True
+    assert len(it_ext["presentaciones_sugeridas"]) == 1
+    ps0 = it_ext["presentaciones_sugeridas"][0]
+    assert ps0["producto_id"] == 122
+    assert ps0["unidades_por_bulto"] == 18.0
+    assert ps0["costo_unitario_final"] == 216.67
+    assert ps0["precio_venta_actual"] == 300.0
+
+    # Si además hubiera un ID eliminado en desglose_json (o se elimina #122), extract NO rompe
+    conn.execute(
+        """
+        UPDATE producto_proveedor_codigos
+        SET desglose_json = '{"tipo":"presentaciones","items":[{"producto_id":999999,"unidades_por_bulto":6,"tipo_costo":"normal"},{"producto_id":122,"unidades_por_bulto":18,"tipo_costo":"normal"}]}'
+        WHERE codigo_proveedor = '4001';
+        """
+    )
+    conn.commit()
+
+    with patch("db.receptions.llamar_gemini_extraccion", return_value=mock_condar):
+        ext_resiliente = client.post(
+            "/api/receptions/extract",
+            json={"files": [{"mime_type": "application/pdf", "data_base64": SAMPLE_B64}]},
+        )
+    assert ext_resiliente.status_code == 200
+    pres_resilientes = ext_resiliente.json()["items"][0]["presentaciones_sugeridas"]
+    assert len(pres_resilientes) == 1
+    assert pres_resilientes[0]["producto_id"] == 122
+
+    # 3. Validaciones atómicas: duplicado de producto_id en misma tarjeta y PVP <= 0 no dejan escrituras a medias
+    count_recs_antes = conn.execute("SELECT COUNT(*) FROM compras_recepciones;").fetchone()[0]
+
+    res_dup = client.post(
+        "/api/receptions",
+        json={
+            "fecha_recepcion": "2026-12-06",
+            "preventista": "Condar",
+            "total_final": 4200.0,
+            "items": [
+                {
+                    "descripcion_comprobante": "CAFE BONAFIDE",
+                    "producto_id": 121,
+                    "cantidad": 1,
+                    "unidades_por_bulto": 1,
+                    "importe_linea_raw": 4200.0,
+                    "precio_venta": 5500.0,
+                    "actualizar_catalogo": True,
+                    "presentaciones": [
+                        {
+                            "producto_id": 121,
+                            "unidades_por_bulto": 18,
+                            "precio_venta": 350.0,
+                            "actualizar_catalogo": True,
+                        }
+                    ],
+                }
+            ],
+        },
+    )
+    assert res_dup.status_code == 400
+    assert "duplicado" in res_dup.json()["detail"].lower()
+
+    res_pvp_cero = client.post(
+        "/api/receptions",
+        json={
+            "fecha_recepcion": "2026-12-06",
+            "preventista": "Condar",
+            "total_final": 4200.0,
+            "items": [
+                {
+                    "descripcion_comprobante": "CAFE BONAFIDE",
+                    "producto_id": 121,
+                    "cantidad": 1,
+                    "unidades_por_bulto": 1,
+                    "importe_linea_raw": 4200.0,
+                    "precio_venta": 5500.0,
+                    "actualizar_catalogo": True,
+                    "presentaciones": [
+                        {
+                            "producto_id": 122,
+                            "unidades_por_bulto": 18,
+                            "precio_venta": 0,
+                            "actualizar_catalogo": True,
+                        }
+                    ],
+                }
+            ],
+        },
+    )
+    assert res_pvp_cero.status_code == 400
+    assert "precio de venta" in res_pvp_cero.json()["detail"].lower()
+
+    # Verificar que ni compras_recepciones ni el producto #121 sufrieron cambios parciales
+    count_recs_despues = conn.execute("SELECT COUNT(*) FROM compras_recepciones;").fetchone()[0]
+    assert count_recs_despues == count_recs_antes
+    p121_intacto = conn.execute("SELECT costo, precio_dia FROM productos WHERE id = 121;").fetchone()
+    assert float(p121_intacto[0]) == 3900.0
+    assert float(p121_intacto[1]) == 5200.0
+
+
+
 

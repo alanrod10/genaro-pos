@@ -5,8 +5,9 @@ interface CatalogProductComboboxProps {
   productos: Producto[];
   selectedProductId: number | null;
   onSelectProduct: (productoId: number | null) => void;
-  rowIndex: number;
+  rowIndex: number | string;
   disabled?: boolean;
+  excludedProductIds?: number[];
 }
 
 const MAX_COMBOBOX_RESULTS = 12;
@@ -33,6 +34,7 @@ export const CatalogProductCombobox: React.FC<CatalogProductComboboxProps> = ({
   onSelectProduct,
   rowIndex,
   disabled = false,
+  excludedProductIds,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -41,18 +43,29 @@ export const CatalogProductCombobox: React.FC<CatalogProductComboboxProps> = ({
   const [isOpen, setIsOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
 
+  const excludedSet = useMemo(() => {
+    return new Set<number>((excludedProductIds || []).filter((id) => Number.isFinite(id)));
+  }, [excludedProductIds]);
+
   const selectedProduct = useMemo(() => {
     if (selectedProductId === null) return undefined;
     return productos.find((p) => p.id_producto === selectedProductId);
   }, [productos, selectedProductId]);
 
+  const availableProducts = useMemo(() => {
+    if (excludedSet.size === 0) return productos;
+    return productos.filter(
+      (p) => p.id_producto === selectedProductId || !excludedSet.has(p.id_producto)
+    );
+  }, [productos, excludedSet, selectedProductId]);
+
   const matches = useMemo(() => {
     const q = normalizeSearch(query);
     if (!q) {
-      return productos.slice(0, MAX_COMBOBOX_RESULTS);
+      return availableProducts.slice(0, MAX_COMBOBOX_RESULTS);
     }
     const tokens = q.split(/\s+/).filter(Boolean);
-    const filtered = productos.filter((p) => {
+    const filtered = availableProducts.filter((p) => {
       const supExtras = (p.proveedores || []).map((s) => s.proveedor).join(" ");
       const haystack = normalizeSearch(
         `${p.nombre} ${p.categoria || ""} ${p.proveedor || ""} ${supExtras}`
@@ -60,7 +73,7 @@ export const CatalogProductCombobox: React.FC<CatalogProductComboboxProps> = ({
       return tokens.every((tok) => haystack.includes(tok));
     });
     return filtered.slice(0, MAX_COMBOBOX_RESULTS);
-  }, [productos, query]);
+  }, [availableProducts, query]);
 
   useEffect(() => {
     setActiveIndex(0);
@@ -124,6 +137,7 @@ export const CatalogProductCombobox: React.FC<CatalogProductComboboxProps> = ({
   };
 
   if (selectedProduct) {
+    const pvpSelected = selectedProduct.precio_venta ?? selectedProduct.precio_dia ?? 0;
     return (
       <div
         ref={containerRef}
@@ -134,13 +148,17 @@ export const CatalogProductCombobox: React.FC<CatalogProductComboboxProps> = ({
           <div className="text-xs sm:text-sm font-bold text-[#292522] dark:text-[#F4F0EA] break-words leading-snug">
             🔗 {selectedProduct.nombre}
           </div>
-          <div className="text-[11px] text-stone-600 dark:text-stone-300 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+          <div className="text-[11px] text-stone-600 dark:text-stone-300 mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 tabular-nums">
             <span>
-              Preventista actual: <strong>{selectedProduct.proveedor || "General"}</strong>
+              Preventista: <strong>{selectedProduct.proveedor || "General"}</strong>
             </span>
             <span>·</span>
             <span>
-              Costo vigente: <strong>${formatArPrice(selectedProduct.costo)}</strong>
+              Costo: <strong>${formatArPrice(selectedProduct.costo)}</strong>
+            </span>
+            <span>·</span>
+            <span>
+              PVP: <strong>${formatArPrice(pvpSelected)}</strong>
             </span>
           </div>
         </div>
@@ -204,6 +222,7 @@ export const CatalogProductCombobox: React.FC<CatalogProductComboboxProps> = ({
           ) : (
             matches.map((prod, idx) => {
               const isActive = idx === activeIndex;
+              const pvpProd = prod.precio_venta ?? prod.precio_dia ?? 0;
               return (
                 <div
                   key={prod.id_producto}
@@ -229,11 +248,10 @@ export const CatalogProductCombobox: React.FC<CatalogProductComboboxProps> = ({
                       {prod.proveedor || "Sin preventista"} · {prod.categoria}
                     </div>
                   </div>
-                  <div className="shrink-0 text-right font-mono">
-                    <div className="text-xs font-bold text-[#292522] dark:text-[#F4F0EA]">
-                      ${formatArPrice(prod.costo)}
+                  <div className="shrink-0 text-right font-mono tabular-nums">
+                    <div className="text-[11px] sm:text-xs font-bold text-[#292522] dark:text-[#F4F0EA]">
+                      Costo: ${formatArPrice(prod.costo)} · PVP: ${formatArPrice(pvpProd)}
                     </div>
-                    <div className="text-[10px] text-stone-400">costo act.</div>
                   </div>
                 </div>
               );

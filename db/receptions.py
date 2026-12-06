@@ -852,12 +852,15 @@ def extraer_comprobante_recepcion(
             vinculo_memorizado = False
             es_desglose = False
             desglose_sugerido: Optional[List[Dict[str, Any]]] = None
+            presentaciones_sugeridas: List[Dict[str, Any]] = []
             costo_actual = None
             costo_normal_actual = None
             costo_promo_actual = None
             precio_venta_actual = None
 
             if mem:
+                es_modo_presentaciones = False
+                raw_pres_mem: List[Dict[str, Any]] = []
                 if mem.get("desglose_json"):
                     try:
                         parsed_desg = json.loads(mem["desglose_json"])
@@ -900,6 +903,11 @@ def extraer_comprobante_recepcion(
                                 costo_normal_actual = hidratado[0]["costo_normal_actual"]
                                 costo_promo_actual = hidratado[0]["costo_promo_actual"]
                                 precio_venta_actual = hidratado[0]["precio_venta_actual"]
+                        elif isinstance(parsed_desg, dict) and parsed_desg.get("tipo") == "presentaciones":
+                            es_modo_presentaciones = True
+                            raw_items_p = parsed_desg.get("items")
+                            if isinstance(raw_items_p, list):
+                                raw_pres_mem = [x for x in raw_items_p if isinstance(x, dict)]
                     except Exception:
                         desglose_sugerido = None
 
@@ -913,6 +921,45 @@ def extraer_comprobante_recepcion(
                         costo_normal_actual = snap["costo_normal_actual"]
                         costo_promo_actual = snap["costo_promo_actual"]
                         precio_venta_actual = snap["precio_venta_actual"]
+                        vinculo_memorizado = True
+
+                if es_modo_presentaciones and raw_pres_mem:
+                    vistos_pres: set = {producto_id} if producto_id is not None else set()
+                    for p_mem in raw_pres_mem:
+                        p_pid_raw = p_mem.get("producto_id")
+                        if p_pid_raw is None:
+                            continue
+                        try:
+                            p_pid = int(p_pid_raw)
+                        except (ValueError, TypeError):
+                            continue
+                        if p_pid in vistos_pres:
+                            continue
+                        snap_pres = _get_prod(p_pid)
+                        if not snap_pres:
+                            # Ignorar silenciosamente productos eliminados o inexistentes
+                            continue
+                        vistos_pres.add(p_pid)
+                        bulto_pres = float(p_mem.get("unidades_por_bulto") or 1)
+                        if bulto_pres <= 0:
+                            bulto_pres = 1.0
+                        tc_pres = str(p_mem.get("tipo_costo") or "normal").strip().lower()
+                        if tc_pres not in ("normal", "promo"):
+                            tc_pres = "normal"
+                        presentaciones_sugeridas.append(
+                            {
+                                "producto_id": snap_pres["producto_id"],
+                                "producto_nombre": snap_pres["producto_nombre"],
+                                "unidades_por_bulto": bulto_pres,
+                                "tipo_costo": tc_pres,
+                                "costo_unitario_final": 0.0,
+                                "costo_actual": snap_pres["costo_actual"],
+                                "costo_normal_actual": snap_pres["costo_normal_actual"],
+                                "costo_promo_actual": snap_pres["costo_promo_actual"],
+                                "precio_venta_actual": snap_pres["precio_venta_actual"],
+                            }
+                        )
+                    if presentaciones_sugeridas:
                         vinculo_memorizado = True
 
             items_enriquecidos.append(
@@ -929,6 +976,7 @@ def extraer_comprobante_recepcion(
                     "vinculo_memorizado": vinculo_memorizado,
                     "es_desglose": es_desglose,
                     "desglose_sugerido": desglose_sugerido,
+                    "presentaciones_sugeridas": presentaciones_sugeridas,
                     "costo_actual": costo_actual,
                     "costo_normal_actual": costo_normal_actual,
                     "costo_promo_actual": costo_promo_actual,
@@ -940,6 +988,16 @@ def extraer_comprobante_recepcion(
         total_final_raw = round(float(extraido.get("total_final") or 0), 2)
 
         prorr = calcular_prorrateo_items(items_enriquecidos, total_final=total_final_raw)
+        for it_out in prorr["items"]:
+            imp_p = float(it_out.get("importe_prorrateado") or 0)
+            cant_p = float(it_out.get("cantidad") or 1)
+            for ps in it_out.get("presentaciones_sugeridas") or []:
+                div_ps = cant_p * float(ps.get("unidades_por_bulto") or 1)
+                ps["costo_unitario_final"] = (
+                    _normalizar_monto(round(imp_p / div_ps, 2))
+                    if imp_p > 0 and div_ps > 0
+                    else 0.0
+                )
         suma_activos = prorr["suma_subtotales_activos"]
         total_efectivo = prorr["total_final_efectivo"]
         dif_matematica = round(total_efectivo - round(suma_activos + impuestos_percep, 2), 2)
@@ -982,17 +1040,18 @@ def _crear_producto_en_tx(
     unidad: str,
     costo_normal: Union[int, float],
     costo_promo: Optional[Union[int, float]],
-    precio_venta: int,
+    precio_venta: Union[int, float],
     fecha_act: str,
     actor: str,
 ) -> Dict[str, Any]:
     """Crea un producto dentro de una transacción abierta SIN ejecutar conn.commit()."""
     cn, cp, costo = _validar_par_costos(costo_normal, costo_promo)
-    margen_ratio = round((precio_venta - float(costo)) / float(costo), 4) if float(costo) > 0 else 0.0
+    pv_norm = _normalizar_monto(precio_venta)
+    margen_ratio = round((float(pv_norm) - float(costo)) / float(costo), 4) if float(costo) > 0 else 0.0
     cols_prod = _columnas_productos(conn)
 
     insert_cols = ["nombre", "categoria", "proveedor", "unidad", "costo", "precio_dia", "precio_noche"]
-    insert_vals: List[Any] = [nombre, categoria, proveedor, unidad, costo, precio_venta, precio_venta]
+    insert_vals: List[Any] = [nombre, categoria, proveedor, unidad, costo, pv_norm, pv_norm]
     if "costo_normal" in cols_prod:
         insert_cols.append("costo_normal")
         insert_vals.append(cn)
@@ -1357,6 +1416,315 @@ def guardar_alias_preventista_turso(
                 pass
 
 
+def _resolver_precio_venta_input(entry: Dict[str, Any]) -> Any:
+    """Obtiene el PVP manual solicitado en un ítem o presentación (soporta precio_venta y precio_venta_nuevo)."""
+    if "precio_venta" in entry and entry["precio_venta"] is not None:
+        return entry["precio_venta"]
+    if "precio_venta_nuevo" in entry and entry["precio_venta_nuevo"] is not None:
+        return entry["precio_venta_nuevo"]
+    return None
+
+
+def _resolver_activar_preventista(entry: Dict[str, Any]) -> bool:
+    """Resuelve el flag de activación de preventista soportando activar_preventista y activar_como_actual."""
+    if entry.get("activar_preventista") is not None:
+        return bool(entry["activar_preventista"])
+    if entry.get("activar_como_actual") is not None:
+        return bool(entry["activar_como_actual"])
+    return True
+
+
+def _validar_precio_venta_positivo(pv_raw: Any, etiqueta: str) -> Union[int, float]:
+    """Valida que un precio de venta sea numérico finito y estrictamente > 0."""
+    try:
+        if isinstance(pv_raw, bool) or pv_raw is None:
+            raise ValueError
+        if isinstance(pv_raw, str) and not pv_raw.strip():
+            raise ValueError
+        pv_f = round(float(pv_raw), 2)
+        if pv_f <= 0:
+            raise ValueError
+    except (ValueError, TypeError) as exc:
+        raise ErrorValidacionRecepcion(
+            f"{etiqueta}: el precio de venta debe ser un número mayor a cero."
+        ) from exc
+    return _normalizar_monto(pv_f)
+
+
+def _prevalidar_entrada_catalogo_en_tx(
+    conn: Any,
+    entry: Dict[str, Any],
+    costo_u: float,
+    preventista: str,
+    etiqueta: str,
+    nombres_nuevos_vistos: set,
+    pids_en_tarjeta: set,
+    exigir_vinculo: bool = False,
+) -> None:
+    """Prevalida atómicamente reglas de catálogo, costos Mig 017, PVP manual y duplicados antes de escribir."""
+    tipo_costo = str(entry.get("tipo_costo") or "normal").strip().lower()
+    if tipo_costo not in ("normal", "promo"):
+        raise ErrorValidacionRecepcion(f"{etiqueta}: tipo_costo debe ser 'normal' o 'promo'.")
+    entry["tipo_costo"] = tipo_costo
+
+    nuevo_prod = entry.get("crear_producto_nuevo")
+    if nuevo_prod is not None:
+        nom_nuevo = str(nuevo_prod.get("nombre") or "").strip()
+        if not nom_nuevo:
+            raise ErrorValidacionRecepcion(f"{etiqueta}: el nombre del nuevo producto es obligatorio.")
+        if nom_nuevo.lower() in nombres_nuevos_vistos:
+            raise ErrorDuplicadoProducto(
+                f"El producto nuevo '{nom_nuevo}' aparece duplicado en la misma recepción."
+            )
+        nombres_nuevos_vistos.add(nom_nuevo.lower())
+
+        dup_db = conn.execute(
+            "SELECT id FROM productos WHERE nombre = ? COLLATE NOCASE;",
+            (nom_nuevo,),
+        ).fetchone()
+        if dup_db:
+            raise ErrorDuplicadoProducto(
+                f"Ya existe un producto en el catálogo con el nombre '{nom_nuevo}'."
+            )
+
+        pv_nuevo_raw = nuevo_prod.get("precio_venta")
+        if pv_nuevo_raw is None:
+            pv_nuevo_raw = _resolver_precio_venta_input(entry)
+        _validar_precio_venta_positivo(pv_nuevo_raw, etiqueta)
+
+        if tipo_costo == "promo":
+            cn_raw = nuevo_prod.get("costo_normal_opcional")
+            if cn_raw is None:
+                cn_raw = entry.get("costo_normal_override")
+            if cn_raw is None:
+                raise ErrorValidacionRecepcion(
+                    f"{etiqueta}: al crear un producto en Promo debe indicar el Costo Normal (sin desc.)."
+                )
+            _validar_par_costos(cn_raw, costo_u)
+        else:
+            _validar_par_costos(costo_u, None)
+    elif entry.get("producto_id") is not None:
+        pid = int(entry["producto_id"])
+        if pid in pids_en_tarjeta:
+            raise ErrorValidacionRecepcion(
+                f"{etiqueta}: el producto #{pid} está duplicado dentro del mismo renglón y sus presentaciones."
+            )
+        pids_en_tarjeta.add(pid)
+
+        prod_ex = obtener_producto_por_id_turso(pid, conn=conn)
+        if not prod_ex:
+            raise ProductoNoEncontrado(f"{etiqueta}: no existe ningún producto con ID {pid}.")
+
+        if bool(entry.get("actualizar_catalogo", True)):
+            if tipo_costo == "promo":
+                cn_override = entry.get("costo_normal_override")
+                if cn_override is not None:
+                    cn_check = cn_override
+                else:
+                    sup_match = next(
+                        (
+                            s
+                            for s in (prod_ex.get("proveedores") or [])
+                            if s["proveedor"].strip().lower() == preventista.lower()
+                        ),
+                        None,
+                    )
+                    cn_check = (
+                        sup_match.get("costo_normal", sup_match["costo"])
+                        if sup_match
+                        else prod_ex.get("costo_normal", prod_ex["costo"])
+                    )
+                _validar_par_costos(cn_check, costo_u)
+            else:
+                _validar_par_costos(costo_u, None)
+
+            pv_in = _resolver_precio_venta_input(entry)
+            if pv_in is not None:
+                _validar_precio_venta_positivo(pv_in, etiqueta)
+    elif exigir_vinculo:
+        raise ErrorValidacionRecepcion(
+            f"{etiqueta}: debe vincular un producto del catálogo o crear uno nuevo."
+        )
+
+
+def _sincronizar_catalogo_y_pvp_en_tx(
+    conn: Any,
+    entry: Dict[str, Any],
+    costo_u: Union[int, float],
+    preventista: str,
+    fecha_act: str,
+    actor: str,
+) -> Dict[str, Any]:
+    """Helper único reutilizable para sincronizar catálogo + PVP manual en ítems principales y presentaciones."""
+    tipo_costo = entry["tipo_costo"]
+    activar = _resolver_activar_preventista(entry)
+    actualizar_catalogo = bool(entry.get("actualizar_catalogo", True))
+    nuevo_prod = entry.get("crear_producto_nuevo")
+    producto_id = int(entry["producto_id"]) if entry.get("producto_id") is not None else None
+    producto_nombre = str(entry.get("producto_nombre") or "").strip() or None
+
+    if nuevo_prod is not None:
+        nom_nuevo = str(nuevo_prod["nombre"]).strip()
+        cat_nueva = str(nuevo_prod.get("categoria") or "Otros").strip() or "Otros"
+        uni_nueva = str(nuevo_prod.get("unidad") or "Unidad").strip() or "Unidad"
+        pv_raw = nuevo_prod.get("precio_venta")
+        if pv_raw is None:
+            pv_raw = _resolver_precio_venta_input(entry)
+        pv_nuevo = _validar_precio_venta_positivo(pv_raw, nom_nuevo)
+        if tipo_costo == "promo":
+            cn_val = nuevo_prod.get("costo_normal_opcional")
+            if cn_val is None:
+                cn_val = entry.get("costo_normal_override")
+            cp_val: Optional[Union[int, float]] = costo_u
+        else:
+            cn_val = costo_u
+            cp_val = None
+
+        creado = _crear_producto_en_tx(
+            conn,
+            nombre=nom_nuevo,
+            categoria=cat_nueva,
+            proveedor=preventista,
+            unidad=uni_nueva,
+            costo_normal=cn_val,
+            costo_promo=cp_val,
+            precio_venta=pv_nuevo,
+            fecha_act=fecha_act,
+            actor=actor,
+        )
+        return {
+            "producto_id": int(creado["id_producto"]),
+            "producto_nombre": creado["nombre"],
+            "actualizo_flag": 1,
+            "creado": True,
+            "actualizado": False,
+            "pv_actualizado": False,
+        }
+
+    if producto_id is not None:
+        anterior = obtener_producto_por_id_turso(producto_id, conn=conn)
+        if not anterior:
+            raise ProductoNoEncontrado(f"No existe ningún producto con ID {producto_id}.")
+        producto_nombre = anterior["nombre"]
+
+        if actualizar_catalogo:
+            if tipo_costo == "promo":
+                cn_override = entry.get("costo_normal_override")
+                if cn_override is not None:
+                    cn_usar = float(cn_override)
+                else:
+                    sup_match = next(
+                        (
+                            s
+                            for s in (anterior.get("proveedores") or [])
+                            if s["proveedor"].strip().lower() == preventista.lower()
+                        ),
+                        None,
+                    )
+                    cn_usar = float(
+                        sup_match.get("costo_normal", sup_match["costo"])
+                        if sup_match
+                        else anterior.get("costo_normal", anterior["costo"])
+                    )
+                cn_val, cp_val, costo_ef = _validar_par_costos(cn_usar, costo_u)
+            else:
+                cn_val, cp_val, costo_ef = _validar_par_costos(costo_u, None)
+
+            _upsert_cotizacion_interna(
+                conn,
+                id_producto=producto_id,
+                proveedor=preventista,
+                costo=float(costo_ef),
+                fecha_act=fecha_act,
+                actualizar_nota=False,
+                activar=activar,
+                costo_normal=float(cn_val),
+                costo_promo=float(cp_val) if cp_val is not None else None,
+            )
+            sincronizar_proveedor_activo(
+                conn,
+                id_producto=producto_id,
+                fecha_act=fecha_act,
+                costo_anterior_override=float(anterior.get("costo", 0)),
+                costo_normal_anterior_override=float(
+                    anterior.get("costo_normal", anterior.get("costo", 0))
+                ),
+                costo_promo_anterior_override=anterior.get("costo_promo"),
+            )
+
+            pv_actualizado = False
+            pv_in = _resolver_precio_venta_input(entry)
+            if pv_in is not None:
+                nuevo_pv = _validar_precio_venta_positivo(pv_in, producto_nombre)
+                pv_ant_db = float(anterior.get("precio_venta", anterior.get("precio_dia", 0)) or 0)
+                if float(nuevo_pv) > 0 and abs(float(nuevo_pv) - pv_ant_db) > 0.005:
+                    cols_p = _columnas_productos(conn)
+                    sets_pv = ["precio_dia = ?", "precio_noche = ?", "fecha_actualizacion = ?"]
+                    args_pv: List[Any] = [nuevo_pv, nuevo_pv, fecha_act]
+                    if "fecha_precio_actualizado" in cols_p:
+                        sets_pv.append("fecha_precio_actualizado = ?")
+                        args_pv.append(fecha_act)
+                    if _tiene_columna_margen_ratio(conn):
+                        row_c = conn.execute(
+                            "SELECT costo FROM productos WHERE id = ?;", (producto_id,)
+                        ).fetchone()
+                        c_act = float(row_c[0] or 0) if row_c else 0.0
+                        nuevo_m = (
+                            round((float(nuevo_pv) - c_act) / c_act, 4) if c_act > 0 else 0.0
+                        )
+                        sets_pv.append("margen_ratio = ?")
+                        args_pv.append(nuevo_m)
+                    args_pv.append(producto_id)
+                    conn.execute(
+                        f"UPDATE productos SET {', '.join(sets_pv)} WHERE id = ?;",
+                        tuple(args_pv),
+                    )
+                    pv_actualizado = True
+
+            posterior = obtener_producto_por_id_turso(producto_id, conn=conn)
+            conn.execute(
+                """
+                INSERT INTO productos_auditoria (
+                    producto_id, accion, valores_anteriores, valores_nuevos, fecha_utc, actor
+                )
+                VALUES (?, 'EDITAR', ?, ?, ?, ?);
+                """,
+                (
+                    producto_id,
+                    json.dumps(anterior, ensure_ascii=False),
+                    json.dumps(posterior, ensure_ascii=False),
+                    fecha_act,
+                    actor,
+                ),
+            )
+            return {
+                "producto_id": producto_id,
+                "producto_nombre": producto_nombre,
+                "actualizo_flag": 1,
+                "creado": False,
+                "actualizado": True,
+                "pv_actualizado": pv_actualizado,
+            }
+
+        return {
+            "producto_id": producto_id,
+            "producto_nombre": producto_nombre,
+            "actualizo_flag": 0,
+            "creado": False,
+            "actualizado": False,
+            "pv_actualizado": False,
+        }
+
+    return {
+        "producto_id": None,
+        "producto_nombre": producto_nombre,
+        "actualizo_flag": 0,
+        "creado": False,
+        "actualizado": False,
+        "pv_actualizado": False,
+    }
+
+
 def guardar_recepcion_turso(
     payload: Dict[str, Any],
     conn: Optional[Any] = None,
@@ -1401,13 +1769,24 @@ def guardar_recepcion_turso(
     if not items_activos_raw:
         raise ErrorValidacionRecepcion("La recepción debe incluir al menos un ítem activo.")
 
-    # Validar y resolver importes prorrateados + costo unitario final
+    # Validar y resolver importes prorrateados + costo unitario final (presentaciones NO suman al total)
     total_final_in = payload.get("total_final")
     total_final_num = round(float(total_final_in), 2) if total_final_in is not None else 0.0
     if total_final_num < 0:
         raise ErrorValidacionRecepcion("El total final no puede ser negativo.")
 
-    # Chequear si ya vienen todos los importe_prorrateado cuadrados con total_final (ej. combos)
+    for idx_chk, it_chk in enumerate(items_activos_raw, start=1):
+        cant_chk = float(it_chk.get("cantidad") or 0)
+        bulto_chk = float(it_chk.get("unidades_por_bulto") or 0) if "unidades_por_bulto" in it_chk and it_chk["unidades_por_bulto"] is not None else 1.0
+        if cant_chk <= 0 or bulto_chk <= 0:
+            raise ErrorValidacionRecepcion(
+                f"Ítem #{idx_chk}: cantidad y unidades por bulto deben ser mayores a cero."
+            )
+        if float(it_chk.get("importe_linea_raw") or 0) < 0:
+            raise ErrorValidacionRecepcion(
+                f"Ítem #{idx_chk}: el importe del renglón no puede ser negativo."
+            )
+
     todos_tienen_prorr = all(
         it.get("importe_prorrateado") is not None and float(it.get("importe_prorrateado") or 0) >= 0
         for it in items_activos_raw
@@ -1424,8 +1803,6 @@ def guardar_recepcion_turso(
             copia = dict(it)
             cant = float(copia.get("cantidad") or 0)
             bulto = float(copia.get("unidades_por_bulto") or 1)
-            if cant <= 0 or bulto <= 0:
-                raise ErrorValidacionRecepcion("Cantidad y unidades por bulto deben ser mayores a cero.")
             imp_raw = round(float(copia.get("importe_linea_raw") or copia.get("importe_prorrateado") or 0), 2)
             imp_prorr = round(float(copia["importe_prorrateado"]), 2)
             copia["cantidad"] = cant
@@ -1434,7 +1811,6 @@ def guardar_recepcion_turso(
             copia["importe_prorrateado"] = imp_prorr
             items_calc.append(copia)
 
-        # Ajuste exacto del centavo residual en el de mayor importe prorrateado
         diff_c = int(round(total_final_num * 100)) - sum(int(round(i["importe_prorrateado"] * 100)) for i in items_calc)
         if diff_c != 0 and items_calc:
             idx_max = max(range(len(items_calc)), key=lambda i: (items_calc[i]["importe_prorrateado"], -i))
@@ -1447,11 +1823,6 @@ def guardar_recepcion_turso(
         subtotal_raw_final = round(sum(i["importe_linea_raw"] for i in items_calc), 2)
         total_final_efectivo = total_final_num
     else:
-        for it in items_activos_raw:
-            cant = float(it.get("cantidad") or 0)
-            bulto = float(it.get("unidades_por_bulto") or 1)
-            if cant <= 0 or bulto <= 0:
-                raise ErrorValidacionRecepcion("Cantidad y unidades por bulto deben ser mayores a cero.")
         prorr = calcular_prorrateo_items(items_activos_raw, total_final=total_final_num if total_final_num > 0 else None)
         items_calc = prorr["items"]
         subtotal_raw_final = prorr["suma_subtotales_activos"]
@@ -1474,102 +1845,59 @@ def guardar_recepcion_turso(
 
         posible_duplicado, _ = _verificar_duplicado(conn, preventista, num_comp)
 
-        # PRE-VALIDACIÓN COMPLETA ANTES DE CUALQUIER ESCRITURA
-        nombres_nuevos_vistos = set()
+        # PRE-VALIDACIÓN ATÓMICA COMPLETA (ÍTEMS PRINCIPALES + PRESENTACIONES) ANTES DE ESCRIBIR
+        nombres_nuevos_vistos: set = set()
         for idx, it in enumerate(items_calc, start=1):
             desc = str(it.get("descripcion_comprobante") or it.get("descripcion") or "").strip()
             if not desc:
                 raise ErrorValidacionRecepcion(f"Ítem #{idx}: la descripción del comprobante es obligatoria.")
             it["descripcion_comprobante"] = desc
 
-            tipo_costo = str(it.get("tipo_costo") or "normal").strip().lower()
-            if tipo_costo not in ("normal", "promo"):
+            raw_pres_list = it.get("presentaciones") or []
+            if not isinstance(raw_pres_list, list):
+                raise ErrorValidacionRecepcion(f"Ítem #{idx}: 'presentaciones' debe ser una lista.")
+            if bool(it.get("es_desglose", False)) and len(raw_pres_list) > 0:
                 raise ErrorValidacionRecepcion(
-                    f"Ítem #{idx}: tipo_costo debe ser 'normal' o 'promo'."
+                    f"Ítem #{idx}: no se puede combinar desglose de combo y presentaciones adicionales en el mismo renglón."
                 )
-            it["tipo_costo"] = tipo_costo
 
-            nuevo_prod = it.get("crear_producto_nuevo")
-            if nuevo_prod is not None:
-                nom_nuevo = str(nuevo_prod.get("nombre") or "").strip()
-                if not nom_nuevo:
-                    raise ErrorValidacionRecepcion(f"Ítem #{idx}: el nombre del nuevo producto es obligatorio.")
-                if nom_nuevo.lower() in nombres_nuevos_vistos:
-                    raise ErrorDuplicadoProducto(
-                        f"El producto nuevo '{nom_nuevo}' aparece duplicado en la misma recepción."
-                    )
-                nombres_nuevos_vistos.add(nom_nuevo.lower())
+            pids_en_tarjeta: set = set()
+            _prevalidar_entrada_catalogo_en_tx(
+                conn=conn,
+                entry=it,
+                costo_u=float(it["costo_unitario_final"]),
+                preventista=preventista,
+                etiqueta=f"Ítem #{idx}",
+                nombres_nuevos_vistos=nombres_nuevos_vistos,
+                pids_en_tarjeta=pids_en_tarjeta,
+                exigir_vinculo=False,
+            )
 
-                dup_db = conn.execute(
-                    "SELECT id FROM productos WHERE nombre = ? COLLATE NOCASE;",
-                    (nom_nuevo,),
-                ).fetchone()
-                if dup_db:
-                    raise ErrorDuplicadoProducto(
-                        f"Ya existe un producto en el catálogo con el nombre '{nom_nuevo}'."
-                    )
-
-                try:
-                    pv = int(nuevo_prod.get("precio_venta"))
-                    if pv <= 0:
-                        raise ValueError
-                except (ValueError, TypeError) as exc:
+            pres_preparadas: List[Dict[str, Any]] = []
+            cant_padre = float(it["cantidad"])
+            imp_prorr_padre = float(it["importe_prorrateado"])
+            for p_idx, raw_pres in enumerate(raw_pres_list, start=1):
+                pres = dict(raw_pres) if isinstance(raw_pres, dict) else {}
+                bulto_pres = float(pres.get("unidades_por_bulto") or 0)
+                if cant_padre <= 0 or bulto_pres <= 0:
                     raise ErrorValidacionRecepcion(
-                        f"Ítem #{idx}: el precio de venta del nuevo producto debe ser un entero mayor a cero."
-                    ) from exc
-
-                costo_u = float(it["costo_unitario_final"])
-                if tipo_costo == "promo":
-                    cn_raw = nuevo_prod.get("costo_normal_opcional")
-                    if cn_raw is None:
-                        cn_raw = it.get("costo_normal_override")
-                    if cn_raw is None:
-                        raise ErrorValidacionRecepcion(
-                            f"Ítem #{idx}: al crear un producto en Promo debe indicar el Costo Normal (sin desc.)."
-                        )
-                    _validar_par_costos(cn_raw, costo_u)
-                else:
-                    _validar_par_costos(costo_u, None)
-            elif it.get("producto_id") is not None:
-                pid = int(it["producto_id"])
-                prod_ex = obtener_producto_por_id_turso(pid, conn=conn)
-                if not prod_ex:
-                    raise ProductoNoEncontrado(f"Ítem #{idx}: no existe ningún producto con ID {pid}.")
-
-                if bool(it.get("actualizar_catalogo", True)):
-                    costo_u = float(it["costo_unitario_final"])
-                    if tipo_costo == "promo":
-                        cn_override = it.get("costo_normal_override")
-                        if cn_override is not None:
-                            cn_check = cn_override
-                        else:
-                            # Buscar costo_normal existente del preventista o del producto
-                            sup_match = next(
-                                (
-                                    s
-                                    for s in (prod_ex.get("proveedores") or [])
-                                    if s["proveedor"].strip().lower() == preventista.lower()
-                                ),
-                                None,
-                            )
-                            cn_check = (
-                                sup_match.get("costo_normal", sup_match["costo"])
-                                if sup_match
-                                else prod_ex.get("costo_normal", prod_ex["costo"])
-                            )
-                        _validar_par_costos(cn_check, costo_u)
-                    else:
-                        _validar_par_costos(costo_u, None)
-
-                    if it.get("precio_venta_nuevo") is not None:
-                        try:
-                            pvn = int(it["precio_venta_nuevo"])
-                            if pvn <= 0:
-                                raise ValueError
-                        except (ValueError, TypeError) as exc:
-                            raise ErrorValidacionRecepcion(
-                                f"Ítem #{idx}: precio_venta_nuevo debe ser un entero mayor a cero."
-                            ) from exc
+                        f"Ítem #{idx} · Presentación #{p_idx}: unidades por bulto debe ser mayor a cero."
+                    )
+                costo_pres = _normalizar_monto(round(imp_prorr_padre / (cant_padre * bulto_pres), 2))
+                pres["unidades_por_bulto"] = bulto_pres
+                pres["costo_unitario_final"] = costo_pres
+                _prevalidar_entrada_catalogo_en_tx(
+                    conn=conn,
+                    entry=pres,
+                    costo_u=float(costo_pres),
+                    preventista=preventista,
+                    etiqueta=f"Ítem #{idx} · Presentación #{p_idx}",
+                    nombres_nuevos_vistos=nombres_nuevos_vistos,
+                    pids_en_tarjeta=pids_en_tarjeta,
+                    exigir_vinculo=True,
+                )
+                pres_preparadas.append(pres)
+            it["_presentaciones_calc"] = pres_preparadas
 
         # EJECUCIÓN TRANSACCIONAL ATÓMICA (UN SOLO COMMIT AL FINAL)
         fecha_act = _fecha_actual_utc()
@@ -1603,138 +1931,32 @@ def guardar_recepcion_turso(
 
         productos_creados = 0
         costos_actualizados = 0
+        precios_venta_actualizados = 0
+        items_guardados = 0
         desglose_grupos: Dict[str, List[Dict[str, Any]]] = {}
 
         for it in items_calc:
             costo_u = _normalizar_monto(it["costo_unitario_final"])
             tipo_costo = it["tipo_costo"]
-            activar = bool(it.get("activar_como_actual", True))
-            actualizar_catalogo = bool(it.get("actualizar_catalogo", True))
-            nuevo_prod = it.get("crear_producto_nuevo")
-            producto_id = int(it["producto_id"]) if it.get("producto_id") is not None else None
-            producto_nombre = str(it.get("producto_nombre") or "").strip() or None
-            actualizo_flag = 0
-
-            if nuevo_prod is not None:
-                nom_nuevo = str(nuevo_prod["nombre"]).strip()
-                cat_nueva = str(nuevo_prod.get("categoria") or "Otros").strip() or "Otros"
-                uni_nueva = str(nuevo_prod.get("unidad") or "Unidad").strip() or "Unidad"
-                pv_nuevo = int(nuevo_prod["precio_venta"])
-                if tipo_costo == "promo":
-                    cn_val = nuevo_prod.get("costo_normal_opcional")
-                    if cn_val is None:
-                        cn_val = it.get("costo_normal_override")
-                    cp_val: Optional[Union[int, float]] = costo_u
-                else:
-                    cn_val = costo_u
-                    cp_val = None
-
-                creado = _crear_producto_en_tx(
-                    conn,
-                    nombre=nom_nuevo,
-                    categoria=cat_nueva,
-                    proveedor=preventista,
-                    unidad=uni_nueva,
-                    costo_normal=cn_val,
-                    costo_promo=cp_val,
-                    precio_venta=pv_nuevo,
-                    fecha_act=fecha_act,
-                    actor=actor,
-                )
-                producto_id = int(creado["id_producto"])
-                producto_nombre = creado["nombre"]
-                actualizo_flag = 1
-                productos_creados += 1
-            elif producto_id is not None:
-                anterior = obtener_producto_por_id_turso(producto_id, conn=conn)
-                if not anterior:
-                    raise ProductoNoEncontrado(f"No existe ningún producto con ID {producto_id}.")
-                producto_nombre = anterior["nombre"]
-
-                if actualizar_catalogo:
-                    if tipo_costo == "promo":
-                        cn_override = it.get("costo_normal_override")
-                        if cn_override is not None:
-                            cn_usar = float(cn_override)
-                        else:
-                            sup_match = next(
-                                (
-                                    s
-                                    for s in (anterior.get("proveedores") or [])
-                                    if s["proveedor"].strip().lower() == preventista.lower()
-                                ),
-                                None,
-                            )
-                            cn_usar = float(
-                                sup_match.get("costo_normal", sup_match["costo"])
-                                if sup_match
-                                else anterior.get("costo_normal", anterior["costo"])
-                            )
-                        cn_val, cp_val, costo_ef = _validar_par_costos(cn_usar, costo_u)
-                    else:
-                        # Normal: actualiza costo_normal y limpia cualquier promo vencida
-                        cn_val, cp_val, costo_ef = _validar_par_costos(costo_u, None)
-
-                    _upsert_cotizacion_interna(
-                        conn,
-                        id_producto=producto_id,
-                        proveedor=preventista,
-                        costo=float(costo_ef),
-                        fecha_act=fecha_act,
-                        actualizar_nota=False,
-                        activar=activar,
-                        costo_normal=float(cn_val),
-                        costo_promo=float(cp_val) if cp_val is not None else None,
-                    )
-                    sincronizar_proveedor_activo(
-                        conn,
-                        id_producto=producto_id,
-                        fecha_act=fecha_act,
-                        costo_anterior_override=float(anterior.get("costo", 0)),
-                        costo_normal_anterior_override=float(
-                            anterior.get("costo_normal", anterior.get("costo", 0))
-                        ),
-                        costo_promo_anterior_override=anterior.get("costo_promo"),
-                    )
-
-                    # Si también se ajustó el PVP en la recepción
-                    if it.get("precio_venta_nuevo") is not None:
-                        nuevo_pv = int(it["precio_venta_nuevo"])
-                        pv_ant = int(anterior.get("precio_venta", anterior.get("precio_dia", 0)))
-                        if nuevo_pv != pv_ant:
-                            cols_p = _columnas_productos(conn)
-                            sets_pv = ["precio_dia = ?", "precio_noche = ?", "fecha_actualizacion = ?"]
-                            args_pv: List[Any] = [nuevo_pv, nuevo_pv, fecha_act]
-                            if "fecha_precio_actualizado" in cols_p:
-                                sets_pv.append("fecha_precio_actualizado = ?")
-                                args_pv.append(fecha_act)
-                            args_pv.append(producto_id)
-                            conn.execute(
-                                f"UPDATE productos SET {', '.join(sets_pv)} WHERE id = ?;",
-                                tuple(args_pv),
-                            )
-
-                    posterior = obtener_producto_por_id_turso(producto_id, conn=conn)
-                    conn.execute(
-                        """
-                        INSERT INTO productos_auditoria (
-                            producto_id, accion, valores_anteriores, valores_nuevos, fecha_utc, actor
-                        )
-                        VALUES (?, 'EDITAR', ?, ?, ?, ?);
-                        """,
-                        (
-                            producto_id,
-                            json.dumps(anterior, ensure_ascii=False),
-                            json.dumps(posterior, ensure_ascii=False),
-                            fecha_act,
-                            actor,
-                        ),
-                    )
-                    actualizo_flag = 1
-                    costos_actualizados += 1
-
             es_desg_flag = 1 if bool(it.get("es_desglose", False)) else 0
             cod_prov = _limpiar_codigo_proveedor(it.get("codigo_proveedor"))
+
+            sync_main = _sincronizar_catalogo_y_pvp_en_tx(
+                conn=conn,
+                entry=it,
+                costo_u=costo_u,
+                preventista=preventista,
+                fecha_act=fecha_act,
+                actor=actor,
+            )
+            producto_id = sync_main["producto_id"]
+            producto_nombre = sync_main["producto_nombre"]
+            if sync_main["creado"]:
+                productos_creados += 1
+            if sync_main["actualizado"]:
+                costos_actualizados += 1
+            if sync_main["pv_actualizado"]:
+                precios_venta_actualizados += 1
 
             conn.execute(
                 """
@@ -1759,13 +1981,67 @@ def guardar_recepcion_turso(
                     float(it["importe_prorrateado"]),
                     float(costo_u),
                     tipo_costo,
-                    actualizo_flag,
+                    sync_main["actualizo_flag"],
                 ),
             )
+            items_guardados += 1
 
-            # Acumular memoria de códigos / desgloses si no es sin boleta
-            if not es_sin_boleta and producto_id is not None:
-                if es_desg_flag:
+            # Procesar presentaciones adicionales del renglón (es_desglose = 2, importe = 0)
+            pres_mem_items: List[Dict[str, Any]] = []
+            for pres in it.get("_presentaciones_calc") or []:
+                costo_pres = _normalizar_monto(pres["costo_unitario_final"])
+                sync_pres = _sincronizar_catalogo_y_pvp_en_tx(
+                    conn=conn,
+                    entry=pres,
+                    costo_u=costo_pres,
+                    preventista=preventista,
+                    fecha_act=fecha_act,
+                    actor=actor,
+                )
+                if sync_pres["creado"]:
+                    productos_creados += 1
+                if sync_pres["actualizado"]:
+                    costos_actualizados += 1
+                if sync_pres["pv_actualizado"]:
+                    precios_venta_actualizados += 1
+
+                conn.execute(
+                    """
+                    INSERT INTO compras_recepciones_items (
+                        recepcion_id, codigo_proveedor, descripcion_comprobante, producto_id,
+                        producto_nombre, es_desglose, cantidad, unidades_por_bulto,
+                        importe_linea_raw, importe_prorrateado, costo_unitario_final,
+                        tipo_costo, actualizo_catalogo
+                    )
+                    VALUES (?, ?, ?, ?, ?, 2, ?, ?, 0, 0, ?, ?, ?);
+                    """,
+                    (
+                        recepcion_id,
+                        cod_prov,
+                        it["descripcion_comprobante"],
+                        sync_pres["producto_id"],
+                        sync_pres["producto_nombre"],
+                        float(it["cantidad"]),
+                        float(pres["unidades_por_bulto"]),
+                        float(costo_pres),
+                        pres["tipo_costo"],
+                        sync_pres["actualizo_flag"],
+                    ),
+                )
+                items_guardados += 1
+
+                if sync_pres["producto_id"] is not None:
+                    pres_mem_items.append(
+                        {
+                            "producto_id": int(sync_pres["producto_id"]),
+                            "unidades_por_bulto": float(pres["unidades_por_bulto"]),
+                            "tipo_costo": pres["tipo_costo"],
+                        }
+                    )
+
+            # Acumular memoria de códigos / presentaciones / desgloses si no es sin boleta
+            if not es_sin_boleta and (producto_id is not None or pres_mem_items):
+                if es_desg_flag == 1 and producto_id is not None:
                     gkey = str(
                         it.get("grupo_desglose")
                         or f"{cod_prov or ''}|{normalizar_descripcion(it['descripcion_comprobante'])}"
@@ -1785,6 +2061,14 @@ def guardar_recepcion_turso(
                         }
                     )
                 else:
+                    desg_mem_json = (
+                        json.dumps(
+                            {"tipo": "presentaciones", "items": pres_mem_items},
+                            ensure_ascii=False,
+                        )
+                        if pres_mem_items
+                        else None
+                    )
                     _upsert_memoria_codigo_en_tx(
                         conn,
                         preventista=preventista,
@@ -1792,7 +2076,7 @@ def guardar_recepcion_turso(
                         descripcion_comprobante=it["descripcion_comprobante"],
                         producto_id=producto_id,
                         unidades_por_bulto=float(it["unidades_por_bulto"]),
-                        desglose_json=None,
+                        desglose_json=desg_mem_json,
                         fecha_act=fecha_act,
                     )
 
@@ -1839,17 +2123,22 @@ def guardar_recepcion_turso(
             pass
 
         detalle = obtener_recepcion_por_id_turso(recepcion_id, conn=conn)
+        partes_msg = [
+            f"Recepción #{recepcion_id} guardada",
+            f"{costos_actualizados} costo(s) actualizado(s)",
+        ]
+        if precios_venta_actualizados > 0:
+            partes_msg.append(f"{precios_venta_actualizados} precio(s) de venta actualizado(s)")
+        partes_msg.append(f"{productos_creados} producto(s) creado(s).")
         return {
             "recepcion": detalle,
             "productos_creados": productos_creados,
+            "productos_actualizados": costos_actualizados,
             "costos_actualizados": costos_actualizados,
-            "items_guardados": len(items_calc),
+            "precios_venta_actualizados": precios_venta_actualizados,
+            "items_guardados": items_guardados,
             "posible_duplicado": posible_duplicado,
-            "mensaje": (
-                f"Recepción #{recepcion_id} guardada · "
-                f"{costos_actualizados} costo(s) actualizado(s) · "
-                f"{productos_creados} producto(s) creado(s)."
-            ),
+            "mensaje": " · ".join(partes_msg),
         }
 
     except (
@@ -1900,6 +2189,8 @@ def _mapear_fila_recepcion(row: Any, cantidad_items: int = 0) -> Dict[str, Any]:
 
 
 def _mapear_fila_item(row: Any) -> Dict[str, Any]:
+    raw_desg = int(row[6] or 0)
+    es_desglose_out: Union[bool, int] = 2 if raw_desg == 2 else bool(raw_desg == 1)
     return {
         "id": int(row[0]),
         "recepcion_id": int(row[1]),
@@ -1907,7 +2198,7 @@ def _mapear_fila_item(row: Any) -> Dict[str, Any]:
         "descripcion_comprobante": str(row[3]),
         "producto_id": int(row[4]) if row[4] is not None else None,
         "producto_nombre": str(row[5]) if row[5] is not None else None,
-        "es_desglose": bool(int(row[6] or 0) == 1),
+        "es_desglose": es_desglose_out,
         "cantidad": float(row[7] or 1),
         "unidades_por_bulto": float(row[8] or 1),
         "importe_linea_raw": round(float(row[9] or 0), 2),

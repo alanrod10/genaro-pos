@@ -9,6 +9,7 @@ import {
   ReceptionDetail,
   ReceptionExtractResponse,
   ReceptionItemInput,
+  ReceptionPresentacionInput,
   ReceptionSummary,
   calcularProrrateoLive,
   fechaHoyArgentina,
@@ -35,6 +36,23 @@ interface PendingFilePage {
   sizeBytes: number;
 }
 
+interface DraftPresentacion {
+  uid: string;
+  producto_id: number | null;
+  unidades_por_bulto: string;
+  tipo_costo: "normal" | "promo";
+  costo_normal_override: string;
+  precio_venta: string;
+  precio_venta_original: number | null;
+  actualizar_catalogo: boolean;
+  activar_preventista: boolean;
+  crear_nuevo: boolean;
+  nuevo_nombre: string;
+  nuevo_categoria: string;
+  nuevo_unidad: string;
+  nuevo_precio_venta: string;
+}
+
 interface DraftRow {
   uid: string;
   incluido: boolean;
@@ -52,8 +70,11 @@ interface DraftRow {
   importe_linea_raw: string;
   tipo_costo: "normal" | "promo";
   costo_normal_override: string;
+  precio_venta: string;
+  precio_venta_original: number | null;
   actualizar_catalogo: boolean;
   activar_como_actual: boolean;
+  presentaciones: DraftPresentacion[];
   // Alta inline de producto nuevo
   crear_nuevo: boolean;
   nuevo_nombre: string;
@@ -71,6 +92,16 @@ interface DesgloseDraftSub {
   porcentaje_importe: string;
 }
 
+interface LiveMarginInfo {
+  hasValidData: boolean;
+  margenPct: number | null;
+  ganancia: number | null;
+  isLossOrEqual: boolean;
+  baseNormalRef: number | null;
+  realLotePct: number | null;
+  isRealLossOrEqual: boolean;
+}
+
 const UNIDADES_VENTA = ["Unidad", "Kg", "100g", "Litro", "Hoja", "Paquete"];
 const MAX_UPLOAD_FILES = 6;
 
@@ -80,6 +111,81 @@ function formatAr(val: number): string {
     minimumFractionDigits: Number.isInteger(num) ? 0 : 2,
     maximumFractionDigits: 2,
   });
+}
+
+function formatSignedPctAr(pct: number): string {
+  const rounded = Number(pct.toFixed(2));
+  const formatted = formatAr(Math.abs(rounded));
+  if (rounded > 0) return `+${formatted}%`;
+  if (rounded < 0) return `-${formatted}%`;
+  return `0%`;
+}
+
+function computeLiveMargin(
+  pvpStr: string,
+  costoUnit: number,
+  tipoCosto: "normal" | "promo",
+  costoNormalRef: number | null
+): LiveMarginInfo {
+  const trimmed = pvpStr.trim();
+  const pvp = trimmed !== "" ? Number(trimmed) : NaN;
+  const pvpOk = Number.isFinite(pvp) && pvp > 0;
+  const costoUnitOk = Number.isFinite(costoUnit) && costoUnit > 0;
+
+  if (tipoCosto === "promo") {
+    const baseOk = costoNormalRef !== null && Number.isFinite(costoNormalRef) && costoNormalRef > 0;
+    const realLotePct =
+      pvpOk && costoUnitOk ? Number((((pvp - costoUnit) / costoUnit) * 100).toFixed(2)) : null;
+    const isRealLossOrEqual = pvpOk && costoUnitOk ? pvp <= costoUnit : false;
+
+    if (!pvpOk || !baseOk) {
+      return {
+        hasValidData: false,
+        margenPct: null,
+        ganancia: null,
+        isLossOrEqual: isRealLossOrEqual,
+        baseNormalRef: baseOk ? costoNormalRef : null,
+        realLotePct,
+        isRealLossOrEqual,
+      };
+    }
+
+    const margenPct = Number((((pvp - costoNormalRef!) / costoNormalRef!) * 100).toFixed(2));
+    const ganancia = Number((pvp - costoNormalRef!).toFixed(2));
+    return {
+      hasValidData: true,
+      margenPct,
+      ganancia,
+      isLossOrEqual: pvp <= costoNormalRef! || isRealLossOrEqual,
+      baseNormalRef: costoNormalRef,
+      realLotePct,
+      isRealLossOrEqual,
+    };
+  }
+
+  if (!pvpOk || !costoUnitOk) {
+    return {
+      hasValidData: false,
+      margenPct: null,
+      ganancia: null,
+      isLossOrEqual: false,
+      baseNormalRef: null,
+      realLotePct: null,
+      isRealLossOrEqual: false,
+    };
+  }
+
+  const margenPct = Number((((pvp - costoUnit) / costoUnit) * 100).toFixed(2));
+  const ganancia = Number((pvp - costoUnit).toFixed(2));
+  return {
+    hasValidData: true,
+    margenPct,
+    ganancia,
+    isLossOrEqual: pvp <= costoUnit,
+    baseNormalRef: null,
+    realLotePct: null,
+    isRealLossOrEqual: pvp <= costoUnit,
+  };
 }
 
 function makeUid(prefix: string): string {
@@ -196,6 +302,25 @@ async function prepareFileForUpload(file: File): Promise<PendingFilePage> {
   };
 }
 
+function createEmptyPresentacion(defaultTipoCosto: "normal" | "promo" = "normal"): DraftPresentacion {
+  return {
+    uid: makeUid("pres"),
+    producto_id: null,
+    unidades_por_bulto: "1",
+    tipo_costo: defaultTipoCosto,
+    costo_normal_override: "",
+    precio_venta: "",
+    precio_venta_original: null,
+    actualizar_catalogo: false,
+    activar_preventista: true,
+    crear_nuevo: false,
+    nuevo_nombre: "",
+    nuevo_categoria: "Otros",
+    nuevo_unidad: "Unidad",
+    nuevo_precio_venta: "",
+  };
+}
+
 function createEmptyManualRow(): DraftRow {
   return {
     uid: makeUid("row"),
@@ -214,8 +339,11 @@ function createEmptyManualRow(): DraftRow {
     importe_linea_raw: "",
     tipo_costo: "normal",
     costo_normal_override: "",
+    precio_venta: "",
+    precio_venta_original: null,
     actualizar_catalogo: false,
     activar_como_actual: true,
+    presentaciones: [],
     crear_nuevo: false,
     nuevo_nombre: "",
     nuevo_categoria: "Otros",
@@ -387,7 +515,21 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
     return [...productos].sort((a, b) => a.nombre.localeCompare(b.nombre, "es"));
   }, [productos]);
 
-  // Cálculo reactivo de prorrateo en tiempo real
+  const getProductPvpOrNull = useCallback(
+    (pid: number | null | undefined, fallbackPvp?: number | null): number | null => {
+      if (fallbackPvp !== undefined && fallbackPvp !== null && Number(fallbackPvp) > 0) {
+        return Number(fallbackPvp);
+      }
+      if (pid === null || pid === undefined) return null;
+      const prod = productosPorId.get(pid);
+      if (!prod) return null;
+      const pv = Number(prod.precio_venta ?? prod.precio_dia ?? 0);
+      return Number.isFinite(pv) && pv > 0 ? pv : null;
+    },
+    [productosPorId]
+  );
+
+  // Cálculo reactivo de prorrateo en tiempo real (presentaciones NO suman al subtotal ni alteran prorrateo)
   const prorationInputRows = useMemo(() => {
     return rows.map((r) => ({
       incluido: r.incluido,
@@ -408,6 +550,60 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
   const liveProration = useMemo(() => {
     return calcularProrrateoLive(prorationInputRows, parsedTotalFinalInput);
   }, [prorationInputRows, parsedTotalFinalInput]);
+
+  // Resumen reactivo para barra inferior sticky y validación en vivo de PVP vacío/<=0
+  const stickySummary = useMemo(() => {
+    let presentacionesCount = 0;
+    let costosCount = 0;
+    let pvpsCount = 0;
+    let hasInvalidPvp = false;
+
+    for (const row of rows) {
+      if (!row.incluido) continue;
+
+      if (row.crear_nuevo) {
+        costosCount++;
+      } else if (row.producto_id !== null && row.actualizar_catalogo) {
+        costosCount++;
+        const trimmed = row.precio_venta.trim();
+        const pv = trimmed !== "" ? Number(trimmed) : NaN;
+        if (!Number.isFinite(pv) || pv <= 0) {
+          hasInvalidPvp = true;
+        } else if (
+          row.precio_venta_original === null ||
+          Math.abs(pv - row.precio_venta_original) > 0.005
+        ) {
+          pvpsCount++;
+        }
+      }
+
+      for (const pres of row.presentaciones) {
+        presentacionesCount++;
+        if (pres.crear_nuevo) {
+          costosCount++;
+        } else if (pres.producto_id !== null && pres.actualizar_catalogo) {
+          costosCount++;
+          const pTrim = pres.precio_venta.trim();
+          const pVal = pTrim !== "" ? Number(pTrim) : NaN;
+          if (!Number.isFinite(pVal) || pVal <= 0) {
+            hasInvalidPvp = true;
+          } else if (
+            pres.precio_venta_original === null ||
+            Math.abs(pVal - pres.precio_venta_original) > 0.005
+          ) {
+            pvpsCount++;
+          }
+        }
+      }
+    }
+
+    return {
+      presentacionesCount,
+      costosCount,
+      pvpsCount,
+      hasInvalidPvp,
+    };
+  }, [rows]);
 
   // Carga del historial
   const loadHistory = useCallback(async () => {
@@ -489,19 +685,27 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
 
         item.desglose_sugerido.forEach((sub, sIdx) => {
           const isLast = sIdx === item.desglose_sugerido!.length - 1;
-          const pct = totalPct > 0 ? (Number(sub.porcentaje_importe) || 0) / totalPct : 1 / item.desglose_sugerido!.length;
+          const pct =
+            totalPct > 0
+              ? (Number(sub.porcentaje_importe) || 0) / totalPct
+              : 1 / item.desglose_sugerido!.length;
           const subRawCents = isLast
             ? rawCentsTotal - allocatedCents
             : Math.round(rawCentsTotal * pct);
           allocatedCents += subRawCents;
 
-          const subCant = Number(((item.cantidad || 1) * (sub.multiplicador_cantidad || 1)).toFixed(4));
+          const subCant = Number(
+            ((item.cantidad || 1) * (sub.multiplicador_cantidad || 1)).toFixed(4)
+          );
+          const subPid = sub.producto_id ?? null;
+          const subPvOrig = getProductPvpOrNull(subPid, sub.precio_venta_actual);
+
           newRows.push({
             uid: makeUid("row"),
             incluido: item.incluido,
             codigo_proveedor: item.codigo_proveedor || "",
             descripcion_comprobante: item.descripcion,
-            producto_id: sub.producto_id ?? null,
+            producto_id: subPid,
             productSearch: "",
             vinculo_memorizado: true,
             es_informativo_cero: item.es_informativo_cero,
@@ -513,8 +717,11 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
             importe_linea_raw: String(Number((subRawCents / 100).toFixed(2))),
             tipo_costo: "normal",
             costo_normal_override: "",
-            actualizar_catalogo: sub.producto_id != null,
+            precio_venta: subPvOrig !== null ? String(subPvOrig) : "",
+            precio_venta_original: subPvOrig,
+            actualizar_catalogo: subPid != null,
             activar_como_actual: true,
+            presentaciones: [],
             crear_nuevo: false,
             nuevo_nombre: item.descripcion,
             nuevo_categoria: "Otros",
@@ -523,14 +730,48 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
           });
         });
       } else {
+        const mainPid = item.producto_id ?? null;
+        const mainPvOrig = getProductPvpOrNull(mainPid, item.precio_venta_actual);
+
+        const hidratadasPres: DraftPresentacion[] = [];
+        const seenCardPids = new Set<number>();
+        if (mainPid !== null) seenCardPids.add(mainPid);
+
+        if (Array.isArray(item.presentaciones_sugeridas)) {
+          for (const ps of item.presentaciones_sugeridas) {
+            const pPid = ps.producto_id;
+            if (!Number.isFinite(pPid) || seenCardPids.has(pPid)) continue;
+            // Verificar que exista en el catálogo (o venga con snapshot válido del servidor)
+            if (!productosPorId.has(pPid) && !ps.producto_nombre) continue;
+            seenCardPids.add(pPid);
+            const presPvOrig = getProductPvpOrNull(pPid, ps.precio_venta_actual);
+            hidratadasPres.push({
+              uid: makeUid("pres"),
+              producto_id: pPid,
+              unidades_por_bulto: String(ps.unidades_por_bulto || 1),
+              tipo_costo: ps.tipo_costo === "promo" ? "promo" : "normal",
+              costo_normal_override: "",
+              precio_venta: presPvOrig !== null ? String(presPvOrig) : "",
+              precio_venta_original: presPvOrig,
+              actualizar_catalogo: true,
+              activar_preventista: true,
+              crear_nuevo: false,
+              nuevo_nombre: "",
+              nuevo_categoria: "Otros",
+              nuevo_unidad: "Unidad",
+              nuevo_precio_venta: "",
+            });
+          }
+        }
+
         newRows.push({
           uid: makeUid("row"),
           incluido: item.incluido,
           codigo_proveedor: item.codigo_proveedor || "",
           descripcion_comprobante: item.descripcion,
-          producto_id: item.producto_id ?? null,
+          producto_id: mainPid,
           productSearch: "",
-          vinculo_memorizado: Boolean(item.vinculo_memorizado),
+          vinculo_memorizado: Boolean(item.vinculo_memorizado) || hidratadasPres.length > 0,
           es_informativo_cero: Boolean(item.es_informativo_cero),
           es_desglose: false,
           grupo_desglose: null,
@@ -540,8 +781,11 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
           importe_linea_raw: String(item.importe_linea_raw ?? 0),
           tipo_costo: "normal",
           costo_normal_override: "",
-          actualizar_catalogo: item.producto_id != null,
+          precio_venta: mainPvOrig !== null ? String(mainPvOrig) : "",
+          precio_venta_original: mainPvOrig,
+          actualizar_catalogo: mainPid != null,
           activar_como_actual: true,
+          presentaciones: hidratadasPres,
           crear_nuevo: false,
           nuevo_nombre: item.descripcion,
           nuevo_categoria: "Otros",
@@ -659,12 +903,81 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
   };
 
   const handleSelectProductIdForRow = (uid: string, pid: number | null) => {
+    const pvOrig = getProductPvpOrNull(pid, null);
     updateRow(uid, {
       producto_id: pid,
       crear_nuevo: false,
+      precio_venta: pvOrig !== null ? String(pvOrig) : "",
+      precio_venta_original: pvOrig,
       actualizar_catalogo: pid !== null,
       activar_como_actual: true,
     });
+  };
+
+  // Manejo de Presentaciones Adicionales (+ Presentación)
+  const handleAddPresentacion = (row: DraftRow) => {
+    if (row.es_desglose) return;
+    if (desgloseRowUid === row.uid) {
+      setDesgloseRowUid(null);
+      setDesgloseSubs([]);
+    }
+    const nuevaPres = createEmptyPresentacion(row.tipo_costo);
+    updateRow(row.uid, {
+      presentaciones: [...row.presentaciones, nuevaPres],
+    });
+  };
+
+  const updatePresentacion = (
+    rowUid: string,
+    presUid: string,
+    patch: Partial<DraftPresentacion>
+  ) => {
+    setRows((prev) =>
+      prev.map((r) => {
+        if (r.uid !== rowUid) return r;
+        return {
+          ...r,
+          presentaciones: r.presentaciones.map((p) =>
+            p.uid === presUid ? { ...p, ...patch } : p
+          ),
+        };
+      })
+    );
+  };
+
+  const handleSelectProductForPres = (rowUid: string, presUid: string, pid: number | null) => {
+    const pvOrig = getProductPvpOrNull(pid, null);
+    updatePresentacion(rowUid, presUid, {
+      producto_id: pid,
+      crear_nuevo: false,
+      precio_venta: pvOrig !== null ? String(pvOrig) : "",
+      precio_venta_original: pvOrig,
+      actualizar_catalogo: pid !== null,
+      activar_preventista: true,
+    });
+  };
+
+  const handleToggleCreateNewPres = (row: DraftRow, pres: DraftPresentacion) => {
+    const next = !pres.crear_nuevo;
+    updatePresentacion(row.uid, pres.uid, {
+      crear_nuevo: next,
+      producto_id: next ? null : pres.producto_id,
+      nuevo_nombre: next
+        ? pres.nuevo_nombre || `${row.descripcion_comprobante} (Fracción)`.trim()
+        : pres.nuevo_nombre,
+      actualizar_catalogo: next ? true : pres.producto_id !== null,
+      activar_preventista: true,
+    });
+  };
+
+  const handleRemovePresentacion = (rowUid: string, presUid: string) => {
+    setRows((prev) =>
+      prev.map((r) =>
+        r.uid === rowUid
+          ? { ...r, presentaciones: r.presentaciones.filter((p) => p.uid !== presUid) }
+          : r
+      )
+    );
   };
 
   const handlePreventistaChange = (nextVal: string) => {
@@ -738,6 +1051,8 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
     updateRow(row.uid, {
       crear_nuevo: next,
       producto_id: next ? null : row.producto_id,
+      precio_venta: next ? "" : row.precio_venta,
+      precio_venta_original: next ? null : row.precio_venta_original,
       nuevo_nombre: next ? (row.nuevo_nombre || row.descripcion_comprobante) : row.nuevo_nombre,
       actualizar_catalogo: next ? true : row.producto_id !== null,
       activar_como_actual: true,
@@ -749,8 +1064,9 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
     if (desgloseRowUid === uid) setDesgloseRowUid(null);
   };
 
-  // Abrir editor de Desglose de combo para un renglón
+  // Abrir editor de Desglose de combo para un renglón (mutuamente excluyente con + Presentación)
   const handleOpenDesglose = (row: DraftRow) => {
+    if (row.presentaciones.length > 0) return;
     setDesgloseError(null);
     setDesgloseRowUid(row.uid);
     setDesgloseSubs([
@@ -831,6 +1147,7 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
       const pctNorm = Number(sub.porcentaje_importe) / sumPct;
       const subCents = isLast ? parentRawCents - allocated : Math.round(parentRawCents * pctNorm);
       allocated += subCents;
+      const pvOrig = getProductPvpOrNull(sub.producto_id, null);
 
       return {
         uid: makeUid("row"),
@@ -849,8 +1166,11 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
         importe_linea_raw: String(Number((subCents / 100).toFixed(2))),
         tipo_costo: parentRow.tipo_costo,
         costo_normal_override: "",
+        precio_venta: pvOrig !== null ? String(pvOrig) : "",
+        precio_venta_original: pvOrig,
         actualizar_catalogo: true,
         activar_como_actual: true,
+        presentaciones: [],
         crear_nuevo: false,
         nuevo_nombre: "",
         nuevo_categoria: "Otros",
@@ -868,10 +1188,10 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
     setDesgloseSubs([]);
   };
 
-  // Determinar si un renglón en Promo requiere pedir Costo Normal inline
-  const getExistingNormalCostForRow = (row: DraftRow): number | null => {
-    if (row.producto_id === null) return null;
-    const prod = productosPorId.get(row.producto_id);
+  // Costo normal vigente de un producto según el preventista seleccionado
+  const getExistingNormalCostForProduct = (pid: number | null): number | null => {
+    if (pid === null) return null;
+    const prod = productosPorId.get(pid);
     if (!prod) return null;
     const provTarget = (esSinBoleta ? PROVEEDOR_SIN_BOLETA : preventista).trim().toLowerCase();
     const supMatch = (prod.proveedores || []).find(
@@ -881,6 +1201,96 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
       return Number(supMatch.costo_normal ?? supMatch.costo ?? 0);
     }
     return Number(prod.costo_normal ?? prod.costo ?? 0);
+  };
+
+  const resolveNormalCostRef = (
+    pid: number | null,
+    overrideStr: string
+  ): number | null => {
+    const trimmed = overrideStr.trim();
+    if (trimmed !== "") {
+      const n = Number(trimmed);
+      return Number.isFinite(n) && n > 0 ? n : null;
+    }
+    const existing = getExistingNormalCostForProduct(pid);
+    return existing !== null && existing > 0 ? existing : null;
+  };
+
+  // Renderizado reutilizable del pill de margen proyectado (100% coherente con ProductAdmin.tsx)
+  const renderMarginBlock = (
+    marginInfo: LiveMarginInfo,
+    tipoCosto: "normal" | "promo",
+    testId: string
+  ) => {
+    if (!marginInfo.hasValidData || marginInfo.margenPct === null) {
+      return (
+        <div className="flex flex-wrap items-center gap-2 text-xs" data-testid={testId}>
+          <span className="px-2.5 py-0.5 rounded-full font-mono font-bold bg-stone-200/70 dark:bg-stone-800 text-stone-500 dark:text-stone-400">
+            —
+          </span>
+          {tipoCosto === "promo" && (
+            <span className="text-[11px] text-stone-500 dark:text-stone-400 tabular-nums">
+              Base normal:{" "}
+              {marginInfo.baseNormalRef !== null
+                ? `$${formatAr(marginInfo.baseNormalRef)}`
+                : "—"}
+            </span>
+          )}
+        </div>
+      );
+    }
+
+    const isLoss = marginInfo.isLossOrEqual;
+    const pillClass = isLoss
+      ? "px-2.5 py-0.5 rounded-full text-xs font-extrabold tabular-nums bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/45"
+      : `badge-margin ${marginInfo.margenPct >= 30 ? "margin-high" : "margin-low"}`;
+
+    return (
+      <div className="space-y-0.5" data-testid={testId}>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className={pillClass}>
+            {formatSignedPctAr(marginInfo.margenPct)}
+            {isLoss ? " · ≤ costo" : ""}
+          </span>
+          {marginInfo.ganancia !== null && (
+            <span
+              className={`text-xs font-semibold tabular-nums ${
+                marginInfo.ganancia <= 0
+                  ? "text-rose-600 dark:text-rose-400"
+                  : "text-stone-600 dark:text-stone-300"
+              }`}
+            >
+              Ganancia: {marginInfo.ganancia < 0 ? "-" : ""}$
+              {formatAr(Math.abs(marginInfo.ganancia))}
+            </span>
+          )}
+        </div>
+
+        {tipoCosto === "promo" && (
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] tabular-nums">
+            <span className="text-stone-500 dark:text-stone-400">
+              Base normal:{" "}
+              <strong>
+                {marginInfo.baseNormalRef !== null
+                  ? `$${formatAr(marginInfo.baseNormalRef)}`
+                  : "—"}
+              </strong>
+            </span>
+            {marginInfo.realLotePct !== null && (
+              <span
+                className={`font-semibold ${
+                  marginInfo.isRealLossOrEqual
+                    ? "text-rose-600 dark:text-rose-400"
+                    : "text-emerald-700 dark:text-emerald-400"
+                }`}
+              >
+                Real lote: {formatSignedPctAr(marginInfo.realLotePct)}
+              </span>
+            )}
+          </div>
+        )}
+      </div>
+    );
   };
 
   // Confirmar y Guardar Recepción
@@ -918,9 +1328,11 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
         return;
       }
 
+      const seenPidsInCard = new Set<number>();
       const costoFinal = computed.costo_unitario_final;
       let crearNuevoPayload = null;
       let cnOverride: number | null = null;
+      let pvPayload: number | null = null;
 
       if (row.crear_nuevo) {
         const nom = row.nuevo_nombre.trim();
@@ -929,7 +1341,7 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
           setSaveError(`Renglón #${i + 1}: ingresá el nombre del producto nuevo.`);
           return;
         }
-        if (!Number.isFinite(pv) || pv <= 0) {
+        if (row.nuevo_precio_venta.trim() === "" || !Number.isFinite(pv) || pv <= 0) {
           setSaveError(`Renglón #${i + 1}: ingresá un precio de venta válido mayor a 0.`);
           return;
         }
@@ -947,29 +1359,163 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
           nombre: nom,
           categoria: row.nuevo_categoria || "Otros",
           unidad: row.nuevo_unidad || "Unidad",
-          precio_venta: Math.round(pv),
+          precio_venta: Number(pv.toFixed(2)),
           costo_normal_opcional: cnOverride,
         };
-      } else if (row.producto_id !== null && row.actualizar_catalogo && row.tipo_costo === "promo") {
-        const overrideStr = row.costo_normal_override.trim();
-        if (overrideStr !== "") {
-          const cn = Number(overrideStr);
-          if (!Number.isFinite(cn) || cn <= costoFinal) {
+      } else if (row.producto_id !== null) {
+        seenPidsInCard.add(row.producto_id);
+        if (row.actualizar_catalogo) {
+          const pvTrim = row.precio_venta.trim();
+          const pvNum = pvTrim !== "" ? Number(pvTrim) : NaN;
+          if (!Number.isFinite(pvNum) || pvNum <= 0) {
             setSaveError(
-              `Renglón #${i + 1}: el Costo Normal debe ser estrictamente mayor al costo promocional ($${formatAr(costoFinal)}).`
+              `Renglón #${i + 1}: el Precio de Venta (PVP) debe ser mayor a $0 para actualizar el catálogo.`
             );
             return;
           }
-          cnOverride = Number(cn.toFixed(2));
-        } else {
-          const existingCn = getExistingNormalCostForRow(row);
-          if (existingCn === null || existingCn <= costoFinal) {
-            setSaveError(
-              `Renglón #${i + 1}: el producto no tiene un Costo Normal mayor a $${formatAr(costoFinal)}. Ingresá el Costo Normal (sin desc.).`
-            );
-            return;
+          pvPayload = Number(pvNum.toFixed(2));
+
+          if (row.tipo_costo === "promo") {
+            const overrideStr = row.costo_normal_override.trim();
+            if (overrideStr !== "") {
+              const cn = Number(overrideStr);
+              if (!Number.isFinite(cn) || cn <= costoFinal) {
+                setSaveError(
+                  `Renglón #${i + 1}: el Costo Normal debe ser estrictamente mayor al costo promocional ($${formatAr(costoFinal)}).`
+                );
+                return;
+              }
+              cnOverride = Number(cn.toFixed(2));
+            } else {
+              const existingCn = getExistingNormalCostForProduct(row.producto_id);
+              if (existingCn === null || existingCn <= costoFinal) {
+                setSaveError(
+                  `Renglón #${i + 1}: el producto no tiene un Costo Normal mayor a $${formatAr(costoFinal)}. Ingresá el Costo Normal (sin desc.).`
+                );
+                return;
+              }
+            }
           }
         }
+      }
+
+      // Validar y construir presentaciones adicionales del renglón
+      const presentacionesPayload: ReceptionPresentacionInput[] = [];
+      for (let pIdx = 0; pIdx < row.presentaciones.length; pIdx++) {
+        const pres = row.presentaciones[pIdx];
+        const bultoPres = Number(pres.unidades_por_bulto);
+        if (!Number.isFinite(bultoPres) || bultoPres <= 0) {
+          setSaveError(
+            `Renglón #${i + 1} (Presentación #${pIdx + 1}): Unid./Bulto debe ser mayor a 0.`
+          );
+          return;
+        }
+        const costoPres =
+          computed.importe_prorrateado > 0
+            ? Number((computed.importe_prorrateado / (cant * bultoPres)).toFixed(2))
+            : 0;
+
+        let crearNuevoPresPayload = null;
+        let cnPresOverride: number | null = null;
+        let pvPresPayload: number | null = null;
+
+        if (pres.crear_nuevo) {
+          const nomP = pres.nuevo_nombre.trim();
+          const pvP = Number(pres.nuevo_precio_venta);
+          if (!nomP) {
+            setSaveError(
+              `Renglón #${i + 1} (Presentación #${pIdx + 1}): ingresá el nombre del producto nuevo.`
+            );
+            return;
+          }
+          if (pres.nuevo_precio_venta.trim() === "" || !Number.isFinite(pvP) || pvP <= 0) {
+            setSaveError(
+              `Renglón #${i + 1} (Presentación #${pIdx + 1}): ingresá un precio de venta válido mayor a 0.`
+            );
+            return;
+          }
+          if (pres.tipo_costo === "promo") {
+            const cnP = Number(pres.costo_normal_override);
+            if (!Number.isFinite(cnP) || cnP <= costoPres) {
+              setSaveError(
+                `Renglón #${i + 1} (Presentación #${pIdx + 1}): el Costo Normal debe ser mayor a $${formatAr(costoPres)}.`
+              );
+              return;
+            }
+            cnPresOverride = Number(cnP.toFixed(2));
+          }
+          crearNuevoPresPayload = {
+            nombre: nomP,
+            categoria: pres.nuevo_categoria || "Otros",
+            unidad: pres.nuevo_unidad || "Unidad",
+            precio_venta: Number(pvP.toFixed(2)),
+            costo_normal_opcional: cnPresOverride,
+          };
+        } else if (pres.producto_id !== null) {
+          if (seenPidsInCard.has(pres.producto_id)) {
+            setSaveError(
+              `Renglón #${i + 1} (Presentación #${pIdx + 1}): el producto ya está vinculado en esta misma tarjeta.`
+            );
+            return;
+          }
+          seenPidsInCard.add(pres.producto_id);
+
+          if (pres.actualizar_catalogo) {
+            const pvPTrim = pres.precio_venta.trim();
+            const pvPNum = pvPTrim !== "" ? Number(pvPTrim) : NaN;
+            if (!Number.isFinite(pvPNum) || pvPNum <= 0) {
+              setSaveError(
+                `Renglón #${i + 1} (Presentación #${pIdx + 1}): el Precio de Venta (PVP) debe ser mayor a $0.`
+              );
+              return;
+            }
+            pvPresPayload = Number(pvPNum.toFixed(2));
+
+            if (pres.tipo_costo === "promo") {
+              const ovStr = pres.costo_normal_override.trim();
+              if (ovStr !== "") {
+                const cnP = Number(ovStr);
+                if (!Number.isFinite(cnP) || cnP <= costoPres) {
+                  setSaveError(
+                    `Renglón #${i + 1} (Presentación #${pIdx + 1}): el Costo Normal debe ser mayor a $${formatAr(costoPres)}.`
+                  );
+                  return;
+                }
+                cnPresOverride = Number(cnP.toFixed(2));
+              } else {
+                const exCnP = getExistingNormalCostForProduct(pres.producto_id);
+                if (exCnP === null || exCnP <= costoPres) {
+                  setSaveError(
+                    `Renglón #${i + 1} (Presentación #${pIdx + 1}): ingresá un Costo Normal mayor a $${formatAr(costoPres)}.`
+                  );
+                  return;
+                }
+              }
+            }
+          }
+        } else {
+          setSaveError(
+            `Renglón #${i + 1} (Presentación #${pIdx + 1}): vinculá un producto del catálogo o creá uno con + Nuevo.`
+          );
+          return;
+        }
+
+        const prodPresObj =
+          pres.producto_id !== null ? productosPorId.get(pres.producto_id) : undefined;
+        presentacionesPayload.push({
+          producto_id: pres.crear_nuevo ? null : pres.producto_id,
+          producto_nombre: pres.crear_nuevo
+            ? pres.nuevo_nombre.trim()
+            : prodPresObj?.nombre ?? null,
+          crear_producto_nuevo: crearNuevoPresPayload,
+          unidades_por_bulto: bultoPres,
+          costo_unitario_final: costoPres,
+          tipo_costo: pres.tipo_costo,
+          costo_normal_override: cnPresOverride,
+          precio_venta: pvPresPayload,
+          actualizar_catalogo: pres.crear_nuevo ? true : pres.actualizar_catalogo,
+          activar_preventista: pres.activar_preventista,
+        });
       }
 
       const prodObj = row.producto_id !== null ? productosPorId.get(row.producto_id) : undefined;
@@ -990,8 +1536,11 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
         costo_unitario_final: costoFinal,
         tipo_costo: row.tipo_costo,
         costo_normal_override: cnOverride,
+        precio_venta: pvPayload,
         actualizar_catalogo: row.crear_nuevo ? true : row.actualizar_catalogo,
         activar_como_actual: row.activar_como_actual,
+        activar_preventista: row.activar_como_actual,
+        presentaciones: presentacionesPayload.length > 0 ? presentacionesPayload : undefined,
       });
     }
 
@@ -1026,13 +1575,34 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
       if ((res.status === 200 || res.status === 201) && res.data) {
         await onRefreshCatalog();
         if (!mountedRef.current) return;
-        const { costos_actualizados, productos_creados } = res.data;
+        const {
+          costos_actualizados,
+          productos_creados,
+          precios_venta_actualizados = 0,
+        } = res.data;
         const partes = ["Recepción guardada"];
         if (costos_actualizados > 0) {
-          partes.push(`${costos_actualizados} ${costos_actualizados === 1 ? "costo actualizado" : "costos actualizados"}`);
+          partes.push(
+            `${costos_actualizados} ${
+              costos_actualizados === 1 ? "costo actualizado" : "costos actualizados"
+            }`
+          );
+        }
+        if (precios_venta_actualizados > 0) {
+          partes.push(
+            `${precios_venta_actualizados} ${
+              precios_venta_actualizados === 1
+                ? "precio de venta actualizado"
+                : "precios de venta actualizados"
+            }`
+          );
         }
         if (productos_creados > 0) {
-          partes.push(`${productos_creados} ${productos_creados === 1 ? "producto creado" : "productos creados"}`);
+          partes.push(
+            `${productos_creados} ${
+              productos_creados === 1 ? "producto creado" : "productos creados"
+            }`
+          );
         }
         onAddToast(partes.join(" · "), "success");
         handleResetDraft();
@@ -1609,7 +2179,7 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
             </button>
           </div>
 
-          {/* Lista vertical de tarjetas estructuradas de 2 niveles (0 recortes y sin overflow-hidden) */}
+          {/* Lista vertical de tarjetas en 3 franjas jerárquicas (SIN overflow-hidden para no recortar dropdowns) */}
           <div className="space-y-3" data-testid="reception-items-list">
             {rows.map((row, idx) => {
               const computed = liveProration.items[idx] || {
@@ -1618,27 +2188,70 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
               };
               const linkedProd =
                 row.producto_id !== null ? productosPorId.get(row.producto_id) : undefined;
-              const existingNormalCost = getExistingNormalCostForRow(row);
+              const existingNormalCost = getExistingNormalCostForProduct(row.producto_id);
               const needsNormalCostInput =
                 row.tipo_costo === "promo" &&
                 (row.crear_nuevo ||
                   existingNormalCost === null ||
                   existingNormalCost <= computed.costo_unitario_final);
+              const showNormalCostInput =
+                row.tipo_costo === "promo" &&
+                (needsNormalCostInput || row.costo_normal_override.trim() !== "");
+
+              const cantNum = Number(row.cantidad);
+              const bultoNum = Number(row.unidades_por_bulto);
+              const totalUnidades =
+                Number.isFinite(cantNum) &&
+                cantNum > 0 &&
+                Number.isFinite(bultoNum) &&
+                bultoNum > 0
+                  ? Number((cantNum * bultoNum).toFixed(4))
+                  : null;
 
               const showCostDelta =
                 row.incluido &&
                 linkedProd &&
                 Number(linkedProd.costo || 0) > 0 &&
                 computed.costo_unitario_final > 0;
-              const deltaPct = showCostDelta
-                ? Number(
-                    (
-                      ((computed.costo_unitario_final - Number(linkedProd!.costo)) /
-                        Number(linkedProd!.costo)) *
-                      100
-                    ).toFixed(1)
-                  )
+              const costDiffAbs = showCostDelta
+                ? computed.costo_unitario_final - Number(linkedProd!.costo)
                 : 0;
+              const deltaPct = showCostDelta
+                ? Number(((costDiffAbs / Number(linkedProd!.costo)) * 100).toFixed(1))
+                : 0;
+
+              // Productos excluidos para el combobox principal (los ya elegidos en presentaciones)
+              const mainExcludedIds = row.presentaciones
+                .map((p) => p.producto_id)
+                .filter((id): id is number => id !== null);
+
+              // PVP y Margen en vivo del renglón principal
+              const mainNormalRef = resolveNormalCostRef(
+                row.producto_id,
+                row.costo_normal_override
+              );
+              const mainMarginInfo = computeLiveMargin(
+                row.crear_nuevo ? row.nuevo_precio_venta : row.precio_venta,
+                computed.costo_unitario_final,
+                row.tipo_costo,
+                mainNormalRef
+              );
+
+              const pvpMainTrim = row.precio_venta.trim();
+              const pvpMainNum = pvpMainTrim !== "" ? Number(pvpMainTrim) : NaN;
+              const isMainPvpInvalid =
+                row.incluido &&
+                !row.crear_nuevo &&
+                row.producto_id !== null &&
+                row.actualizar_catalogo &&
+                (!Number.isFinite(pvpMainNum) || pvpMainNum <= 0);
+              const showMainAntes =
+                !row.crear_nuevo &&
+                row.producto_id !== null &&
+                row.precio_venta_original !== null &&
+                Number.isFinite(pvpMainNum) &&
+                pvpMainNum > 0 &&
+                Math.abs(pvpMainNum - row.precio_venta_original) > 0.005;
 
               const isDesgloseOpen = desgloseRowUid === row.uid;
 
@@ -1652,9 +2265,14 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
                   }`}
                   data-testid={`reception-row-${idx}`}
                 >
-                  {/* NIVEL 1: Identificación del comprobante + Vínculo al catálogo + Acciones */}
-                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-start">
-                    {/* Izquierda: Checkbox Incluir + Descripción completa + Badges */}
+                  {/* ========================================================== */}
+                  {/* FRANJA 1: Identificación y Vínculo (Header de la tarjeta)   */}
+                  {/* ========================================================== */}
+                  <div
+                    className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-start"
+                    data-testid={`row-franja-1-${idx}`}
+                  >
+                    {/* Izquierda: Checkbox Incluir + Descripción completa + Fila compacta de badges */}
                     <div className="lg:col-span-5 min-w-0 space-y-1.5">
                       <div className="flex items-center gap-2.5">
                         <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-stone-600 dark:text-stone-300 shrink-0 cursor-pointer select-none">
@@ -1689,6 +2307,24 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
                             🧠 Aprendido
                           </span>
                         )}
+                        {showCostDelta && (
+                          <span
+                            className={`text-[11px] font-bold tabular-nums px-2 py-0.5 rounded-md ${
+                              costDiffAbs > 0.005
+                                ? "bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/30"
+                                : costDiffAbs < -0.005
+                                ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30"
+                                : "bg-stone-200/75 dark:bg-stone-700/75 text-stone-600 dark:text-stone-300"
+                            }`}
+                            data-testid={`badge-variacion-costo-${idx}`}
+                          >
+                            {costDiffAbs > 0.005
+                              ? `▲ +${formatAr(Math.abs(deltaPct))}%`
+                              : costDiffAbs < -0.005
+                              ? `▼ -${formatAr(Math.abs(deltaPct))}%`
+                              : "= Sin cambio"}
+                          </span>
+                        )}
                         {row.es_desglose && (
                           <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-purple-500/15 text-purple-700 dark:text-purple-300">
                             ✂ Desglose
@@ -1702,7 +2338,7 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
                       </div>
                     </div>
 
-                    {/* Centro/Derecha: Combobox buscador en vivo (o alta inline) + botones + Nuevo / Desglosar / × */}
+                    {/* Derecha: CatalogProductCombobox amplio + acciones (+ Nuevo, + Presentación, ✂ Desglosar, ×) */}
                     <div className="lg:col-span-7 min-w-0 flex flex-wrap sm:flex-nowrap items-start gap-2">
                       <div className="flex-1 min-w-[220px]">
                         {!row.crear_nuevo ? (
@@ -1711,6 +2347,7 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
                             selectedProductId={row.producto_id}
                             onSelectProduct={(pid) => handleSelectProductIdForRow(row.uid, pid)}
                             rowIndex={idx}
+                            excludedProductIds={mainExcludedIds}
                           />
                         ) : (
                           <div
@@ -1761,9 +2398,9 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
                               </select>
                               <input
                                 type="number"
-                                min="1"
-                                step="50"
-                                className="form-input !h-9 !py-1 !px-2.5 text-xs w-full font-mono"
+                                min="0.01"
+                                step="any"
+                                className="form-input !h-9 !py-1 !px-2.5 text-xs w-full font-mono tabular-nums"
                                 placeholder="Precio Venta ($) *"
                                 value={row.nuevo_precio_venta}
                                 onChange={(e) =>
@@ -1772,11 +2409,18 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
                                 data-testid={`input-new-prod-precio-${idx}`}
                               />
                             </div>
+                            <div className="pt-0.5">
+                              {renderMarginBlock(
+                                mainMarginInfo,
+                                row.tipo_costo,
+                                `margin-pill-new-${idx}`
+                              )}
+                            </div>
                           </div>
                         )}
                       </div>
 
-                      <div className="flex items-center gap-1.5 shrink-0">
+                      <div className="flex items-center gap-1.5 flex-wrap sm:flex-nowrap shrink-0">
                         <button
                           type="button"
                           onClick={() => handleToggleCreateNew(row)}
@@ -1792,9 +2436,29 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
 
                         <button
                           type="button"
+                          onClick={() => handleAddPresentacion(row)}
+                          disabled={row.es_desglose}
+                          title={
+                            row.es_desglose
+                              ? "No disponible en sub-renglones creados con Desglosar"
+                              : "Agregar presentación adicional (ej. unidad suelta) usando el 100% del importe sin duplicar el gasto"
+                          }
+                          className="h-9 px-2.5 rounded-xl text-xs font-bold bg-[#C64F32]/15 dark:bg-[#E66F50]/20 text-[#C64F32] dark:text-[#FF9E87] border border-[#C64F32]/35 hover:bg-[#C64F32]/25 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer transition-colors"
+                          data-testid={`btn-add-presentacion-${idx}`}
+                        >
+                          + Presentación
+                        </button>
+
+                        <button
+                          type="button"
                           onClick={() => handleOpenDesglose(row)}
-                          title="Desglosar combo en 1 o varios productos reales"
-                          className="h-9 px-2.5 rounded-xl text-xs font-bold bg-purple-500/15 text-purple-800 dark:text-purple-300 border border-purple-500/35 hover:bg-purple-500/25 cursor-pointer"
+                          disabled={row.presentaciones.length > 0}
+                          title={
+                            row.presentaciones.length > 0
+                              ? "Quitá las presentaciones adicionales para desglosar este renglón"
+                              : "Desglosar combo en 1 o varios productos reales"
+                          }
+                          className="h-9 px-2.5 rounded-xl text-xs font-bold bg-purple-500/15 text-purple-800 dark:text-purple-300 border border-purple-500/35 hover:bg-purple-500/25 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer transition-colors"
                           data-testid={`btn-desglosar-${idx}`}
                         >
                           ✂ Desglosar
@@ -1816,10 +2480,15 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
                     </div>
                   </div>
 
-                  {/* NIVEL 2: Cantidades, Importe, Costo Unitario Final destacado, Tipo de costo y Sincronización */}
-                  <div className="grid grid-cols-2 sm:grid-cols-6 lg:grid-cols-12 gap-3 items-start pt-2.5 border-t border-[#E5D9CF]/70 dark:border-[#3A3F48]/70">
+                  {/* ========================================================== */}
+                  {/* FRANJA 2: Cálculo de Costo de Compra                       */}
+                  {/* ========================================================== */}
+                  <div
+                    className="flex flex-wrap items-start gap-3 pt-2.5 border-t border-[#E5D9CF]/70 dark:border-[#3A3F48]/70"
+                    data-testid={`row-franja-2-${idx}`}
+                  >
                     {/* Cant. */}
-                    <div className="sm:col-span-2 lg:col-span-2 min-w-[88px]">
+                    <div className="w-20 sm:w-24">
                       <label className="block text-[11px] font-semibold text-stone-500 dark:text-stone-400 mb-1">
                         Cant.
                       </label>
@@ -1827,7 +2496,7 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
                         type="number"
                         min="0.01"
                         step="any"
-                        className="form-input !h-9 !py-1 !px-2.5 text-xs sm:text-sm text-right font-mono w-full min-w-[88px]"
+                        className="form-input !h-9 !py-1 !px-2.5 text-xs sm:text-sm text-right font-mono tabular-nums w-full"
                         value={row.cantidad}
                         onChange={(e) => updateRow(row.uid, { cantidad: e.target.value })}
                         data-testid={`input-rec-cant-${idx}`}
@@ -1835,7 +2504,7 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
                     </div>
 
                     {/* Unid./Bulto (÷) */}
-                    <div className="sm:col-span-2 lg:col-span-2 min-w-[96px]">
+                    <div className="w-24 sm:w-28">
                       <label className="block text-[11px] font-semibold text-stone-500 dark:text-stone-400 mb-1">
                         Unid./Bulto (÷)
                       </label>
@@ -1843,25 +2512,30 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
                         type="number"
                         min="0.01"
                         step="any"
-                        className="form-input !h-9 !py-1 !px-2.5 text-xs sm:text-sm text-right font-mono w-full min-w-[96px]"
+                        className="form-input !h-9 !py-1 !px-2.5 text-xs sm:text-sm text-right font-mono tabular-nums w-full"
                         value={row.unidades_por_bulto}
                         onChange={(e) =>
                           updateRow(row.uid, { unidades_por_bulto: e.target.value })
                         }
                         data-testid={`input-rec-bulto-${idx}`}
                       />
+                      {totalUnidades !== null && (
+                        <div className="text-[10px] text-stone-500 dark:text-stone-400 font-mono tabular-nums text-right mt-0.5">
+                          = {formatAr(totalUnidades)} u.
+                        </div>
+                      )}
                     </div>
 
                     {/* Importe ($) */}
-                    <div className="col-span-2 sm:col-span-2 lg:col-span-2 min-w-[116px]">
+                    <div className="w-28 sm:w-32">
                       <label className="block text-[11px] font-semibold text-stone-500 dark:text-stone-400 mb-1">
                         Importe ($)
                       </label>
                       <input
                         type="number"
                         min="0"
-                        step="0.01"
-                        className="form-input !h-9 !py-1 !px-2.5 text-xs sm:text-sm text-right font-mono w-full min-w-[116px]"
+                        step="any"
+                        className="form-input !h-9 !py-1 !px-2.5 text-xs sm:text-sm text-right font-mono tabular-nums w-full"
                         placeholder="0.00"
                         value={row.importe_linea_raw}
                         onChange={(e) =>
@@ -1871,15 +2545,52 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
                       />
                     </div>
 
+                    {/* Tipo de costo + Costo Normal condicional */}
+                    <div className="min-w-[130px]">
+                      <label className="block text-[11px] font-semibold text-stone-500 dark:text-stone-400 mb-1">
+                        Tipo de costo
+                      </label>
+                      <div className="flex items-center gap-2">
+                        <select
+                          className="form-input !h-9 !py-1 !px-2.5 text-xs w-28"
+                          value={row.tipo_costo}
+                          onChange={(e) =>
+                            updateRow(row.uid, {
+                              tipo_costo: e.target.value as "normal" | "promo",
+                            })
+                          }
+                          data-testid={`select-rec-tipo-costo-${idx}`}
+                        >
+                          <option value="normal">Normal</option>
+                          <option value="promo">Promo</option>
+                        </select>
+
+                        {showNormalCostInput && (
+                          <input
+                            type="number"
+                            min="0"
+                            step="any"
+                            className="form-input !h-9 !py-1 !px-2.5 text-xs w-32 font-mono tabular-nums"
+                            placeholder="Costo Normal ($) *"
+                            value={row.costo_normal_override}
+                            onChange={(e) =>
+                              updateRow(row.uid, { costo_normal_override: e.target.value })
+                            }
+                            data-testid={`input-rec-costo-normal-${idx}`}
+                          />
+                        )}
+                      </div>
+                    </div>
+
                     {/* Bloque destacado: Costo Unit. Final */}
-                    <div className="col-span-2 sm:col-span-3 lg:col-span-3 min-w-0">
+                    <div className="flex-1 min-w-[200px]">
                       <div className="px-3 py-2 rounded-xl bg-[#F5EFE7]/80 dark:bg-[#17191D] border border-[#E5D9CF] dark:border-[#3A3F48]">
                         <div className="flex items-baseline justify-between gap-2">
                           <span className="text-[11px] font-semibold text-stone-500 dark:text-stone-400">
                             Costo Unit. Final
                           </span>
                           <span
-                            className="text-sm sm:text-base font-extrabold font-mono text-[#292522] dark:text-[#F4F0EA]"
+                            className="text-sm sm:text-base font-extrabold font-mono tabular-nums text-[#292522] dark:text-[#F4F0EA]"
                             data-testid={`cell-costo-final-${idx}`}
                           >
                             ${formatAr(computed.costo_unitario_final)}
@@ -1888,7 +2599,7 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
 
                         {showCostDelta && linkedProd ? (
                           <div
-                            className={`text-[11px] font-semibold font-mono mt-0.5 ${
+                            className={`text-[11px] font-semibold font-mono tabular-nums mt-0.5 ${
                               deltaPct > 0
                                 ? "text-rose-600 dark:text-rose-400"
                                 : deltaPct < 0
@@ -1910,82 +2621,499 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
                           Math.abs(
                             computed.importe_prorrateado - (Number(row.importe_linea_raw) || 0)
                           ) >= 0.01 && (
-                            <div className="text-[11px] text-sky-700 dark:text-sky-300 font-mono mt-0.5">
+                            <div className="text-[11px] text-sky-700 dark:text-sky-300 font-mono tabular-nums mt-0.5">
                               Prorrateado: ${formatAr(computed.importe_prorrateado)}
                             </div>
                           )}
                       </div>
                     </div>
+                  </div>
 
-                    {/* Tipo de costo + Checkboxes de sincronización */}
-                    <div className="col-span-2 sm:col-span-3 lg:col-span-3 min-w-0 space-y-2">
-                      <div>
-                        <label className="block text-[11px] font-semibold text-stone-500 dark:text-stone-400 mb-1">
-                          Tipo de costo
-                        </label>
-                        <div className="flex items-center gap-2">
-                          <select
-                            className="form-input !h-9 !py-1 !px-2.5 text-xs w-full"
-                            value={row.tipo_costo}
-                            onChange={(e) =>
-                              updateRow(row.uid, {
-                                tipo_costo: e.target.value as "normal" | "promo",
-                              })
-                            }
-                            data-testid={`select-rec-tipo-costo-${idx}`}
+                  {/* ========================================================== */}
+                  {/* FRANJA 3: Decisión Comercial (PVP Manual, Margen, Catálogo) */}
+                  {/* ========================================================== */}
+                  <div
+                    className="pt-2.5 border-t border-[#E5D9CF]/80 dark:border-[#3A3F48]/80 px-2.5 py-2 rounded-xl bg-[#FAF7F2]/80 dark:bg-[#191C22]/80 flex flex-col md:flex-row md:items-center justify-between gap-3"
+                    data-testid={`row-franja-3-${idx}`}
+                  >
+                    {!row.crear_nuevo && row.producto_id !== null ? (
+                      <>
+                        {/* Izquierda: Precio Venta ($) manual puro */}
+                        <div className="flex flex-wrap items-center gap-2">
+                          <label
+                            htmlFor={`input-rec-pvp-${idx}`}
+                            className="text-xs font-semibold text-stone-600 dark:text-stone-300 shrink-0"
                           >
-                            <option value="normal">Normal</option>
-                            <option value="promo">Promo</option>
-                          </select>
-
-                          {row.tipo_costo === "promo" && (
-                            <input
-                              type="number"
-                              min="0"
-                              step="0.01"
-                              className="form-input !h-9 !py-1 !px-2.5 text-xs w-full font-mono"
-                              placeholder={
-                                needsNormalCostInput
-                                  ? "Costo Normal ($) *"
-                                  : `Normal: $${formatAr(existingNormalCost || 0)}`
-                              }
-                              value={row.costo_normal_override}
-                              onChange={(e) =>
-                                updateRow(row.uid, { costo_normal_override: e.target.value })
-                              }
-                              data-testid={`input-rec-costo-normal-${idx}`}
-                            />
+                            Precio Venta ($):
+                          </label>
+                          <input
+                            id={`input-rec-pvp-${idx}`}
+                            type="number"
+                            min="0.01"
+                            step="any"
+                            disabled={!row.actualizar_catalogo}
+                            className={`form-input !h-9 !py-1 !px-2.5 text-xs sm:text-sm w-32 font-semibold font-mono tabular-nums text-right disabled:opacity-50 ${
+                              isMainPvpInvalid ? "!border-rose-500 ring-1 ring-rose-500/40" : ""
+                            }`}
+                            placeholder="PVP ($)"
+                            value={row.precio_venta}
+                            onChange={(e) =>
+                              updateRow(row.uid, { precio_venta: e.target.value })
+                            }
+                            data-testid={`input-rec-pvp-${idx}`}
+                          />
+                          {showMainAntes && row.precio_venta_original !== null && (
+                            <span
+                              className="text-[11px] text-stone-500 dark:text-stone-400 tabular-nums"
+                              data-testid={`pvp-antes-${idx}`}
+                            >
+                              Antes: ${formatAr(row.precio_venta_original)}
+                            </span>
+                          )}
+                          {isMainPvpInvalid && (
+                            <span
+                              className="text-[11px] font-semibold text-rose-600 dark:text-rose-400"
+                              data-testid={`pvp-error-${idx}`}
+                            >
+                              ⚠️ Ingresá un PVP mayor a $0
+                            </span>
                           )}
                         </div>
-                      </div>
 
-                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-                        <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer select-none">
-                          <input
-                            type="checkbox"
-                            checked={row.crear_nuevo ? true : row.actualizar_catalogo}
-                            disabled={row.crear_nuevo || row.producto_id === null}
-                            onChange={(e) =>
-                              updateRow(row.uid, { actualizar_catalogo: e.target.checked })
-                            }
-                            data-testid={`chk-rec-update-cat-${idx}`}
-                          />
-                          <span>Actualizar catálogo</span>
-                        </label>
-                        <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer select-none">
-                          <input
-                            type="checkbox"
-                            checked={row.activar_como_actual}
-                            onChange={(e) =>
-                              updateRow(row.uid, { activar_como_actual: e.target.checked })
-                            }
-                            data-testid={`chk-rec-activar-${idx}`}
-                          />
-                          <span>Activar preventista</span>
-                        </label>
+                        {/* Centro: Margen proyectado */}
+                        <div className="flex items-center gap-2">
+                          <span className="text-[11px] font-semibold text-stone-500 dark:text-stone-400">
+                            Margen proyectado:
+                          </span>
+                          {renderMarginBlock(
+                            mainMarginInfo,
+                            row.tipo_costo,
+                            `margin-pill-rec-${idx}`
+                          )}
+                        </div>
+                      </>
+                    ) : row.crear_nuevo ? (
+                      <div className="flex items-center gap-2">
+                        <span className="text-[11px] font-semibold text-stone-500 dark:text-stone-400">
+                          Margen proyectado (nuevo):
+                        </span>
+                        {renderMarginBlock(
+                          mainMarginInfo,
+                          row.tipo_costo,
+                          `margin-pill-rec-${idx}`
+                        )}
                       </div>
+                    ) : (
+                      <div className="text-[11px] text-stone-500 dark:text-stone-400">
+                        Vinculá un producto para editar su Precio de Venta y sincronizar costos.
+                      </div>
+                    )}
+
+                    {/* Derecha: Checkboxes de sincronización con Catálogo */}
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 shrink-0">
+                      <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={row.crear_nuevo ? true : row.actualizar_catalogo}
+                          disabled={row.crear_nuevo || row.producto_id === null}
+                          onChange={(e) =>
+                            updateRow(row.uid, { actualizar_catalogo: e.target.checked })
+                          }
+                          data-testid={`chk-rec-update-cat-${idx}`}
+                        />
+                        <span>Actualizar catálogo</span>
+                      </label>
+                      <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={row.activar_como_actual}
+                          onChange={(e) =>
+                            updateRow(row.uid, { activar_como_actual: e.target.checked })
+                          }
+                          data-testid={`chk-rec-activar-${idx}`}
+                        />
+                        <span>Activar preventista</span>
+                      </label>
                     </div>
                   </div>
+
+                  {/* ========================================================== */}
+                  {/* SUB-BLOQUE DE PRESENTACIONES ADICIONALES (+ Presentación)   */}
+                  {/* ========================================================== */}
+                  {row.presentaciones.length > 0 && (
+                    <div
+                      className="ml-1 sm:ml-3 pl-3 sm:pl-4 border-l-2 border-[#C64F32]/65 dark:border-[#E66F50]/65 space-y-2.5 pt-1"
+                      data-testid={`presentaciones-block-${idx}`}
+                    >
+                      <div className="text-[11px] font-semibold text-stone-600 dark:text-stone-300">
+                        📦 Presentación adicional · usa el 100% del importe ($
+                        {formatAr(computed.importe_prorrateado)}) sin sumar al total
+                      </div>
+
+                      {row.presentaciones.map((pres, pIdx) => {
+                        const bultoPresNum = Number(pres.unidades_por_bulto);
+                        const divPres =
+                          Number.isFinite(cantNum) &&
+                          cantNum > 0 &&
+                          Number.isFinite(bultoPresNum) &&
+                          bultoPresNum > 0
+                            ? Number((cantNum * bultoPresNum).toFixed(4))
+                            : null;
+                        const costoPres =
+                          divPres !== null && computed.importe_prorrateado > 0
+                            ? Number((computed.importe_prorrateado / divPres).toFixed(2))
+                            : 0;
+
+                        const linkedPresProd =
+                          pres.producto_id !== null
+                            ? productosPorId.get(pres.producto_id)
+                            : undefined;
+                        const exNormalPres = getExistingNormalCostForProduct(pres.producto_id);
+                        const needsNormalPres =
+                          pres.tipo_costo === "promo" &&
+                          (pres.crear_nuevo ||
+                            exNormalPres === null ||
+                            exNormalPres <= costoPres);
+                        const showNormalPresInput =
+                          pres.tipo_costo === "promo" &&
+                          (needsNormalPres || pres.costo_normal_override.trim() !== "");
+
+                        const presNormalRef = resolveNormalCostRef(
+                          pres.producto_id,
+                          pres.costo_normal_override
+                        );
+                        const presMarginInfo = computeLiveMargin(
+                          pres.crear_nuevo ? pres.nuevo_precio_venta : pres.precio_venta,
+                          costoPres,
+                          pres.tipo_costo,
+                          presNormalRef
+                        );
+
+                        const pvpPresTrim = pres.precio_venta.trim();
+                        const pvpPresNum = pvpPresTrim !== "" ? Number(pvpPresTrim) : NaN;
+                        const isPresPvpInvalid =
+                          row.incluido &&
+                          !pres.crear_nuevo &&
+                          pres.producto_id !== null &&
+                          pres.actualizar_catalogo &&
+                          (!Number.isFinite(pvpPresNum) || pvpPresNum <= 0);
+                        const showPresAntes =
+                          !pres.crear_nuevo &&
+                          pres.producto_id !== null &&
+                          pres.precio_venta_original !== null &&
+                          Number.isFinite(pvpPresNum) &&
+                          pvpPresNum > 0 &&
+                          Math.abs(pvpPresNum - pres.precio_venta_original) > 0.005;
+
+                        const presExcludedIds: number[] = [];
+                        if (row.producto_id !== null) presExcludedIds.push(row.producto_id);
+                        row.presentaciones.forEach((other, oIdx) => {
+                          if (oIdx !== pIdx && other.producto_id !== null) {
+                            presExcludedIds.push(other.producto_id);
+                          }
+                        });
+
+                        const showPresCostDelta =
+                          row.incluido &&
+                          linkedPresProd &&
+                          Number(linkedPresProd.costo || 0) > 0 &&
+                          costoPres > 0;
+
+                        return (
+                          <div
+                            key={pres.uid}
+                            className="p-3 rounded-xl border border-[#E5D9CF] dark:border-[#3A3F48] bg-white/90 dark:bg-[#25282E]/90 space-y-2.5"
+                            data-testid={`presentacion-row-${idx}-${pIdx}`}
+                          >
+                            {/* Fila A: Combobox (o + Nuevo inline) + botones + Nuevo y × */}
+                            <div className="flex flex-wrap sm:flex-nowrap items-start gap-2">
+                              <div className="flex-1 min-w-[210px]">
+                                {!pres.crear_nuevo ? (
+                                  <CatalogProductCombobox
+                                    productos={productosOrdenados}
+                                    selectedProductId={pres.producto_id}
+                                    onSelectProduct={(pid) =>
+                                      handleSelectProductForPres(row.uid, pres.uid, pid)
+                                    }
+                                    rowIndex={`${idx}-pres-${pIdx}`}
+                                    excludedProductIds={presExcludedIds}
+                                  />
+                                ) : (
+                                  <div
+                                    className="p-2.5 rounded-xl border border-emerald-500/45 bg-emerald-500/10 space-y-2"
+                                    data-testid={`inline-new-prod-box-${idx}-pres-${pIdx}`}
+                                  >
+                                    <div className="text-xs font-bold text-emerald-800 dark:text-emerald-300">
+                                      ✨ Nueva presentación en catálogo
+                                    </div>
+                                    <input
+                                      type="text"
+                                      className="form-input !h-8 !py-1 !px-2.5 text-xs w-full"
+                                      placeholder="Nombre de la presentación *"
+                                      value={pres.nuevo_nombre}
+                                      onChange={(e) =>
+                                        updatePresentacion(row.uid, pres.uid, {
+                                          nuevo_nombre: e.target.value,
+                                        })
+                                      }
+                                      data-testid={`input-new-prod-nombre-${idx}-pres-${pIdx}`}
+                                    />
+                                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                      <select
+                                        className="form-input !h-8 !py-1 !px-2 text-xs"
+                                        value={pres.nuevo_categoria}
+                                        onChange={(e) =>
+                                          updatePresentacion(row.uid, pres.uid, {
+                                            nuevo_categoria: e.target.value,
+                                          })
+                                        }
+                                        data-testid={`select-new-prod-cat-${idx}-pres-${pIdx}`}
+                                      >
+                                        {CATEGORIAS_CANONICAS.map((cat) => (
+                                          <option key={cat} value={cat}>
+                                            {cat}
+                                          </option>
+                                        ))}
+                                      </select>
+                                      <select
+                                        className="form-input !h-8 !py-1 !px-2 text-xs"
+                                        value={pres.nuevo_unidad}
+                                        onChange={(e) =>
+                                          updatePresentacion(row.uid, pres.uid, {
+                                            nuevo_unidad: e.target.value,
+                                          })
+                                        }
+                                        data-testid={`select-new-prod-unidad-${idx}-pres-${pIdx}`}
+                                      >
+                                        {UNIDADES_VENTA.map((u) => (
+                                          <option key={u} value={u}>
+                                            {u}
+                                          </option>
+                                        ))}
+                                      </select>
+                                      <input
+                                        type="number"
+                                        min="0.01"
+                                        step="any"
+                                        className="form-input !h-8 !py-1 !px-2.5 text-xs w-full font-mono tabular-nums"
+                                        placeholder="Precio Venta ($) *"
+                                        value={pres.nuevo_precio_venta}
+                                        onChange={(e) =>
+                                          updatePresentacion(row.uid, pres.uid, {
+                                            nuevo_precio_venta: e.target.value,
+                                          })
+                                        }
+                                        data-testid={`input-new-prod-precio-${idx}-pres-${pIdx}`}
+                                      />
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleCreateNewPres(row, pres)}
+                                  className={`h-8 px-2.5 rounded-lg text-xs font-bold cursor-pointer border transition-colors ${
+                                    pres.crear_nuevo
+                                      ? "bg-stone-200 dark:bg-stone-700 text-stone-700 dark:text-stone-200 border-stone-300 dark:border-stone-600"
+                                      : "bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 border-emerald-500/35 hover:bg-emerald-500/25"
+                                  }`}
+                                  data-testid={`btn-inline-new-prod-${idx}-pres-${pIdx}`}
+                                >
+                                  {pres.crear_nuevo ? "✕ Cancelar" : "+ Nuevo"}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleRemovePresentacion(row.uid, pres.uid)}
+                                  title="Quitar presentación"
+                                  aria-label="Quitar presentación"
+                                  className="h-8 w-8 rounded-lg text-sm font-bold bg-rose-500/15 text-rose-600 dark:text-rose-400 hover:bg-rose-500/25 flex items-center justify-center cursor-pointer"
+                                  data-testid={`btn-remove-pres-${idx}-${pIdx}`}
+                                >
+                                  ×
+                                </button>
+                              </div>
+                            </div>
+
+                            {/* Fila B: Unid./Bulto | Costo Unit. Final | Tipo | Precio Venta ($) | Margen | Checkboxes */}
+                            <div className="flex flex-wrap items-start justify-between gap-3 pt-2 border-t border-[#E5D9CF]/60 dark:border-[#3A3F48]/60">
+                              <div className="flex flex-wrap items-start gap-2.5">
+                                {/* Unid./Bulto (÷) */}
+                                <div className="w-24">
+                                  <label className="block text-[10px] font-semibold text-stone-500 dark:text-stone-400 mb-0.5">
+                                    Unid./Bulto (÷)
+                                  </label>
+                                  <input
+                                    type="number"
+                                    min="0.01"
+                                    step="any"
+                                    className="form-input !h-8 !py-1 !px-2 text-xs text-right font-mono tabular-nums w-full"
+                                    value={pres.unidades_por_bulto}
+                                    onChange={(e) =>
+                                      updatePresentacion(row.uid, pres.uid, {
+                                        unidades_por_bulto: e.target.value,
+                                      })
+                                    }
+                                    data-testid={`input-pres-bulto-${idx}-${pIdx}`}
+                                  />
+                                  {divPres !== null && (
+                                    <div className="text-[10px] text-stone-500 dark:text-stone-400 font-mono tabular-nums text-right mt-0.5">
+                                      = {formatAr(divPres)} u.
+                                    </div>
+                                  )}
+                                </div>
+
+                                {/* Costo Unit. Final */}
+                                <div className="px-2.5 py-1.5 rounded-lg bg-[#F5EFE7]/80 dark:bg-[#17191D] border border-[#E5D9CF] dark:border-[#3A3F48] min-w-[135px]">
+                                  <div className="text-[10px] font-semibold text-stone-500 dark:text-stone-400">
+                                    Costo Unit. Final
+                                  </div>
+                                  <div
+                                    className="text-sm font-extrabold font-mono tabular-nums text-[#292522] dark:text-[#F4F0EA]"
+                                    data-testid={`cell-pres-costo-final-${idx}-${pIdx}`}
+                                  >
+                                    ${formatAr(costoPres)}
+                                  </div>
+                                  {showPresCostDelta && linkedPresProd && (
+                                    <div className="text-[10px] font-mono tabular-nums text-stone-500 dark:text-stone-400">
+                                      ${formatAr(linkedPresProd.costo)} → ${formatAr(costoPres)}
+                                    </div>
+                                  )}
+                                </div>
+
+                                {/* Tipo */}
+                                <div>
+                                  <label className="block text-[10px] font-semibold text-stone-500 dark:text-stone-400 mb-0.5">
+                                    Tipo
+                                  </label>
+                                  <div className="flex items-center gap-1.5">
+                                    <select
+                                      className="form-input !h-8 !py-1 !px-2 text-xs w-24"
+                                      value={pres.tipo_costo}
+                                      onChange={(e) =>
+                                        updatePresentacion(row.uid, pres.uid, {
+                                          tipo_costo: e.target.value as "normal" | "promo",
+                                        })
+                                      }
+                                      data-testid={`select-pres-tipo-costo-${idx}-${pIdx}`}
+                                    >
+                                      <option value="normal">Normal</option>
+                                      <option value="promo">Promo</option>
+                                    </select>
+                                    {showNormalPresInput && (
+                                      <input
+                                        type="number"
+                                        min="0"
+                                        step="any"
+                                        className="form-input !h-8 !py-1 !px-2 text-xs w-28 font-mono tabular-nums"
+                                        placeholder="Costo Normal *"
+                                        value={pres.costo_normal_override}
+                                        onChange={(e) =>
+                                          updatePresentacion(row.uid, pres.uid, {
+                                            costo_normal_override: e.target.value,
+                                          })
+                                        }
+                                        data-testid={`input-pres-costo-normal-${idx}-${pIdx}`}
+                                      />
+                                    )}
+                                  </div>
+                                </div>
+
+                                {/* Precio Venta ($) manual */}
+                                {!pres.crear_nuevo && pres.producto_id !== null && (
+                                  <div>
+                                    <label className="block text-[10px] font-semibold text-stone-500 dark:text-stone-400 mb-0.5">
+                                      Precio Venta ($)
+                                    </label>
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <input
+                                        type="number"
+                                        min="0.01"
+                                        step="any"
+                                        disabled={!pres.actualizar_catalogo}
+                                        className={`form-input !h-8 !py-1 !px-2 text-xs w-28 font-semibold font-mono tabular-nums text-right disabled:opacity-50 ${
+                                          isPresPvpInvalid
+                                            ? "!border-rose-500 ring-1 ring-rose-500/40"
+                                            : ""
+                                        }`}
+                                        placeholder="PVP ($)"
+                                        value={pres.precio_venta}
+                                        onChange={(e) =>
+                                          updatePresentacion(row.uid, pres.uid, {
+                                            precio_venta: e.target.value,
+                                          })
+                                        }
+                                        data-testid={`input-pres-pvp-${idx}-${pIdx}`}
+                                      />
+                                      {showPresAntes && pres.precio_venta_original !== null && (
+                                        <span
+                                          className="text-[10px] text-stone-500 dark:text-stone-400 tabular-nums"
+                                          data-testid={`pvp-pres-antes-${idx}-${pIdx}`}
+                                        >
+                                          Antes: ${formatAr(pres.precio_venta_original)}
+                                        </span>
+                                      )}
+                                    </div>
+                                    {isPresPvpInvalid && (
+                                      <div
+                                        className="text-[10px] font-semibold text-rose-600 dark:text-rose-400 mt-0.5"
+                                        data-testid={`pvp-pres-error-${idx}-${pIdx}`}
+                                      >
+                                        ⚠️ PVP requerido (&gt; $0)
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
+
+                                {/* Pill de Margen + Ganancia */}
+                                {(pres.producto_id !== null || pres.crear_nuevo) && (
+                                  <div className="pt-3.5">
+                                    {renderMarginBlock(
+                                      presMarginInfo,
+                                      pres.tipo_costo,
+                                      `margin-pill-pres-${idx}-${pIdx}`
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+
+                              {/* Checkboxes */}
+                              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1 sm:pt-3.5 shrink-0">
+                                <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer select-none">
+                                  <input
+                                    type="checkbox"
+                                    checked={pres.crear_nuevo ? true : pres.actualizar_catalogo}
+                                    disabled={pres.crear_nuevo || pres.producto_id === null}
+                                    onChange={(e) =>
+                                      updatePresentacion(row.uid, pres.uid, {
+                                        actualizar_catalogo: e.target.checked,
+                                      })
+                                    }
+                                    data-testid={`chk-pres-update-cat-${idx}-${pIdx}`}
+                                  />
+                                  <span>Actualizar catálogo</span>
+                                </label>
+                                <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer select-none">
+                                  <input
+                                    type="checkbox"
+                                    checked={pres.activar_preventista}
+                                    onChange={(e) =>
+                                      updatePresentacion(row.uid, pres.uid, {
+                                        activar_preventista: e.target.checked,
+                                      })
+                                    }
+                                    data-testid={`chk-pres-activar-${idx}-${pIdx}`}
+                                  />
+                                  <span>Activar preventista</span>
+                                </label>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
 
                   {/* Panel inline de Desglose de Combo */}
                   {isDesgloseOpen && (
@@ -2149,19 +3277,43 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
             })}
           </div>
 
-          {/* Pie con botón Confirmar y Guardar */}
-          <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-[#E5D9CF] dark:border-[#3A3F48]">
-            <div className="text-xs text-stone-500 dark:text-stone-400">
-              Ítems activos: <strong>{liveProration.activosCount}</strong> · Total Final:{" "}
-              <strong className="text-sm text-[#292522] dark:text-[#F4F0EA]">
-                ${formatAr(liveProration.totalFinalEfectivo)}
-              </strong>
+          {/* Barra de Resumen Inferior Fija (sticky bottom-0) */}
+          <div
+            className="sticky bottom-0 z-30 -mx-4 -mb-4 px-4 py-3 rounded-b-2xl bg-white/95 dark:bg-[#25282E]/95 backdrop-blur-sm border-t border-[#E5D9CF] dark:border-[#3A3F48] shadow-[0_-4px_16px_rgba(0,0,0,0.06)] flex flex-wrap items-center justify-between gap-3"
+            data-testid="reception-sticky-summary-bar"
+          >
+            <div className="text-xs text-stone-600 dark:text-stone-300 flex flex-wrap items-center gap-x-2.5 gap-y-1 tabular-nums">
+              <span>
+                Ítems activos: <strong>{liveProration.activosCount}</strong>
+              </span>
+              {stickySummary.presentacionesCount > 0 && (
+                <>
+                  <span>·</span>
+                  <span>
+                    Presentaciones: <strong>{stickySummary.presentacionesCount}</strong>
+                  </span>
+                </>
+              )}
+              <span>·</span>
+              <span>
+                Total Final:{" "}
+                <strong className="text-sm text-[#292522] dark:text-[#F4F0EA]">
+                  ${formatAr(liveProration.totalFinalEfectivo)}
+                </strong>
+              </span>
+              <span>·</span>
+              <span>
+                A actualizar: <strong>{stickySummary.costosCount}</strong>{" "}
+                {stickySummary.costosCount === 1 ? "costo" : "costos"} ·{" "}
+                <strong>{stickySummary.pvpsCount}</strong>{" "}
+                {stickySummary.pvpsCount === 1 ? "precio de venta" : "precios de venta"}
+              </span>
             </div>
             <button
               type="button"
               onClick={handleSaveReception}
-              disabled={isSaving}
-              className="px-5 py-2.5 rounded-xl text-sm font-bold bg-[#C64F32] dark:bg-[#E66F50] text-white hover:opacity-90 disabled:opacity-50 cursor-pointer shadow-sm transition-opacity"
+              disabled={isSaving || stickySummary.hasInvalidPvp}
+              className="px-5 py-2.5 rounded-xl text-sm font-bold bg-[#C64F32] dark:bg-[#E66F50] text-white hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer shadow-sm transition-opacity"
               data-testid="btn-save-reception"
             >
               {isSaving ? "Guardando..." : "✅ Confirmar y Guardar Recepción"}
@@ -2330,33 +3482,49 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
                                     </tr>
                                   </thead>
                                   <tbody>
-                                    {expandedDetail.items.map((it) => (
-                                      <tr
-                                        key={it.id}
-                                        className="border-b border-stone-200/60 dark:border-stone-800/60"
-                                      >
-                                        <td className="py-1">
-                                          {it.codigo_proveedor ? `[${it.codigo_proveedor}] ` : ""}
-                                          {it.descripcion_comprobante}
-                                        </td>
-                                        <td className="py-1 font-semibold">
-                                          {it.producto_nombre || "—"}
-                                        </td>
-                                        <td className="py-1 text-right font-mono">
-                                          {it.cantidad} × {it.unidades_por_bulto}
-                                        </td>
-                                        <td className="py-1 text-right font-mono">
-                                          ${formatAr(it.importe_prorrateado)}
-                                        </td>
-                                        <td className="py-1 text-right font-mono font-bold">
-                                          ${formatAr(it.costo_unitario_final)}
-                                        </td>
-                                        <td className="py-1 text-center uppercase">{it.tipo_costo}</td>
-                                        <td className="py-1 text-center">
-                                          {it.actualizo_catalogo ? "✅ Sí" : "—"}
-                                        </td>
-                                      </tr>
-                                    ))}
+                                    {expandedDetail.items.map((it) => {
+                                      const isPresentacion =
+                                        Number(it.es_desglose) === 2 &&
+                                        Number(it.importe_prorrateado || 0) === 0;
+                                      return (
+                                        <tr
+                                          key={it.id}
+                                          className="border-b border-stone-200/60 dark:border-stone-800/60"
+                                        >
+                                          <td className="py-1">
+                                            {it.codigo_proveedor ? `[${it.codigo_proveedor}] ` : ""}
+                                            {it.descripcion_comprobante}
+                                            {isPresentacion && (
+                                              <span className="ml-1.5 px-1.5 py-0.5 rounded text-[10px] font-bold bg-[#C64F32]/15 text-[#C64F32] dark:text-[#FF9E87]">
+                                                Presentación
+                                              </span>
+                                            )}
+                                          </td>
+                                          <td className="py-1 font-semibold">
+                                            {it.producto_nombre || "—"}
+                                          </td>
+                                          <td className="py-1 text-right font-mono tabular-nums">
+                                            {it.cantidad} × {it.unidades_por_bulto}
+                                          </td>
+                                          <td className="py-1 text-right font-mono tabular-nums">
+                                            {isPresentacion ? (
+                                              <span className="text-stone-500 dark:text-stone-400 font-sans">
+                                                — (incluido en ítem)
+                                              </span>
+                                            ) : (
+                                              `$${formatAr(it.importe_prorrateado)}`
+                                            )}
+                                          </td>
+                                          <td className="py-1 text-right font-mono tabular-nums font-bold">
+                                            ${formatAr(it.costo_unitario_final)}
+                                          </td>
+                                          <td className="py-1 text-center uppercase">{it.tipo_costo}</td>
+                                          <td className="py-1 text-center">
+                                            {it.actualizo_catalogo ? "✅ Sí" : "—"}
+                                          </td>
+                                        </tr>
+                                      );
+                                    })}
                                   </tbody>
                                 </table>
                               </div>

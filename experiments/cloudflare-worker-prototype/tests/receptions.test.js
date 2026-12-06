@@ -562,4 +562,207 @@ test("Worker Paridad Mig 018: Aliases, extracción mockeada, prorrateo exacto, d
   assert.equal(extDp2.data.alias_encontrado, true);
   assert.equal(extDp2.data.alias_criterio, "cuit");
   assert.equal(extDp2.data.preventista_sugerido, "Secco");
+
+  // 12. Paridad V4: PVP manual + regla estricta fecha_precio_actualizado, presentaciones múltiples
+  //     sin duplicar gasto (Condar Café Bonafide #121 y #122), memoria presentaciones_sugeridas
+  //     resiliente a IDs eliminados y validación atómica previa sin escrituras parciales.
+  const fechaPrevia122 = "2026-10-01T12:00:00Z";
+  await dbClient.execute({
+    sql: `INSERT INTO productos (
+            id, nombre, categoria, proveedor, unidad,
+            costo, costo_normal, costo_promo, precio_dia, precio_noche,
+            activo, fecha_costo_actualizado, fecha_precio_actualizado
+          )
+          VALUES
+            (121, 'Caja X 18 Saquitos Bonafide Sensaciones', 'Bebidas e Infusiones', 'General', 'Unidad',
+             3500, 3500, NULL, 5000, 5000, 1, '2026-09-15T10:00:00Z', NULL),
+            (122, 'Saquito Café Bonafide Unidad', 'Bebidas e Infusiones', 'General', 'Unidad',
+             200, 200, NULL, 300, 300, 1, '2026-09-15T10:00:00Z', ?);`,
+    args: [fechaPrevia122],
+  });
+
+  const saveBonafide = await dispatch("POST", "/api/receptions", {
+    fecha_recepcion: "2026-12-06",
+    preventista: "Condar",
+    emisor_razon_social: "CONDAR DISTRIBUCIONES S.A.",
+    emisor_cuit: "30-71122334-5",
+    tipo_comprobante: "FACTURA B",
+    numero_comprobante: "0003-00088100",
+    condicion_pago: "Efectivo",
+    total_final: 3900,
+    recordar_alias: true,
+    items: [
+      {
+        incluido: true,
+        codigo_proveedor: "4001",
+        descripcion_comprobante: "CAFE EN SAQUITOS BONAFIDE SENSACIONES 18 UNID",
+        producto_id: 121,
+        cantidad: 1,
+        unidades_por_bulto: 1,
+        importe_linea_raw: 3900,
+        tipo_costo: "normal",
+        precio_venta: 5200,
+        actualizar_catalogo: true,
+        activar_preventista: true,
+        presentaciones: [
+          {
+            producto_id: 122,
+            unidades_por_bulto: 18,
+            costo_unitario_final: 216.67,
+            tipo_costo: "normal",
+            precio_venta: 300,
+            actualizar_catalogo: true,
+            activar_preventista: true,
+          },
+        ],
+      },
+    ],
+  });
+  assert.equal(saveBonafide.status, 201);
+  assert.equal(saveBonafide.data.productos_actualizados, 2);
+  assert.equal(saveBonafide.data.costos_actualizados, 2);
+  assert.equal(saveBonafide.data.precios_venta_actualizados, 1);
+  assert.equal(saveBonafide.data.items_guardados, 2);
+  assert.equal(saveBonafide.data.recepcion.total_final, 3900);
+
+  const recBonafideId = saveBonafide.data.recepcion.id;
+  const sumItemsRs = await dbClient.execute({
+    sql: `SELECT ROUND(SUM(importe_prorrateado), 2) as sum_prorr,
+                 ROUND(SUM(importe_linea_raw), 2) as sum_raw
+          FROM compras_recepciones_items
+          WHERE recepcion_id = ?;`,
+    args: [recBonafideId],
+  });
+  assert.equal(Number(sumItemsRs.rows[0].sum_prorr), 3900);
+  assert.equal(Number(sumItemsRs.rows[0].sum_raw), 3900);
+
+  const itemsBonafide = saveBonafide.data.recepcion.items;
+  assert.equal(itemsBonafide.length, 2);
+  assert.equal(itemsBonafide[0].producto_id, 121);
+  assert.equal(itemsBonafide[0].es_desglose, false);
+  assert.equal(itemsBonafide[0].costo_unitario_final, 3900);
+  assert.equal(itemsBonafide[1].producto_id, 122);
+  assert.equal(itemsBonafide[1].es_desglose, 2);
+  assert.equal(itemsBonafide[1].importe_linea_raw, 0);
+  assert.equal(itemsBonafide[1].importe_prorrateado, 0);
+  assert.equal(itemsBonafide[1].costo_unitario_final, 216.67);
+
+  const p121Rs = await dbClient.execute({
+    sql: "SELECT costo, precio_dia, proveedor, fecha_precio_actualizado FROM productos WHERE id = 121;",
+  });
+  assert.equal(Number(p121Rs.rows[0].costo), 3900);
+  assert.equal(Number(p121Rs.rows[0].precio_dia), 5200);
+  assert.equal(p121Rs.rows[0].proveedor, "Condar");
+  assert.ok(p121Rs.rows[0].fecha_precio_actualizado);
+
+  const p122Rs = await dbClient.execute({
+    sql: "SELECT costo, precio_dia, proveedor, fecha_precio_actualizado FROM productos WHERE id = 122;",
+  });
+  assert.equal(Number(p122Rs.rows[0].costo), 216.67);
+  assert.equal(Number(p122Rs.rows[0].precio_dia), 300);
+  assert.equal(p122Rs.rows[0].proveedor, "Condar");
+  assert.equal(p122Rs.rows[0].fecha_precio_actualizado, fechaPrevia122);
+
+  // Segunda extracción con código 4001 hidrata presentaciones_sugeridas e ignora IDs inexistentes
+  await dbClient.execute({
+    sql: `UPDATE producto_proveedor_codigos
+          SET desglose_json = '{"tipo":"presentaciones","items":[{"producto_id":888888,"unidades_por_bulto":6,"tipo_costo":"normal"},{"producto_id":122,"unidades_por_bulto":18,"tipo_costo":"normal"}]}'
+          WHERE codigo_proveedor = '4001';`,
+  });
+
+  const mockCondar = {
+    emisor_razon_social: "CONDAR DISTRIBUCIONES S.A.",
+    emisor_cuit: "30-71122334-5",
+    tipo_comprobante: "FACTURA B",
+    numero_comprobante: "0003-00088101",
+    condicion_pago: "CONTADO",
+    subtotal_items: 3900,
+    impuestos_percepciones: 0,
+    total_final: 3900,
+    items: [
+      {
+        codigo_proveedor: "4001",
+        descripcion: "CAFE EN SAQUITOS BONAFIDE SENSACIONES 18 UNID",
+        cantidad: 1,
+        importe_linea: 3900,
+        es_informativo_cero: false,
+      },
+    ],
+  };
+
+  const extCondar = await dispatch(
+    "POST",
+    "/api/receptions/extract",
+    { files: [{ mime_type: "application/pdf", data_base64: SAMPLE_B64 }] },
+    { envExtra: { GEMINI_API_KEY: "test-key", GEMINI_FETCH: makeGeminiMockFetch(mockCondar) } }
+  );
+  assert.equal(extCondar.status, 200);
+  const itemExtCondar = extCondar.data.items[0];
+  assert.equal(itemExtCondar.producto_id, 121);
+  assert.equal(itemExtCondar.presentaciones_sugeridas.length, 1);
+  assert.equal(itemExtCondar.presentaciones_sugeridas[0].producto_id, 122);
+  assert.equal(itemExtCondar.presentaciones_sugeridas[0].unidades_por_bulto, 18);
+  assert.equal(itemExtCondar.presentaciones_sugeridas[0].costo_unitario_final, 216.67);
+
+  // Validaciones previas atómicas: producto_id duplicado y PVP <= 0
+  const recsBeforeErrRs = await dbClient.execute("SELECT COUNT(*) as c FROM compras_recepciones;");
+  const recsBeforeErr = Number(recsBeforeErrRs.rows[0].c);
+
+  const dupPresRes = await dispatch("POST", "/api/receptions", {
+    fecha_recepcion: "2026-12-06",
+    preventista: "Condar",
+    total_final: 4500,
+    items: [
+      {
+        descripcion_comprobante: "CAFE BONAFIDE",
+        producto_id: 121,
+        cantidad: 1,
+        unidades_por_bulto: 1,
+        importe_linea_raw: 4500,
+        precio_venta: 5600,
+        actualizar_catalogo: true,
+        presentaciones: [
+          {
+            producto_id: 121,
+            unidades_por_bulto: 18,
+            precio_venta: 350,
+            actualizar_catalogo: true,
+          },
+        ],
+      },
+    ],
+  });
+  assert.equal(dupPresRes.status, 400);
+
+  const zeroPvpRes = await dispatch("POST", "/api/receptions", {
+    fecha_recepcion: "2026-12-06",
+    preventista: "Condar",
+    total_final: 4500,
+    items: [
+      {
+        descripcion_comprobante: "CAFE BONAFIDE",
+        producto_id: 121,
+        cantidad: 1,
+        unidades_por_bulto: 1,
+        importe_linea_raw: 4500,
+        precio_venta: 5600,
+        actualizar_catalogo: true,
+        presentaciones: [
+          {
+            producto_id: 122,
+            unidades_por_bulto: 18,
+            precio_venta: 0,
+            actualizar_catalogo: true,
+          },
+        ],
+      },
+    ],
+  });
+  assert.equal(zeroPvpRes.status, 400);
+
+  const recsAfterErrRs = await dbClient.execute("SELECT COUNT(*) as c FROM compras_recepciones;");
+  assert.equal(Number(recsAfterErrRs.rows[0].c), recsBeforeErr);
+  const p121AfterErrRs = await dbClient.execute("SELECT costo, precio_dia FROM productos WHERE id = 121;");
+  assert.equal(Number(p121AfterErrRs.rows[0].costo), 3900);
+  assert.equal(Number(p121AfterErrRs.rows[0].precio_dia), 5200);
 });

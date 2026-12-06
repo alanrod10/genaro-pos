@@ -264,8 +264,10 @@ def cargar_catalogo_turso_filas(
     p_uni = str(fila[4]).strip() if fila[4] is not None else "Unidad"
     raw_costo = float(fila[5]) if fila[5] is not None else 0.0
     p_costo = int(raw_costo) if raw_costo.is_integer() else round(raw_costo, 2)
-    p_dia = int(fila[6]) if fila[6] is not None else 0
-    p_noche = int(fila[7]) if fila[7] is not None else 0
+    raw_pd = round(float(fila[6]), 2) if fila[6] is not None else 0.0
+    p_dia: Any = int(raw_pd) if raw_pd.is_integer() else raw_pd
+    raw_pn = round(float(fila[7]), 2) if fila[7] is not None else 0.0
+    p_noche: Any = int(raw_pn) if raw_pn.is_integer() else raw_pn
 
     if fila[8] is not None:
       p_margen = float(fila[8])

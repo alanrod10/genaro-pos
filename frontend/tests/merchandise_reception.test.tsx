@@ -567,4 +567,505 @@ describe("ProductAdmin + MerchandiseReception — Sub-pestañas, Gemini multipar
     expect(savedPayload.items[0].producto_id).toBe(11);
     expect(savedPayload.items[0].actualizar_catalogo).toBe(true);
   });
+
+  it("4. PVP manual precargado al vincular, margen en vivo (Normal, Promo y alerta <= costo), Antes: $, validación de PVP vacío y envío de precio_venta", async () => {
+    const productosV4: Producto[] = [
+      ...PRODUCTOS_BASE,
+      {
+        id_producto: 121,
+        nombre: "Caja X 18 Saquitos Bonafide Sensaciones",
+        categoria: "Bebidas e Infusiones",
+        proveedor: "Condar",
+        unidad: "Unidad",
+        costo: 3500,
+        costo_normal: 4000,
+        costo_promo: null,
+        margen_porcentaje: 0.43,
+        precio_venta: 5000,
+        precio_dia: 5000,
+        activo: true,
+        fecha_act: "2026-12-01",
+        proveedores: [
+          {
+            id: 1,
+            proveedor: "Condar",
+            costo: 3500,
+            costo_normal: 4000,
+            costo_promo: null,
+            es_principal: true,
+          },
+        ],
+      },
+    ];
+
+    const mockApi = {
+      isDemo: () => false,
+      guardarRecepcion: vi.fn(async (payload) => ({
+        status: 201,
+        data: {
+          recepcion: {
+            id: 201,
+            fecha_recepcion: payload.fecha_recepcion,
+            preventista: payload.preventista,
+            es_sin_boleta: payload.es_sin_boleta,
+            subtotal_raw: 3900,
+            impuestos_percepciones: 0,
+            total_final: payload.total_final,
+            cantidad_items: 1,
+            items: [],
+          },
+          productos_creados: 0,
+          productos_actualizados: 1,
+          costos_actualizados: 1,
+          precios_venta_actualizados: 1,
+          items_guardados: 1,
+          posible_duplicado: false,
+          mensaje: "Recepción guardada",
+        },
+      })),
+      listarRecepciones: vi.fn(async () => ({
+        status: 200,
+        data: { total: 0, recepciones: [] },
+      })),
+    } as unknown as IApiClient;
+
+    setApiClient(mockApi);
+    const onRefresh = vi.fn(async () => {});
+    const onAddToast = vi.fn();
+
+    render(
+      <ProductAdmin
+        productos={productosV4}
+        onRefresh={onRefresh}
+        onAddToast={onAddToast}
+        isDemo={false}
+      />
+    );
+
+    await userEvent.click(screen.getByTestId("subtab-recepcion"));
+    await userEvent.click(screen.getByTestId("btn-start-manual-reception"));
+
+    fireEvent.change(screen.getByTestId("input-rec-desc-0"), {
+      target: { value: "CAFE BONAFIDE CAJA X18" },
+    });
+    fireEvent.change(screen.getByTestId("input-rec-cant-0"), { target: { value: "1" } });
+    fireEvent.change(screen.getByTestId("input-rec-importe-0"), { target: { value: "3900" } });
+
+    // Vincular producto #121 desde combobox (muestra Costo + PVP)
+    const comboInput = screen.getByTestId("combobox-input-prod-0");
+    await userEvent.click(comboInput);
+    fireEvent.change(comboInput, { target: { value: "bonafide" } });
+    const opt121 = screen.getByTestId("combobox-option-0-121");
+    expect(opt121).toHaveTextContent("Costo: $3.500 · PVP: $5.000");
+    fireEvent.mouseDown(opt121);
+
+    // Chip seleccionado muestra Costo y PVP, y el input PVP se precarga en 5000
+    expect(screen.getByTestId("linked-prod-chip-0")).toHaveTextContent("PVP:");
+    expect(screen.getByTestId("linked-prod-chip-0")).toHaveTextContent("$5.000");
+    const pvpInput = screen.getByTestId("input-rec-pvp-0") as HTMLInputElement;
+    expect(pvpInput.value).toBe("5000");
+
+    // Modo Normal: costo = 3900, PVP = 5000 -> margen = ((5000-3900)/3900)*100 = +28,21% y Ganancia: $1.100
+    const marginPill = screen.getByTestId("margin-pill-rec-0");
+    expect(marginPill).toHaveTextContent("+28,21%");
+    expect(marginPill).toHaveTextContent("Ganancia: $1.100");
+    expect(screen.queryByTestId("pvp-antes-0")).not.toBeInTheDocument();
+
+    // Alerta roja <= costo cuando PVP <= 3900
+    fireEvent.change(pvpInput, { target: { value: "3800" } });
+    expect(screen.getByTestId("margin-pill-rec-0")).toHaveTextContent("≤ costo");
+    expect(screen.getByTestId("pvp-antes-0")).toHaveTextContent("Antes: $5.000");
+
+    // Validación de PVP vacío: muestra error inline y bloquea el botón Guardar
+    fireEvent.change(pvpInput, { target: { value: "" } });
+    expect(screen.getByTestId("pvp-error-0")).toBeInTheDocument();
+    expect((screen.getByTestId("btn-save-reception") as HTMLButtonElement).disabled).toBe(true);
+
+    // Modo Promo: costo promo = 3500 (bajando importe a 3500), Base normal = $4.000, PVP = 5200
+    fireEvent.change(screen.getByTestId("input-rec-importe-0"), { target: { value: "3500" } });
+    fireEvent.change(screen.getByTestId("select-rec-tipo-costo-0"), {
+      target: { value: "promo" },
+    });
+    fireEvent.change(pvpInput, { target: { value: "5200" } });
+
+    const promoMargin = screen.getByTestId("margin-pill-rec-0");
+    // (5200 - 4000) / 4000 = +30% sobre base normal; (5200 - 3500) / 3500 = +48,57% real lote
+    expect(promoMargin).toHaveTextContent("+30%");
+    expect(promoMargin).toHaveTextContent("Base normal: $4.000");
+    expect(promoMargin).toHaveTextContent("Real lote: +48,57%");
+    expect((screen.getByTestId("btn-save-reception") as HTMLButtonElement).disabled).toBe(false);
+
+    // Volver a Normal ($3.900, PVP $5.200) y guardar -> envía precio_venta: 5200 y muestra toast con PVP actualizado
+    fireEvent.change(screen.getByTestId("select-rec-tipo-costo-0"), {
+      target: { value: "normal" },
+    });
+    fireEvent.change(screen.getByTestId("input-rec-importe-0"), { target: { value: "3900" } });
+
+    await userEvent.click(screen.getByTestId("btn-save-reception"));
+    await waitFor(() => {
+      expect(mockApi.guardarRecepcion).toHaveBeenCalledTimes(1);
+    });
+    const sent = (mockApi.guardarRecepcion as any).mock.calls[0][0];
+    expect(sent.items[0].precio_venta).toBe(5200);
+    expect(onAddToast).toHaveBeenCalledWith(
+      expect.stringContaining("1 precio de venta actualizado"),
+      "success"
+    );
+  });
+
+  it("5. + Presentación calcula $3.900 / 18 = $216,67 sin alterar Total Final, deshabilita Desglosar, excluye producto_id duplicado, muestra historial y precarga presentaciones_sugeridas", async () => {
+    const productosBonafide: Producto[] = [
+      {
+        id_producto: 121,
+        nombre: "Caja X 18 Saquitos Bonafide Sensaciones",
+        categoria: "Bebidas e Infusiones",
+        proveedor: "Condar",
+        unidad: "Unidad",
+        costo: 3500,
+        costo_normal: 3500,
+        costo_promo: null,
+        margen_porcentaje: 0.43,
+        precio_venta: 5000,
+        precio_dia: 5000,
+        activo: true,
+        fecha_act: "2026-12-01",
+        proveedores: [],
+      },
+      {
+        id_producto: 122,
+        nombre: "Saquito Café Bonafide Unidad",
+        categoria: "Bebidas e Infusiones",
+        proveedor: "Condar",
+        unidad: "Unidad",
+        costo: 200,
+        costo_normal: 200,
+        costo_promo: null,
+        margen_porcentaje: 0.5,
+        precio_venta: 300,
+        precio_dia: 300,
+        activo: true,
+        fecha_act: "2026-12-01",
+        proveedores: [],
+      },
+    ];
+
+    let extractCallCount = 0;
+    const mockApi = {
+      isDemo: () => false,
+      extraerRecepcion: vi.fn(async () => {
+        extractCallCount++;
+        if (extractCallCount === 1) {
+          return {
+            status: 200,
+            data: {
+              fecha_recepcion: "2026-12-06",
+              preventista_sugerido: "Condar",
+              alias_criterio: "cuit",
+              alias_encontrado: true,
+              emisor_razon_social: "CONDAR DISTRIBUCIONES S.A.",
+              emisor_cuit: "30711223345",
+              tipo_comprobante: "FACTURA B",
+              numero_comprobante: "0003-00088100",
+              condicion_pago: "CONTADO",
+              subtotal_items: 3900,
+              impuestos_percepciones: 0,
+              total_final: 3900,
+              factor_prorrateo: 1,
+              diferencia_prorrateo: 0,
+              porcentaje_prorrateo: 0,
+              diferencia_matematica: 0,
+              posible_duplicado: false,
+              recepcion_duplicada_id: null,
+              observaciones_extraccion: null,
+              items: [
+                {
+                  incluido: true,
+                  codigo_proveedor: "4001",
+                  descripcion: "CAFE EN SAQUITOS BONAFIDE SENSACIONES 18 UNID",
+                  cantidad: 1,
+                  unidades_por_bulto: 1,
+                  importe_linea_raw: 3900,
+                  importe_prorrateado: 3900,
+                  costo_unitario_final: 3900,
+                  es_informativo_cero: false,
+                  producto_id: 121,
+                  producto_nombre: "Caja X 18 Saquitos Bonafide Sensaciones",
+                  vinculo_memorizado: true,
+                  es_desglose: false,
+                  desglose_sugerido: null,
+                  presentaciones_sugeridas: [],
+                  costo_actual: 3500,
+                  costo_normal_actual: 3500,
+                  precio_venta_actual: 5000,
+                },
+              ],
+            },
+          };
+        }
+        // Segunda extracción: llega con presentaciones_sugeridas precargadas desde memoria
+        return {
+          status: 200,
+          data: {
+            fecha_recepcion: "2026-12-06",
+            preventista_sugerido: "Condar",
+            alias_criterio: "cuit",
+            alias_encontrado: true,
+            emisor_razon_social: "CONDAR DISTRIBUCIONES S.A.",
+            emisor_cuit: "30711223345",
+            tipo_comprobante: "FACTURA B",
+            numero_comprobante: "0003-00088101",
+            condicion_pago: "CONTADO",
+            subtotal_items: 3900,
+            impuestos_percepciones: 0,
+            total_final: 3900,
+            factor_prorrateo: 1,
+            diferencia_prorrateo: 0,
+            porcentaje_prorrateo: 0,
+            diferencia_matematica: 0,
+            posible_duplicado: false,
+            recepcion_duplicada_id: null,
+            observaciones_extraccion: null,
+            items: [
+              {
+                incluido: true,
+                codigo_proveedor: "4001",
+                descripcion: "CAFE EN SAQUITOS BONAFIDE SENSACIONES 18 UNID",
+                cantidad: 1,
+                unidades_por_bulto: 1,
+                importe_linea_raw: 3900,
+                importe_prorrateado: 3900,
+                costo_unitario_final: 3900,
+                es_informativo_cero: false,
+                producto_id: 121,
+                producto_nombre: "Caja X 18 Saquitos Bonafide Sensaciones",
+                vinculo_memorizado: true,
+                es_desglose: false,
+                desglose_sugerido: null,
+                presentaciones_sugeridas: [
+                  {
+                    producto_id: 122,
+                    producto_nombre: "Saquito Café Bonafide Unidad",
+                    unidades_por_bulto: 18,
+                    tipo_costo: "normal",
+                    costo_unitario_final: 216.67,
+                    costo_actual: 216.67,
+                    costo_normal_actual: 216.67,
+                    precio_venta_actual: 300,
+                  },
+                ],
+                costo_actual: 3900,
+                costo_normal_actual: 3900,
+                precio_venta_actual: 5200,
+              },
+            ],
+          },
+        };
+      }),
+      guardarRecepcion: vi.fn(async (payload) => ({
+        status: 201,
+        data: {
+          recepcion: {
+            id: 301,
+            fecha_recepcion: payload.fecha_recepcion,
+            preventista: payload.preventista,
+            es_sin_boleta: false,
+            subtotal_raw: 3900,
+            impuestos_percepciones: 0,
+            total_final: payload.total_final,
+            cantidad_items: 2,
+            items: [],
+          },
+          productos_creados: 0,
+          productos_actualizados: 2,
+          costos_actualizados: 2,
+          precios_venta_actualizados: 1,
+          items_guardados: 2,
+          posible_duplicado: false,
+          mensaje: "Recepción guardada",
+        },
+      })),
+      listarRecepciones: vi.fn(async () => ({
+        status: 200,
+        data: {
+          total: 1,
+          recepciones: [
+            {
+              id: 301,
+              fecha_recepcion: "2026-12-06",
+              preventista: "Condar",
+              es_sin_boleta: false,
+              tipo_comprobante: "FACTURA B",
+              numero_comprobante: "0003-00088100",
+              subtotal_raw: 3900,
+              impuestos_percepciones: 0,
+              total_final: 3900,
+              cantidad_items: 2,
+            },
+          ],
+        },
+      })),
+      obtenerRecepcionDetalle: vi.fn(async () => ({
+        status: 200,
+        data: {
+          id: 301,
+          fecha_recepcion: "2026-12-06",
+          preventista: "Condar",
+          es_sin_boleta: false,
+          subtotal_raw: 3900,
+          impuestos_percepciones: 0,
+          total_final: 3900,
+          cantidad_items: 2,
+          items: [
+            {
+              id: 1,
+              recepcion_id: 301,
+              codigo_proveedor: "4001",
+              descripcion_comprobante: "CAFE EN SAQUITOS BONAFIDE SENSACIONES 18 UNID",
+              producto_id: 121,
+              producto_nombre: "Caja X 18 Saquitos Bonafide Sensaciones",
+              es_desglose: false,
+              cantidad: 1,
+              unidades_por_bulto: 1,
+              importe_linea_raw: 3900,
+              importe_prorrateado: 3900,
+              costo_unitario_final: 3900,
+              tipo_costo: "normal",
+              actualizo_catalogo: true,
+            },
+            {
+              id: 2,
+              recepcion_id: 301,
+              codigo_proveedor: "4001",
+              descripcion_comprobante: "CAFE EN SAQUITOS BONAFIDE SENSACIONES 18 UNID",
+              producto_id: 122,
+              producto_nombre: "Saquito Café Bonafide Unidad",
+              es_desglose: 2,
+              cantidad: 1,
+              unidades_por_bulto: 18,
+              importe_linea_raw: 0,
+              importe_prorrateado: 0,
+              costo_unitario_final: 216.67,
+              tipo_costo: "normal",
+              actualizo_catalogo: true,
+            },
+          ],
+        },
+      })),
+    } as unknown as IApiClient;
+
+    setApiClient(mockApi);
+    const onRefresh = vi.fn(async () => {});
+    const onAddToast = vi.fn();
+
+    render(
+      <ProductAdmin
+        productos={productosBonafide}
+        onRefresh={onRefresh}
+        onAddToast={onAddToast}
+        isDemo={false}
+      />
+    );
+
+    await userEvent.click(screen.getByTestId("subtab-recepcion"));
+    const fileInput = screen.getByTestId("input-reception-files") as HTMLInputElement;
+    fireEvent.change(fileInput, {
+      target: { files: [new File(["pdf"], "condar1.pdf", { type: "application/pdf" })] },
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("pending-file-item-0")).toBeInTheDocument();
+    });
+    await userEvent.click(screen.getByTestId("btn-analyze-gemini"));
+    await waitFor(() => {
+      expect(screen.getByTestId("reception-review-panel")).toBeInTheDocument();
+    });
+
+    // Antes de agregar presentación, ✂ Desglosar está habilitado
+    expect((screen.getByTestId("btn-desglosar-0") as HTMLButtonElement).disabled).toBe(false);
+
+    // Editar PVP del principal #121 a 5200 y agregar + Presentación
+    fireEvent.change(screen.getByTestId("input-rec-pvp-0"), { target: { value: "5200" } });
+    await userEvent.click(screen.getByTestId("btn-add-presentacion-0"));
+
+    // ✂ Desglosar queda deshabilitado por exclusión mutua
+    expect((screen.getByTestId("btn-desglosar-0") as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByTestId("presentaciones-block-0")).toHaveTextContent("$3.900");
+
+    // En el combobox de la presentación, #121 está excluido para impedir duplicados
+    const presCombo = screen.getByTestId("combobox-input-prod-0-pres-0");
+    await userEvent.click(presCombo);
+    const presList = screen.getByTestId("combobox-list-prod-0-pres-0");
+    expect(presList).not.toHaveTextContent("Caja X 18 Saquitos Bonafide Sensaciones");
+    expect(presList).toHaveTextContent("Saquito Café Bonafide Unidad");
+    fireEvent.mouseDown(screen.getByTestId("combobox-option-0-pres-0-122"));
+
+    // Configurar divisor ÷18 -> Costo Unit. Final = $3.900 / 18 = $216,67 sin alterar Total Final ($3.900)
+    fireEvent.change(screen.getByTestId("input-pres-bulto-0-pres-0".replace("-pres-0", "-0")), {
+      target: { value: "18" },
+    });
+    expect(screen.getByTestId("cell-pres-costo-final-0-0")).toHaveTextContent("$216,67");
+    expect((screen.getByTestId("input-pres-pvp-0-0") as HTMLInputElement).value).toBe("300");
+    expect(screen.getByTestId("margin-pill-pres-0-0")).toHaveTextContent("+38,46%");
+    expect(screen.getByTestId("reception-sticky-summary-bar")).toHaveTextContent(
+      "Presentaciones: 1"
+    );
+    expect(screen.getByTestId("reception-sticky-summary-bar")).toHaveTextContent(
+      "Total Final: $3.900"
+    );
+
+    // Guardar y verificar payload con presentaciones y Total Final intacto
+    await userEvent.click(screen.getByTestId("btn-save-reception"));
+    await waitFor(() => {
+      expect(mockApi.guardarRecepcion).toHaveBeenCalledTimes(1);
+    });
+    const sentPayload = (mockApi.guardarRecepcion as any).mock.calls[0][0];
+    expect(sentPayload.total_final).toBe(3900);
+    expect(sentPayload.items[0].producto_id).toBe(121);
+    expect(sentPayload.items[0].precio_venta).toBe(5200);
+    expect(sentPayload.items[0].presentaciones).toHaveLength(1);
+    expect(sentPayload.items[0].presentaciones[0]).toMatchObject({
+      producto_id: 122,
+      unidades_por_bulto: 18,
+      costo_unitario_final: 216.67,
+      precio_venta: 300,
+      actualizar_catalogo: true,
+      activar_preventista: true,
+    });
+
+    // En Historial expandible muestra badge "Presentación" y "— (incluido en ítem)"
+    await waitFor(() => {
+      expect(screen.getByTestId("history-row-301")).toBeInTheDocument();
+    });
+    await userEvent.click(screen.getByTestId("btn-view-rec-301"));
+    await waitFor(() => {
+      expect(screen.getByTestId("history-detail-301")).toBeInTheDocument();
+    });
+    const detail301 = screen.getByTestId("history-detail-301");
+    expect(detail301).toHaveTextContent("Presentación");
+    expect(detail301).toHaveTextContent("— (incluido en ítem)");
+    expect(detail301).toHaveTextContent("$216,67");
+
+    // Segunda extracción: precarga automáticamente presentaciones_sugeridas (#122 ÷18 -> $216,67, PVP $300)
+    await userEvent.click(screen.getByTestId("reception-mode-new"));
+    const fileInput2 = screen.getByTestId("input-reception-files") as HTMLInputElement;
+    fireEvent.change(fileInput2, {
+      target: { files: [new File(["pdf2"], "condar2.pdf", { type: "application/pdf" })] },
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("pending-file-item-0")).toBeInTheDocument();
+    });
+    await userEvent.click(screen.getByTestId("btn-analyze-gemini"));
+    await waitFor(() => {
+      expect(screen.getByTestId("reception-review-panel")).toBeInTheDocument();
+    });
+
+    expect(screen.getByTestId("linked-prod-chip-0")).toHaveTextContent(
+      "Caja X 18 Saquitos Bonafide Sensaciones"
+    );
+    expect(screen.getByTestId("linked-prod-chip-0-pres-0")).toHaveTextContent(
+      "Saquito Café Bonafide Unidad"
+    );
+    expect((screen.getByTestId("input-pres-bulto-0-0") as HTMLInputElement).value).toBe("18");
+    expect(screen.getByTestId("cell-pres-costo-final-0-0")).toHaveTextContent("$216,67");
+    expect((screen.getByTestId("input-pres-pvp-0-0") as HTMLInputElement).value).toBe("300");
+  });
 });

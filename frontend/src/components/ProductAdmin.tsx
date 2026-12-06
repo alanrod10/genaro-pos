@@ -1024,7 +1024,7 @@ export const ProductAdmin: React.FC<ProductAdminProps> = ({
                       {renderEtiquetaFecha(prod.fecha_costo_actualizado, `costo-date-${prod.id_producto}`)}
                     </td>
                     <td className="td-number td-price">
-                      <div>${precio.toLocaleString("es-AR")}</div>
+                      <div>${formatCostoAr(precio)}</div>
                       {renderEtiquetaFecha(prod.fecha_precio_actualizado, `precio-date-${prod.id_producto}`)}
                     </td>
                     <td className="td-number">
