@@ -9,7 +9,6 @@
  */
 
 import {
-  obtenerProductoDetalle,
   normalizarFechaIsoJujuy,
 } from "./adapter.js";
 
@@ -597,18 +596,16 @@ export async function llamarGeminiExtraccionWorker(
   return parsed;
 }
 
-async function verificarTablasRecepcionWorker(client) {
-  const rs = await client.execute({
-    sql: `SELECT name FROM sqlite_master WHERE type='table' AND name IN ('proveedor_aliases', 'producto_proveedor_codigos', 'compras_recepciones', 'compras_recepciones_items');`,
-    args: [],
-  });
-  const set = new Set(rs.rows.map((r) => String(r.name)));
-  const faltantes = [
-    "proveedor_aliases",
-    "producto_proveedor_codigos",
-    "compras_recepciones",
-    "compras_recepciones_items",
-  ].filter((t) => !set.has(t));
+const REQUIRED_RECEPTION_TABLES = [
+  "proveedor_aliases",
+  "producto_proveedor_codigos",
+  "compras_recepciones",
+  "compras_recepciones_items",
+];
+
+function verificarTablasDesdeRowsWorker(rows) {
+  const set = new Set((rows || []).map((r) => String(r.name)));
+  const faltantes = REQUIRED_RECEPTION_TABLES.filter((t) => !set.has(t));
   if (faltantes.length > 0) {
     throw new Error(
       `SCHEMA_NOT_READY: Faltan tablas de Recepción de Mercadería (${faltantes.join(", ")}). Aplique migración 018.`
@@ -616,13 +613,25 @@ async function verificarTablasRecepcionWorker(client) {
   }
 }
 
-async function resolverPreventistaAliasWorker(client, emisorCuit, emisorRs, obsExt, items) {
+function esErrorTablaRecepcionFaltanteWorker(err) {
+  const msg = String(err?.message || err || "");
+  return (
+    /no such table/i.test(msg) &&
+    REQUIRED_RECEPTION_TABLES.some((t) => msg.toLowerCase().includes(t))
+  );
+}
+
+async function verificarTablasRecepcionWorker(client) {
+  const rs = await client.execute({
+    sql: `SELECT name FROM sqlite_master WHERE type='table' AND name IN ('proveedor_aliases', 'producto_proveedor_codigos', 'compras_recepciones', 'compras_recepciones_items');`,
+    args: [],
+  });
+  verificarTablasDesdeRowsWorker(rs.rows);
+}
+
+function resolverPreventistaAliasDesdeFilasWorker(aliases, emisorCuit, emisorRs, obsExt, items) {
   const cuitLimpio = normalizarCuitWorker(emisorCuit);
   const rsNorm = sinAcentosUpper(emisorRs);
-  const rs = await client.execute(
-    "SELECT preventista_real, cuit, razon_social_patron, palabras_clave FROM proveedor_aliases ORDER BY id ASC;"
-  );
-  const aliases = rs.rows;
 
   if (cuitLimpio) {
     for (const row of aliases) {
@@ -665,41 +674,12 @@ async function resolverPreventistaAliasWorker(client, emisorCuit, emisorRs, obsE
   return { preventista: String(emisorRs || "").trim(), criterio: null };
 }
 
-async function verificarDuplicadoWorker(client, preventista, numeroComprobante) {
-  const prev = String(preventista || "").trim();
-  const num = String(numeroComprobante || "").trim();
-  if (!prev || !num) return { posible_duplicado: false, recepcion_duplicada_id: null };
-
-  const rs = await client.execute({
-    sql: `SELECT id FROM compras_recepciones
-          WHERE LOWER(TRIM(preventista)) = LOWER(TRIM(?))
-            AND LOWER(TRIM(COALESCE(numero_comprobante, ''))) = LOWER(TRIM(?))
-          ORDER BY id DESC LIMIT 1;`,
-    args: [prev, num],
-  });
-  if (rs.rows.length > 0) {
-    return { posible_duplicado: true, recepcion_duplicada_id: Number(rs.rows[0].id) };
-  }
-  return { posible_duplicado: false, recepcion_duplicada_id: null };
-}
-
-async function cargarMemoriaCodigosWorker(client, preventista) {
+function parsearMemoriaCodigosFilasWorker(rows) {
   const porCodigo = new Map();
   const porCodigoSinCeros = new Map();
   const porDesc = new Map();
-  if (!preventista || !preventista.trim()) {
-    return { porCodigo, porCodigoSinCeros, porDesc };
-  }
 
-  const rs = await client.execute({
-    sql: `SELECT id, codigo_proveedor, descripcion_normalizada, producto_id, unidades_por_bulto, desglose_json
-          FROM producto_proveedor_codigos
-          WHERE LOWER(TRIM(preventista)) = LOWER(TRIM(?))
-          ORDER BY updated_at DESC, id DESC;`,
-    args: [preventista.trim()],
-  });
-
-  for (const row of rs.rows) {
+  for (const row of rows || []) {
     const entry = {
       id: Number(row.id),
       codigo_proveedor: limpiarCodigoProveedor(row.codigo_proveedor),
@@ -731,7 +711,31 @@ export async function extraerComprobanteRecepcionWorker(client, body, env) {
     );
   }
 
-  await verificarTablasRecepcionWorker(client);
+  // DB Subrequest 1 (batch read): verificar tablas + precargar proveedor_aliases en 1 solo viaje
+  let aliasesRows = [];
+  try {
+    const preRes = await client.batch(
+      [
+        {
+          sql: `SELECT name FROM sqlite_master WHERE type='table' AND name IN ('proveedor_aliases', 'producto_proveedor_codigos', 'compras_recepciones', 'compras_recepciones_items');`,
+          args: [],
+        },
+        {
+          sql: "SELECT preventista_real, cuit, razon_social_patron, palabras_clave FROM proveedor_aliases ORDER BY id ASC;",
+          args: [],
+        },
+      ],
+      "read"
+    );
+    verificarTablasDesdeRowsWorker(preRes[0].rows);
+    aliasesRows = preRes[1].rows || [];
+  } catch (err) {
+    if (esErrorTablaRecepcionFaltanteWorker(err)) {
+      await verificarTablasRecepcionWorker(client);
+    }
+    throw err;
+  }
+
   const fetchImpl = typeof env?.GEMINI_FETCH === "function" ? env.GEMINI_FETCH : globalThis.fetch;
   const extraido = await llamarGeminiExtraccionWorker(archivosLimpios, apiKey, fetchImpl, {
     preferredModel: env?.GEMINI_MODEL,
@@ -747,39 +751,53 @@ export async function extraerComprobanteRecepcionWorker(client, body, env) {
   const rawItems = Array.isArray(extraido.items) ? extraido.items : [];
 
   const { preventista: preventistaSugerido, criterio: aliasCriterio } =
-    await resolverPreventistaAliasWorker(client, emisorCuit, emisorRs, obsExt, rawItems);
-  const { posible_duplicado, recepcion_duplicada_id } = await verificarDuplicadoWorker(
-    client,
-    preventistaSugerido,
-    numComp
-  );
+    resolverPreventistaAliasDesdeFilasWorker(aliasesRows, emisorCuit, emisorRs, obsExt, rawItems);
 
-  const { porCodigo, porCodigoSinCeros, porDesc } = await cargarMemoriaCodigosWorker(
-    client,
-    preventistaSugerido
-  );
+  // DB Subrequest 2 (batch read post-Gemini): anti-duplicados + memoria de códigos del preventista
+  let posible_duplicado = false;
+  let recepcion_duplicada_id = null;
+  let porCodigo = new Map();
+  let porCodigoSinCeros = new Map();
+  let porDesc = new Map();
 
-  const cacheProds = new Map();
-  const getProdSnap = async (pid) => {
-    if (pid === null || pid === undefined) return null;
-    const n = Number(pid);
-    if (cacheProds.has(n)) return cacheProds.get(n);
-    const p = await obtenerProductoDetalle(client, n);
-    const snap = p
-      ? {
-          producto_id: Number(p.id_producto),
-          producto_nombre: p.nombre,
-          costo_actual: p.costo,
-          costo_normal_actual: p.costo_normal ?? p.costo,
-          costo_promo_actual: p.costo_promo ?? null,
-          precio_venta_actual: p.precio_venta,
-        }
-      : null;
-    cacheProds.set(n, snap);
-    return snap;
-  };
+  const prevClean = String(preventistaSugerido || "").trim();
+  const numClean = String(numComp || "").trim();
+  if (prevClean) {
+    const postStmts = [];
+    let dupIdx = -1;
+    if (numClean) {
+      dupIdx = postStmts.length;
+      postStmts.push({
+        sql: `SELECT id FROM compras_recepciones
+              WHERE LOWER(TRIM(preventista)) = LOWER(TRIM(?))
+                AND LOWER(TRIM(COALESCE(numero_comprobante, ''))) = LOWER(TRIM(?))
+              ORDER BY id DESC LIMIT 1;`,
+        args: [prevClean, numClean],
+      });
+    }
+    const memIdx = postStmts.length;
+    postStmts.push({
+      sql: `SELECT id, codigo_proveedor, descripcion_normalizada, producto_id, unidades_por_bulto, desglose_json
+            FROM producto_proveedor_codigos
+            WHERE LOWER(TRIM(preventista)) = LOWER(TRIM(?))
+            ORDER BY updated_at DESC, id DESC;`,
+      args: [prevClean],
+    });
 
-  const itemsEnriquecidos = [];
+    const postRes = await client.batch(postStmts, "read");
+    if (dupIdx >= 0 && postRes[dupIdx].rows.length > 0) {
+      posible_duplicado = true;
+      recepcion_duplicada_id = Number(postRes[dupIdx].rows[0].id);
+    }
+    const memParsed = parsearMemoriaCodigosFilasWorker(postRes[memIdx].rows);
+    porCodigo = memParsed.porCodigo;
+    porCodigoSinCeros = memParsed.porCodigoSinCeros;
+    porDesc = memParsed.porDesc;
+  }
+
+  // Primera pasada en memoria: resolver memoria por ítem y recolectar todos los producto_id únicos a hidratar
+  const preItems = [];
+  const pidsToFetchSet = new Set();
   for (const rawIt of rawItems) {
     const cod = limpiarCodigoProveedor(rawIt?.codigo_proveedor);
     const desc = String(rawIt?.descripcion || "").trim() || "Ítem sin descripción";
@@ -798,6 +816,87 @@ export async function extraerComprobanteRecepcionWorker(client, body, env) {
       mem = porDesc.get(descNorm) || null;
     }
 
+    let parsedDesg = null;
+    if (mem?.desglose_json) {
+      try {
+        parsedDesg = JSON.parse(mem.desglose_json);
+      } catch {
+        parsedDesg = null;
+      }
+    }
+
+    if (mem) {
+      if (Array.isArray(parsedDesg) && parsedDesg.length > 0) {
+        for (const sub of parsedDesg) {
+          if (sub?.producto_id != null) {
+            const n = Number(sub.producto_id);
+            if (Number.isInteger(n) && n > 0) pidsToFetchSet.add(n);
+          }
+        }
+      } else {
+        if (mem.producto_id !== null && mem.producto_id !== undefined) {
+          const n = Number(mem.producto_id);
+          if (Number.isInteger(n) && n > 0) pidsToFetchSet.add(n);
+        }
+        if (
+          parsedDesg &&
+          typeof parsedDesg === "object" &&
+          !Array.isArray(parsedDesg) &&
+          parsedDesg.tipo === "presentaciones" &&
+          Array.isArray(parsedDesg.items)
+        ) {
+          for (const pMem of parsedDesg.items) {
+            if (pMem?.producto_id != null) {
+              const n = Number(pMem.producto_id);
+              if (Number.isInteger(n) && n > 0) pidsToFetchSet.add(n);
+            }
+          }
+        }
+      }
+    }
+
+    preItems.push({ cod, desc, cant, impLinea, esCero, mem, parsedDesg });
+  }
+
+  // DB Subrequest 3 (solo si hay productos referenciados): 1 única consulta IN (...) para todos los productos
+  const cacheProds = new Map();
+  if (pidsToFetchSet.size > 0) {
+    const pidsArr = Array.from(pidsToFetchSet);
+    const placeholders = pidsArr.map(() => "?").join(", ");
+    const prodsRs = await client.execute({
+      sql: `SELECT id, nombre,
+                   COALESCE(costo, 0) as costo,
+                   COALESCE(costo_normal, costo) as costo_normal,
+                   costo_promo,
+                   COALESCE(precio_dia, 0) as precio_dia
+            FROM productos
+            WHERE id IN (${placeholders});`,
+      args: pidsArr,
+    });
+    for (const p of prodsRs.rows) {
+      const pid = Number(p.id);
+      const costoVal = round2(p.costo || 0);
+      const cnVal = p.costo_normal !== null && p.costo_normal !== undefined ? round2(p.costo_normal) : costoVal;
+      const cpVal = normalizarMontoOpt(p.costo_promo);
+      const pvVal = Number(p.precio_dia || 0);
+      cacheProds.set(pid, {
+        producto_id: pid,
+        producto_nombre: String(p.nombre || "").trim(),
+        costo_actual: costoVal,
+        costo_normal_actual: cnVal,
+        costo_promo_actual: cpVal,
+        precio_venta_actual: pvVal,
+      });
+    }
+  }
+
+  const getProdSnapSync = (pid) => {
+    if (pid === null || pid === undefined) return null;
+    return cacheProds.get(Number(pid)) || null;
+  };
+
+  const itemsEnriquecidos = [];
+  for (const { cod, desc, cant, impLinea, esCero, mem, parsedDesg } of preItems) {
     let producto_id = null;
     let producto_nombre = null;
     let unidades_por_bulto = 1;
@@ -813,55 +912,48 @@ export async function extraerComprobanteRecepcionWorker(client, body, env) {
     if (mem) {
       let esModoPresentaciones = false;
       let rawPresMem = [];
-      if (mem.desglose_json) {
-        try {
-          const parsedDesg = JSON.parse(mem.desglose_json);
-          if (Array.isArray(parsedDesg) && parsedDesg.length > 0) {
-            const hidratado = [];
-            for (const sub of parsedDesg) {
-              const snap = sub?.producto_id != null ? await getProdSnap(sub.producto_id) : null;
-              hidratado.push({
-                producto_id: snap ? snap.producto_id : null,
-                producto_nombre: snap ? snap.producto_nombre : String(sub?.producto_nombre || ""),
-                multiplicador_cantidad: Number(sub?.multiplicador_cantidad || 1),
-                unidades_por_bulto: Number(sub?.unidades_por_bulto || 1),
-                porcentaje_importe: Number(sub?.porcentaje_importe || 100 / parsedDesg.length),
-                costo_actual: snap ? snap.costo_actual : null,
-                costo_normal_actual: snap ? snap.costo_normal_actual : null,
-                costo_promo_actual: snap ? snap.costo_promo_actual : null,
-                precio_venta_actual: snap ? snap.precio_venta_actual : null,
-              });
-            }
-            desglose_sugerido = hidratado;
-            es_desglose = true;
-            vinculo_memorizado = true;
-            if (hidratado.length === 1 && hidratado[0].producto_id !== null) {
-              producto_id = hidratado[0].producto_id;
-              producto_nombre = hidratado[0].producto_nombre;
-              unidades_por_bulto = hidratado[0].unidades_por_bulto;
-              costo_actual = hidratado[0].costo_actual;
-              costo_normal_actual = hidratado[0].costo_normal_actual;
-              costo_promo_actual = hidratado[0].costo_promo_actual;
-              precio_venta_actual = hidratado[0].precio_venta_actual;
-            }
-          } else if (
-            parsedDesg &&
-            typeof parsedDesg === "object" &&
-            !Array.isArray(parsedDesg) &&
-            parsedDesg.tipo === "presentaciones"
-          ) {
-            esModoPresentaciones = true;
-            if (Array.isArray(parsedDesg.items)) {
-              rawPresMem = parsedDesg.items.filter((x) => x && typeof x === "object");
-            }
-          }
-        } catch {
-          desglose_sugerido = null;
+      if (Array.isArray(parsedDesg) && parsedDesg.length > 0) {
+        const hidratado = [];
+        for (const sub of parsedDesg) {
+          const snap = sub?.producto_id != null ? getProdSnapSync(sub.producto_id) : null;
+          hidratado.push({
+            producto_id: snap ? snap.producto_id : null,
+            producto_nombre: snap ? snap.producto_nombre : String(sub?.producto_nombre || ""),
+            multiplicador_cantidad: Number(sub?.multiplicador_cantidad || 1),
+            unidades_por_bulto: Number(sub?.unidades_por_bulto || 1),
+            porcentaje_importe: Number(sub?.porcentaje_importe || 100 / parsedDesg.length),
+            costo_actual: snap ? snap.costo_actual : null,
+            costo_normal_actual: snap ? snap.costo_normal_actual : null,
+            costo_promo_actual: snap ? snap.costo_promo_actual : null,
+            precio_venta_actual: snap ? snap.precio_venta_actual : null,
+          });
+        }
+        desglose_sugerido = hidratado;
+        es_desglose = true;
+        vinculo_memorizado = true;
+        if (hidratado.length === 1 && hidratado[0].producto_id !== null) {
+          producto_id = hidratado[0].producto_id;
+          producto_nombre = hidratado[0].producto_nombre;
+          unidades_por_bulto = hidratado[0].unidades_por_bulto;
+          costo_actual = hidratado[0].costo_actual;
+          costo_normal_actual = hidratado[0].costo_normal_actual;
+          costo_promo_actual = hidratado[0].costo_promo_actual;
+          precio_venta_actual = hidratado[0].precio_venta_actual;
+        }
+      } else if (
+        parsedDesg &&
+        typeof parsedDesg === "object" &&
+        !Array.isArray(parsedDesg) &&
+        parsedDesg.tipo === "presentaciones"
+      ) {
+        esModoPresentaciones = true;
+        if (Array.isArray(parsedDesg.items)) {
+          rawPresMem = parsedDesg.items.filter((x) => x && typeof x === "object");
         }
       }
 
       if (!vinculo_memorizado && mem.producto_id !== null) {
-        const snap = await getProdSnap(mem.producto_id);
+        const snap = getProdSnapSync(mem.producto_id);
         if (snap) {
           producto_id = snap.producto_id;
           producto_nombre = snap.producto_nombre;
@@ -880,7 +972,7 @@ export async function extraerComprobanteRecepcionWorker(client, body, env) {
           if (pMem.producto_id === null || pMem.producto_id === undefined) continue;
           const pPid = Number(pMem.producto_id);
           if (!Number.isInteger(pPid) || pPid <= 0 || vistosPres.has(pPid)) continue;
-          const snapPres = await getProdSnap(pPid);
+          const snapPres = getProdSnapSync(pPid);
           if (!snapPres) {
             // Ignorar silenciosamente productos eliminados o inexistentes
             continue;
@@ -1006,15 +1098,56 @@ function validarPrecioVentaPositivoWorker(pvRaw, etiqueta) {
   return pvNum;
 }
 
-async function prevalidarEntradaCatalogoWorker({
-  client,
+function normalizarTsOrdenRec(ts) {
+  if (!ts) return "";
+  return String(ts).trim().replace("T", " ").replace(/Z$/i, "");
+}
+
+function compararFallbackRecienteRec(a, b) {
+  const ta = normalizarTsOrdenRec(a.fecha_actualizacion_costo);
+  const tb = normalizarTsOrdenRec(b.fecha_actualizacion_costo);
+  if (ta !== tb) {
+    return ta > tb ? -1 : 1;
+  }
+  const ca = Number(a.costo || 0);
+  const cb = Number(b.costo || 0);
+  const pa = ca > 0 ? 0 : 1;
+  const pb = cb > 0 ? 0 : 1;
+  if (pa !== pb) {
+    return pa < pb ? -1 : 1;
+  }
+  if (Math.abs(ca - cb) > 1e-6) {
+    return ca < cb ? -1 : 1;
+  }
+  return Number(a.id || 0) - Number(b.id || 0);
+}
+
+function seleccionarGanadorProveedorActivoRec(cotizaciones) {
+  if (!Array.isArray(cotizaciones) || cotizaciones.length === 0) {
+    return { ganador: null, requiereNormalizarPrincipal: false };
+  }
+  const principales = cotizaciones.filter((c) => c.es_principal === true);
+  if (principales.length === 1) {
+    return { ganador: principales[0], requiereNormalizarPrincipal: false };
+  }
+  if (principales.length > 1) {
+    const ganador = [...principales].sort(compararFallbackRecienteRec)[0];
+    return { ganador, requiereNormalizarPrincipal: true };
+  }
+  const ganador = [...cotizaciones].sort(compararFallbackRecienteRec)[0];
+  return { ganador, requiereNormalizarPrincipal: true };
+}
+
+function prevalidarEntradaCatalogoEnMemoriaWorker({
   entry,
   costoU,
   preventista,
   etiqueta,
   nombresNuevosVistos,
+  existingNamesLowerSet,
   pidsEnTarjeta,
   prodsExistentesMap,
+  newProductsQueue,
   exigirVinculo = false,
 }) {
   const tipoCosto = String(entry.tipo_costo || "normal").trim().toLowerCase();
@@ -1029,22 +1162,20 @@ async function prevalidarEntradaCatalogoWorker({
     if (!nomNuevo) {
       throw new Error(`INVALID_INPUT: ${etiqueta}: el nombre del nuevo producto es obligatorio.`);
     }
-    if (nombresNuevosVistos.has(nomNuevo.toLowerCase())) {
+    const nomLow = nomNuevo.toLowerCase();
+    if (nombresNuevosVistos.has(nomLow)) {
       throw new Error(`CONFLICT: El producto nuevo '${nomNuevo}' aparece duplicado en la misma recepción.`);
     }
-    nombresNuevosVistos.add(nomNuevo.toLowerCase());
+    nombresNuevosVistos.add(nomLow);
 
-    const dupRs = await client.execute({
-      sql: "SELECT id FROM productos WHERE nombre = ? COLLATE NOCASE;",
-      args: [nomNuevo],
-    });
-    if (dupRs.rows.length > 0) {
+    if (existingNamesLowerSet.has(nomLow)) {
       throw new Error(`CONFLICT: Ya existe un producto en el catálogo con el nombre '${nomNuevo}'.`);
     }
 
     const pvRaw = np.precio_venta ?? resolverPrecioVentaInputWorker(entry);
-    validarPrecioVentaPositivoWorker(pvRaw, etiqueta);
+    const pvNuevo = validarPrecioVentaPositivoWorker(pvRaw, etiqueta);
 
+    let resC;
     if (tipoCosto === "promo") {
       const cnRaw = np.costo_normal_opcional ?? entry.costo_normal_override;
       if (cnRaw === undefined || cnRaw === null || (typeof cnRaw === "string" && !cnRaw.trim())) {
@@ -1052,10 +1183,23 @@ async function prevalidarEntradaCatalogoWorker({
           `INVALID_INPUT: ${etiqueta}: al crear un producto en Promo debe indicar el Costo Normal (sin desc.).`
         );
       }
-      validarParCostosRec(cnRaw, costoU);
+      resC = validarParCostosRec(cnRaw, costoU);
     } else {
-      validarParCostosRec(costoU, null);
+      resC = validarParCostosRec(costoU, null);
     }
+
+    const queueIdx = newProductsQueue.length;
+    newProductsQueue.push({
+      nombre: nomNuevo,
+      categoria: String(np.categoria || "Otros").trim() || "Otros",
+      unidad: String(np.unidad || "Unidad").trim() || "Unidad",
+      precioVenta: pvNuevo,
+      costoEf: resC.costo,
+      cnVal: resC.costoNormal,
+      cpVal: resC.costoPromo,
+      resolvedId: null,
+    });
+    entry._newProdQueueIdx = queueIdx;
   } else if (entry.producto_id !== undefined && entry.producto_id !== null) {
     const pid = Number(entry.producto_id);
     if (!Number.isInteger(pid) || pid <= 0) {
@@ -1068,19 +1212,12 @@ async function prevalidarEntradaCatalogoWorker({
     }
     pidsEnTarjeta.add(pid);
 
-    if (!prodsExistentesMap.has(pid)) {
-      const pDet = await obtenerProductoDetalle(client, pid);
-      if (!pDet) {
-        throw new Error(`NOT_FOUND: ${etiqueta}: no existe ningún producto con ID ${pid}.`);
-      }
-      prodsExistentesMap.set(pid, {
-        ...pDet,
-        proveedores: (pDet.proveedores || []).map((s) => ({ ...s })),
-      });
+    const prodState = prodsExistentesMap.get(pid);
+    if (!prodState) {
+      throw new Error(`NOT_FOUND: ${etiqueta}: no existe ningún producto con ID ${pid}.`);
     }
 
     if (entry.actualizar_catalogo !== false) {
-      const prodState = prodsExistentesMap.get(pid);
       if (tipoCosto === "promo") {
         const existingSup = prodState.proveedores.find(
           (s) => s.proveedor.trim().toLowerCase() === preventista.toLowerCase()
@@ -1111,6 +1248,7 @@ function prepararStatementsSincronizarCatalogoWorker({
   nowUtc,
   usuario,
   prodsExistentesMap,
+  newProductsQueue,
   statements,
   seqIdx,
 }) {
@@ -1120,65 +1258,31 @@ function prepararStatementsSincronizarCatalogoWorker({
   let productoNombre = entry.producto_nombre ? String(entry.producto_nombre).trim() : null;
 
   if (entry.crear_producto_nuevo) {
-    const np = entry.crear_producto_nuevo;
-    const nomNuevo = String(np.nombre).trim();
-    const catNueva = String(np.categoria || "Otros").trim() || "Otros";
-    const uniNueva = String(np.unidad || "Unidad").trim() || "Unidad";
-    const pvNuevo = validarPrecioVentaPositivoWorker(
-      np.precio_venta ?? resolverPrecioVentaInputWorker(entry),
-      nomNuevo
-    );
-    const cnRaw = tipoCosto === "promo" ? (np.costo_normal_opcional ?? entry.costo_normal_override) : costoU;
-    const cpRaw = tipoCosto === "promo" ? costoU : null;
-    const { costoNormal: cnVal, costoPromo: cpVal, costo: costoEf } = validarParCostosRec(cnRaw, cpRaw);
+    const npInfo = newProductsQueue[entry._newProdQueueIdx];
+    const newPid = npInfo.resolvedId;
 
-    statements.push({
-      sql: `INSERT INTO productos (
-              nombre, categoria, proveedor, unidad, costo, costo_normal, costo_promo,
-              precio_dia, precio_noche, activo, fecha_actualizacion,
-              fecha_costo_actualizado, fecha_precio_actualizado
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?);`,
-      args: [
-        nomNuevo,
-        catNueva,
-        preventista,
-        uniNueva,
-        costoEf,
-        cnVal,
-        cpVal,
-        pvNuevo,
-        pvNuevo,
-        nowUtc,
-        nowUtc,
-        nowUtc,
-      ],
-    });
     statements.push({
       sql: `INSERT OR IGNORE INTO producto_proveedores (
               producto_id, proveedor, costo, costo_normal, costo_promo,
               nota, fecha_actualizacion_costo, es_principal
             )
-            VALUES ((SELECT id FROM productos WHERE nombre = ? COLLATE NOCASE LIMIT 1), ?, ?, ?, ?, NULL, ?, 1);`,
-      args: [nomNuevo, preventista, costoEf, cnVal, cpVal, nowUtc],
+            VALUES (?, ?, ?, ?, ?, NULL, ?, 1);`,
+      args: [newPid, preventista, npInfo.costoEf, npInfo.cnVal, npInfo.cpVal, nowUtc],
     });
     statements.push({
       sql: `INSERT INTO productos_auditoria (producto_id, accion, valores_anteriores, valores_nuevos, fecha_utc, actor)
-            VALUES (
-              (SELECT id FROM productos WHERE nombre = ? COLLATE NOCASE LIMIT 1),
-              'CREAR', NULL, ?, ?, ?
-            );`,
+            VALUES (?, 'CREAR', NULL, ?, ?, ?);`,
       args: [
-        nomNuevo,
+        newPid,
         JSON.stringify({
-          nombre: nomNuevo,
-          categoria: catNueva,
+          nombre: npInfo.nombre,
+          categoria: npInfo.categoria,
           proveedor: preventista,
-          unidad: uniNueva,
-          costo: costoEf,
-          costo_normal: cnVal,
-          costo_promo: cpVal,
-          precio_venta: pvNuevo,
+          unidad: npInfo.unidad,
+          costo: npInfo.costoEf,
+          costo_normal: npInfo.cnVal,
+          costo_promo: npInfo.cpVal,
+          precio_venta: npInfo.precioVenta,
           activo: true,
         }),
         nowUtc,
@@ -1187,8 +1291,8 @@ function prepararStatementsSincronizarCatalogoWorker({
     });
 
     return {
-      productoIdRef: { nombreNuevo: nomNuevo },
-      productoNombre: nomNuevo,
+      productoId: newPid,
+      productoNombre: npInfo.nombre,
       actualizoFlag: 1,
       creado: true,
       actualizado: false,
@@ -1288,23 +1392,40 @@ function prepararStatementsSincronizarCatalogoWorker({
         });
       }
 
-      const ganador = prodState.proveedores.find((s) => s.es_principal) || prodState.proveedores[0];
-      const cambioProdCosto = huboCambioCostosRec(
-        prodState.costo_normal ?? prodState.costo,
-        prodState.costo_promo,
-        prodState.costo,
-        ganador.costo_normal ?? ganador.costo,
-        ganador.costo_promo,
-        ganador.costo
+      // Opción A en memoria: manual (es_principal === true) + fallback al más reciente
+      const { ganador, requiereNormalizarPrincipal } = seleccionarGanadorProveedorActivoRec(
+        prodState.proveedores
       );
-      const cambioProdProv = ganador.proveedor !== prodState.proveedor;
+      if (ganador && requiereNormalizarPrincipal) {
+        statements.push({
+          sql: `UPDATE producto_proveedores
+                SET es_principal = CASE WHEN proveedor = ? COLLATE NOCASE THEN 1 ELSE 0 END
+                WHERE producto_id = ?;`,
+          args: [ganador.proveedor, pid],
+        });
+        for (const s of prodState.proveedores) {
+          s.es_principal = s.proveedor.trim().toLowerCase() === ganador.proveedor.trim().toLowerCase();
+        }
+      }
+
+      const cambioProdCosto = ganador
+        ? huboCambioCostosRec(
+            prodState.costo_normal ?? prodState.costo,
+            prodState.costo_promo,
+            prodState.costo,
+            ganador.costo_normal ?? ganador.costo,
+            ganador.costo_promo,
+            ganador.costo
+          )
+        : false;
+      const cambioProdProv = ganador ? ganador.proveedor !== prodState.proveedor : false;
 
       const pvIn = resolverPrecioVentaInputWorker(entry);
       const nuevoPv = pvIn !== null ? validarPrecioVentaPositivoWorker(pvIn, productoNombre) : null;
       const pvActualDb = Number(prodState.precio_venta ?? prodState.precio_dia ?? 0);
       const cambioPv = nuevoPv !== null && nuevoPv > 0 && Math.abs(nuevoPv - pvActualDb) > 0.005;
 
-      if (cambioProdCosto || cambioProdProv || cambioPv) {
+      if (ganador && (cambioProdCosto || cambioProdProv || cambioPv)) {
         const updCols = ["proveedor = ?", "costo = ?", "costo_normal = ?", "costo_promo = ?", "fecha_actualizacion = ?"];
         const updArgs = [
           ganador.proveedor,
@@ -1343,7 +1464,7 @@ function prepararStatementsSincronizarCatalogoWorker({
       });
 
       return {
-        productoIdRef: pid,
+        productoId: pid,
         productoNombre,
         actualizoFlag: 1,
         creado: false,
@@ -1353,7 +1474,7 @@ function prepararStatementsSincronizarCatalogoWorker({
     }
 
     return {
-      productoIdRef: pid,
+      productoId: pid,
       productoNombre,
       actualizoFlag: 0,
       creado: false,
@@ -1363,7 +1484,7 @@ function prepararStatementsSincronizarCatalogoWorker({
   }
 
   return {
-    productoIdRef: null,
+    productoId: null,
     productoNombre,
     actualizoFlag: 0,
     creado: false,
@@ -1372,10 +1493,11 @@ function prepararStatementsSincronizarCatalogoWorker({
   };
 }
 
-function pushInsertReceptionItemStmtWorker(statements, {
+function pushInsertReceptionItemStmtWorker(statements, insertedItemsMeta, {
+  recepcionId,
   codProv,
   descripcionComprobante,
-  productoIdRef,
+  productoId,
   productoNombre,
   esDesgFlag,
   cantidad,
@@ -1386,67 +1508,51 @@ function pushInsertReceptionItemStmtWorker(statements, {
   tipoCosto,
   actualizoFlag,
 }) {
-  if (productoIdRef && typeof productoIdRef === "object") {
-    statements.push({
-      sql: `INSERT INTO compras_recepciones_items (
-              recepcion_id, codigo_proveedor, descripcion_comprobante, producto_id,
-              producto_nombre, es_desglose, cantidad, unidades_por_bulto,
-              importe_linea_raw, importe_prorrateado, costo_unitario_final,
-              tipo_costo, actualizo_catalogo
-            )
-            VALUES (
-              (SELECT MAX(id) FROM compras_recepciones),
-              ?, ?, (SELECT id FROM productos WHERE nombre = ? COLLATE NOCASE LIMIT 1),
-              ?, ?, ?, ?, ?, ?, ?, ?, ?
-            );`,
-      args: [
-        codProv,
-        descripcionComprobante,
-        productoIdRef.nombreNuevo,
-        productoNombre,
-        esDesgFlag,
-        cantidad,
-        unidadesPorBulto,
-        importeLineaRaw,
-        importeProrrateado,
-        costoU,
-        tipoCosto,
-        actualizoFlag,
-      ],
-    });
-  } else {
-    statements.push({
-      sql: `INSERT INTO compras_recepciones_items (
-              recepcion_id, codigo_proveedor, descripcion_comprobante, producto_id,
-              producto_nombre, es_desglose, cantidad, unidades_por_bulto,
-              importe_linea_raw, importe_prorrateado, costo_unitario_final,
-              tipo_costo, actualizo_catalogo
-            )
-            VALUES (
-              (SELECT MAX(id) FROM compras_recepciones),
-              ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-            );`,
-      args: [
-        codProv,
-        descripcionComprobante,
-        productoIdRef,
-        productoNombre,
-        esDesgFlag,
-        cantidad,
-        unidadesPorBulto,
-        importeLineaRaw,
-        importeProrrateado,
-        costoU,
-        tipoCosto,
-        actualizoFlag,
-      ],
-    });
-  }
+  const stmtIdx = statements.length;
+  statements.push({
+    sql: `INSERT INTO compras_recepciones_items (
+            recepcion_id, codigo_proveedor, descripcion_comprobante, producto_id,
+            producto_nombre, es_desglose, cantidad, unidades_por_bulto,
+            importe_linea_raw, importe_prorrateado, costo_unitario_final,
+            tipo_costo, actualizo_catalogo
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          RETURNING id;`,
+    args: [
+      recepcionId,
+      codProv,
+      descripcionComprobante,
+      productoId,
+      productoNombre,
+      esDesgFlag,
+      cantidad,
+      unidadesPorBulto,
+      importeLineaRaw,
+      importeProrrateado,
+      costoU,
+      tipoCosto,
+      actualizoFlag,
+    ],
+  });
+  insertedItemsMeta.push({
+    stmtIdx,
+    recepcion_id: recepcionId,
+    codigo_proveedor: codProv,
+    descripcion_comprobante: descripcionComprobante,
+    producto_id: productoId,
+    producto_nombre: productoNombre,
+    es_desglose: esDesgFlag,
+    cantidad,
+    unidades_por_bulto: unidadesPorBulto,
+    importe_linea_raw: importeLineaRaw,
+    importe_prorrateado: importeProrrateado,
+    costo_unitario_final: costoU,
+    tipo_costo: tipoCosto,
+    actualizo_catalogo: actualizoFlag,
+  });
 }
 
 export async function guardarRecepcionWorker(client, body, usuario = "sistema") {
-  await verificarTablasRecepcionWorker(client);
-
   const esSinBoleta = Boolean(body?.es_sin_boleta);
   const preventista = esSinBoleta
     ? PROVEEDOR_SIN_BOLETA
@@ -1464,6 +1570,7 @@ export async function guardarRecepcionWorker(client, body, usuario = "sistema") 
   const numComp = body?.numero_comprobante ? String(body.numero_comprobante).trim() : null;
   const condPago = body?.condicion_pago ? String(body.condicion_pago).trim() : null;
   const observaciones = body?.observaciones ? String(body.observaciones).trim() : null;
+  const recordarAlias = body?.recordar_alias !== false;
 
   const rawItems = Array.isArray(body?.items) ? body.items : [];
   const itemsActivosRaw = rawItems.filter((it) => it?.incluido !== false);
@@ -1540,12 +1647,9 @@ export async function guardarRecepcionWorker(client, body, usuario = "sistema") 
       ? round2(body.impuestos_percepciones)
       : round2(totalFinalEfectivo - subtotalRawFinal);
 
-  const { posible_duplicado } = await verificarDuplicadoWorker(client, preventista, numComp);
-
-  // PRE-LECTURA Y PRE-VALIDACIÓN COMPLETA (ÍTEMS PRINCIPALES + PRESENTACIONES) ANTES DEL BATCH ATÓMICO
-  const nowUtc = new Date().toISOString();
-  const nombresNuevosVistos = new Set();
-  const prodsExistentesMap = new Map();
+  // Preparación previa en memoria: recolectar producto_ids y nombres nuevos únicos para Subrequest 1
+  const uniquePidsSet = new Set();
+  const uniqueNewNamesLowerSet = new Set();
 
   for (let i = 0; i < itemsCalc.length; i++) {
     const it = itemsCalc[i];
@@ -1565,18 +1669,13 @@ export async function guardarRecepcionWorker(client, body, usuario = "sistema") 
       );
     }
 
-    const pidsEnTarjeta = new Set();
-    await prevalidarEntradaCatalogoWorker({
-      client,
-      entry: it,
-      costoU: round2(it.costo_unitario_final),
-      preventista,
-      etiqueta: `Ítem #${i + 1}`,
-      nombresNuevosVistos,
-      pidsEnTarjeta,
-      prodsExistentesMap,
-      exigirVinculo: false,
-    });
+    if (it.crear_producto_nuevo) {
+      const nom = String(it.crear_producto_nuevo.nombre || "").trim().toLowerCase();
+      if (nom) uniqueNewNamesLowerSet.add(nom);
+    } else if (it.producto_id !== undefined && it.producto_id !== null) {
+      const pid = Number(it.producto_id);
+      if (Number.isInteger(pid) && pid > 0) uniquePidsSet.add(pid);
+    }
 
     const presPreparadas = [];
     const cantPadre = Number(it.cantidad);
@@ -1592,45 +1691,256 @@ export async function guardarRecepcionWorker(client, body, usuario = "sistema") 
       const costoPres = round2(impProrrPadre / (cantPadre * bultoPres));
       pres.unidades_por_bulto = bultoPres;
       pres.costo_unitario_final = costoPres;
-      await prevalidarEntradaCatalogoWorker({
-        client,
-        entry: pres,
-        costoU: costoPres,
-        preventista,
-        etiqueta: `Ítem #${i + 1} · Presentación #${pIdx + 1}`,
-        nombresNuevosVistos,
-        pidsEnTarjeta,
-        prodsExistentesMap,
-        exigirVinculo: true,
-      });
+
+      if (pres.crear_producto_nuevo) {
+        const nom = String(pres.crear_producto_nuevo.nombre || "").trim().toLowerCase();
+        if (nom) uniqueNewNamesLowerSet.add(nom);
+      } else if (pres.producto_id !== undefined && pres.producto_id !== null) {
+        const pid = Number(pres.producto_id);
+        if (Number.isInteger(pid) && pid > 0) uniquePidsSet.add(pid);
+      }
       presPreparadas.push(pres);
     }
     it._presentacionesCalc = presPreparadas;
   }
 
-  // Cargar memoria existente de códigos y preparar upsert limpio de alias para el batch
-  const { porCodigo: memPorCod, porDesc: memPorDesc } = await cargarMemoriaCodigosWorker(client, preventista);
-  const recordarAlias = body?.recordar_alias !== false;
-  let aliasUpsertStmts = [];
-  if (!esSinBoleta && recordarAlias && (emisorCuit || emisorRs)) {
-    aliasUpsertStmts = await prepararStatementsUpsertAliasWorker(client, {
-      preventista,
-      cuit: emisorCuit,
-      razon_social_patron: emisorRs,
-      palabras_clave: null,
-      forzarPatron: false,
+  // =========================================================================
+  // SUBREQUEST 1 — Lectura masiva en 1 solo batch ("read")
+  // =========================================================================
+  const uniquePids = Array.from(uniquePidsSet);
+  const uniqueNewNamesLower = Array.from(uniqueNewNamesLowerSet);
+
+  const readStmts = [
+    {
+      sql: `SELECT name FROM sqlite_master WHERE type='table' AND name IN ('proveedor_aliases', 'producto_proveedor_codigos', 'compras_recepciones', 'compras_recepciones_items');`,
+      args: [],
+    },
+  ];
+
+  let dupIdx = -1;
+  if (numComp) {
+    dupIdx = readStmts.length;
+    readStmts.push({
+      sql: `SELECT id FROM compras_recepciones
+            WHERE LOWER(TRIM(preventista)) = LOWER(TRIM(?))
+              AND LOWER(TRIM(COALESCE(numero_comprobante, ''))) = LOWER(TRIM(?))
+            ORDER BY id DESC LIMIT 1;`,
+      args: [preventista, numComp],
     });
   }
 
-  // CONSTRUIR LOTE ATÓMICO ÚNICO (client.batch(..., "write"))
-  const statements = [
+  let prodsIdx = -1;
+  let ppIdx = -1;
+  if (uniquePids.length > 0) {
+    const pidPh = uniquePids.map(() => "?").join(", ");
+    prodsIdx = readStmts.length;
+    readStmts.push({
+      sql: `SELECT id, nombre,
+                   COALESCE(categoria, 'Otro') as categoria,
+                   COALESCE(proveedor, 'General') as proveedor,
+                   COALESCE(unidad, 'Unidad') as unidad,
+                   COALESCE(costo, 0) as costo,
+                   COALESCE(costo_normal, costo) as costo_normal,
+                   costo_promo,
+                   COALESCE(precio_dia, 0) as precio_dia,
+                   activo,
+                   COALESCE(fecha_actualizacion, '') as fecha_actualizacion,
+                   fecha_costo_actualizado,
+                   fecha_precio_actualizado
+            FROM productos
+            WHERE id IN (${pidPh});`,
+      args: uniquePids,
+    });
+    ppIdx = readStmts.length;
+    readStmts.push({
+      sql: `SELECT id, producto_id, proveedor, costo,
+                   COALESCE(costo_normal, costo) as costo_normal,
+                   costo_promo, nota, fecha_actualizacion_costo,
+                   COALESCE(es_principal, 0) as es_principal
+            FROM producto_proveedores
+            WHERE producto_id IN (${pidPh});`,
+      args: uniquePids,
+    });
+  }
+
+  let dupNamesIdx = -1;
+  if (uniqueNewNamesLower.length > 0) {
+    const namePh = uniqueNewNamesLower.map(() => "?").join(", ");
+    dupNamesIdx = readStmts.length;
+    readStmts.push({
+      sql: `SELECT id, nombre FROM productos WHERE LOWER(nombre) IN (${namePh});`,
+      args: uniqueNewNamesLower,
+    });
+  }
+
+  let memIdx = -1;
+  if (!esSinBoleta) {
+    memIdx = readStmts.length;
+    readStmts.push({
+      sql: `SELECT id, codigo_proveedor, descripcion_normalizada, producto_id, unidades_por_bulto, desglose_json
+            FROM producto_proveedor_codigos
+            WHERE LOWER(TRIM(preventista)) = LOWER(TRIM(?))
+            ORDER BY updated_at DESC, id DESC;`,
+      args: [preventista],
+    });
+  }
+
+  let aliasIdx = -1;
+  if (!esSinBoleta && recordarAlias && (emisorCuit || emisorRs)) {
+    aliasIdx = readStmts.length;
+    readStmts.push({
+      sql: "SELECT id, preventista_real, cuit, razon_social_patron, palabras_clave FROM proveedor_aliases ORDER BY id ASC;",
+      args: [],
+    });
+  }
+
+  let readRes;
+  try {
+    readRes = await client.batch(readStmts, "read");
+    verificarTablasDesdeRowsWorker(readRes[0].rows);
+  } catch (err) {
+    if (esErrorTablaRecepcionFaltanteWorker(err)) {
+      await verificarTablasRecepcionWorker(client);
+    }
+    throw err;
+  }
+
+  const posible_duplicado = dupIdx >= 0 && readRes[dupIdx].rows.length > 0;
+
+  // Mapear producto_proveedores por producto_id
+  const ppByProd = new Map();
+  if (ppIdx >= 0) {
+    for (const row of readRes[ppIdx].rows) {
+      const pid = Number(row.producto_id);
+      if (!ppByProd.has(pid)) ppByProd.set(pid, []);
+      const costoEf = round2(row.costo || 0);
+      const cn = row.costo_normal !== null && row.costo_normal !== undefined ? round2(row.costo_normal) : costoEf;
+      const cp = normalizarMontoOpt(row.costo_promo);
+      const notaStr = row.nota !== null && row.nota !== undefined ? String(row.nota).trim() : "";
+      const fechaStr =
+        row.fecha_actualizacion_costo !== null && row.fecha_actualizacion_costo !== undefined
+          ? String(row.fecha_actualizacion_costo).trim()
+          : "";
+      ppByProd.get(pid).push({
+        id: Number(row.id),
+        proveedor: String(row.proveedor || "").trim(),
+        costo: costoEf,
+        costo_normal: cn,
+        costo_promo: cp,
+        nota: notaStr || null,
+        fecha_actualizacion_costo: fechaStr || null,
+        es_principal: Number(row.es_principal || 0) === 1,
+      });
+    }
+  }
+
+  const prodsExistentesMap = new Map();
+  if (prodsIdx >= 0) {
+    for (const p of readRes[prodsIdx].rows) {
+      const pid = Number(p.id);
+      const costoVal = round2(p.costo || 0);
+      const cnVal = p.costo_normal !== null && p.costo_normal !== undefined ? round2(p.costo_normal) : costoVal;
+      const cpVal = normalizarMontoOpt(p.costo_promo);
+      const precioVal = Number(p.precio_dia || 0);
+      prodsExistentesMap.set(pid, {
+        id: pid,
+        id_producto: pid,
+        nombre: String(p.nombre || "").trim(),
+        categoria: String(p.categoria || "Otro").trim(),
+        proveedor: String(p.proveedor || "General").trim(),
+        unidad: String(p.unidad || "Unidad").trim(),
+        costo: costoVal,
+        costo_normal: cnVal,
+        costo_promo: cpVal,
+        precio_dia: precioVal,
+        precio_venta: precioVal,
+        activo: Number(p.activo ?? 1),
+        fecha_actualizacion: String(p.fecha_actualizacion || ""),
+        fecha_costo_actualizado: p.fecha_costo_actualizado ? String(p.fecha_costo_actualizado).trim() : null,
+        fecha_precio_actualizado: p.fecha_precio_actualizado ? String(p.fecha_precio_actualizado).trim() : null,
+        proveedores: (ppByProd.get(pid) || []).map((s) => ({ ...s })),
+      });
+    }
+  }
+
+  const existingNamesLowerSet = new Set();
+  if (dupNamesIdx >= 0) {
+    for (const row of readRes[dupNamesIdx].rows) {
+      existingNamesLowerSet.add(String(row.nombre || "").trim().toLowerCase());
+    }
+  }
+
+  const { porCodigo: memPorCod, porDesc: memPorDesc } =
+    memIdx >= 0
+      ? parsearMemoriaCodigosFilasWorker(readRes[memIdx].rows)
+      : { porCodigo: new Map(), porDesc: new Map() };
+
+  const aliasesRows = aliasIdx >= 0 ? readRes[aliasIdx].rows : [];
+
+  // =========================================================================
+  // FASE 2 — Validación atómica y cálculo en memoria (0 subrequests)
+  // =========================================================================
+  const nowUtc = new Date().toISOString();
+  const nombresNuevosVistos = new Set();
+  const newProductsQueue = [];
+
+  for (let i = 0; i < itemsCalc.length; i++) {
+    const it = itemsCalc[i];
+    const pidsEnTarjeta = new Set();
+
+    prevalidarEntradaCatalogoEnMemoriaWorker({
+      entry: it,
+      costoU: round2(it.costo_unitario_final),
+      preventista,
+      etiqueta: `Ítem #${i + 1}`,
+      nombresNuevosVistos,
+      existingNamesLowerSet,
+      pidsEnTarjeta,
+      prodsExistentesMap,
+      newProductsQueue,
+      exigirVinculo: false,
+    });
+
+    for (let pIdx = 0; pIdx < it._presentacionesCalc.length; pIdx++) {
+      const pres = it._presentacionesCalc[pIdx];
+      prevalidarEntradaCatalogoEnMemoriaWorker({
+        entry: pres,
+        costoU: round2(pres.costo_unitario_final),
+        preventista,
+        etiqueta: `Ítem #${i + 1} · Presentación #${pIdx + 1}`,
+        nombresNuevosVistos,
+        existingNamesLowerSet,
+        pidsEnTarjeta,
+        prodsExistentesMap,
+        newProductsQueue,
+        exigirVinculo: true,
+      });
+    }
+  }
+
+  const aliasUpsertStmts =
+    !esSinBoleta && recordarAlias && (emisorCuit || emisorRs)
+      ? prepararStatementsUpsertAliasDesdeFilasWorker(aliasesRows, {
+          preventista,
+          cuit: emisorCuit,
+          razon_social_patron: emisorRs,
+          palabras_clave: null,
+          forzarPatron: false,
+        })
+      : [];
+
+  // =========================================================================
+  // SUBREQUEST 2 — Alta de cabecera y productos nuevos (1 solo batch "write" con RETURNING id)
+  // =========================================================================
+  const createStmts = [
     {
       sql: `INSERT INTO compras_recepciones (
               fecha_recepcion, preventista, es_sin_boleta, emisor_razon_social,
               emisor_cuit, tipo_comprobante, numero_comprobante, condicion_pago,
               subtotal_raw, impuestos_percepciones, total_final, observaciones, usuario
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            RETURNING id, created_at;`,
       args: [
         fechaRecepcion,
         preventista,
@@ -1649,6 +1959,51 @@ export async function guardarRecepcionWorker(client, body, usuario = "sistema") 
     },
   ];
 
+  for (const npInfo of newProductsQueue) {
+    createStmts.push({
+      sql: `INSERT INTO productos (
+              nombre, categoria, proveedor, unidad, costo, costo_normal, costo_promo,
+              precio_dia, precio_noche, activo, fecha_actualizacion,
+              fecha_costo_actualizado, fecha_precio_actualizado
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+            RETURNING id;`,
+      args: [
+        npInfo.nombre,
+        npInfo.categoria,
+        preventista,
+        npInfo.unidad,
+        npInfo.costoEf,
+        npInfo.cnVal,
+        npInfo.cpVal,
+        npInfo.precioVenta,
+        npInfo.precioVenta,
+        nowUtc,
+        nowUtc,
+        nowUtc,
+      ],
+    });
+  }
+
+  const createRes = await client.batch(createStmts, "write");
+  const recepcionId = Number(createRes[0].rows[0]?.id ?? createRes[0].lastInsertRowid);
+  const createdAt = createRes[0].rows[0]?.created_at
+    ? String(createRes[0].rows[0].created_at)
+    : nowUtc;
+
+  const createdProductIds = [];
+  for (let j = 0; j < newProductsQueue.length; j++) {
+    const r = createRes[1 + j];
+    const newPid = Number(r.rows[0]?.id ?? r.lastInsertRowid);
+    newProductsQueue[j].resolvedId = newPid;
+    createdProductIds.push(newPid);
+  }
+
+  // =========================================================================
+  // SUBREQUEST 3 — Escritura masiva transaccional (1 solo batch "write")
+  // =========================================================================
+  const writeStmts = [];
+  const insertedItemsMeta = [];
   let productosCreados = 0;
   let costosActualizados = 0;
   let preciosVentaActualizados = 0;
@@ -1656,7 +2011,6 @@ export async function guardarRecepcionWorker(client, body, usuario = "sistema") 
   let seqIdx = 0;
   const desgloseGrupos = new Map();
   const memoriaPendiente = [];
-  const memoriaPresentacionesDiferida = [];
 
   for (let i = 0; i < itemsCalc.length; i++) {
     const it = itemsCalc[i];
@@ -1672,17 +2026,19 @@ export async function guardarRecepcionWorker(client, body, usuario = "sistema") 
       nowUtc,
       usuario,
       prodsExistentesMap,
-      statements,
+      newProductsQueue,
+      statements: writeStmts,
       seqIdx: seqIdx++,
     });
     if (syncMain.creado) productosCreados++;
     if (syncMain.actualizado) costosActualizados++;
     if (syncMain.pvActualizado) preciosVentaActualizados++;
 
-    pushInsertReceptionItemStmtWorker(statements, {
+    pushInsertReceptionItemStmtWorker(writeStmts, insertedItemsMeta, {
+      recepcionId,
       codProv,
       descripcionComprobante: it.descripcion_comprobante,
-      productoIdRef: syncMain.productoIdRef,
+      productoId: syncMain.productoId,
       productoNombre: syncMain.productoNombre,
       esDesgFlag,
       cantidad: it.cantidad,
@@ -1695,7 +2051,7 @@ export async function guardarRecepcionWorker(client, body, usuario = "sistema") 
     });
     itemsGuardados++;
 
-    const presMemRefs = [];
+    const presMemItems = [];
     for (const pres of it._presentacionesCalc || []) {
       const costoPres = round2(pres.costo_unitario_final);
       const syncPres = prepararStatementsSincronizarCatalogoWorker({
@@ -1705,17 +2061,19 @@ export async function guardarRecepcionWorker(client, body, usuario = "sistema") 
         nowUtc,
         usuario,
         prodsExistentesMap,
-        statements,
+        newProductsQueue,
+        statements: writeStmts,
         seqIdx: seqIdx++,
       });
       if (syncPres.creado) productosCreados++;
       if (syncPres.actualizado) costosActualizados++;
       if (syncPres.pvActualizado) preciosVentaActualizados++;
 
-      pushInsertReceptionItemStmtWorker(statements, {
+      pushInsertReceptionItemStmtWorker(writeStmts, insertedItemsMeta, {
+        recepcionId,
         codProv,
         descripcionComprobante: it.descripcion_comprobante,
-        productoIdRef: syncPres.productoIdRef,
+        productoId: syncPres.productoId,
         productoNombre: syncPres.productoNombre,
         esDesgFlag: 2,
         cantidad: it.cantidad,
@@ -1728,18 +2086,18 @@ export async function guardarRecepcionWorker(client, body, usuario = "sistema") 
       });
       itemsGuardados++;
 
-      if (syncPres.productoIdRef !== null) {
-        presMemRefs.push({
-          producto_id_ref: syncPres.productoIdRef,
+      if (syncPres.productoId !== null) {
+        presMemItems.push({
+          producto_id: Number(syncPres.productoId),
           unidades_por_bulto: pres.unidades_por_bulto,
           tipo_costo: pres.tipo_costo,
         });
       }
     }
 
-    // Memoria de vínculos (solo cuando no es sin boleta)
-    if (!esSinBoleta && (syncMain.productoIdRef !== null || presMemRefs.length > 0)) {
-      if (esDesgFlag === 1 && syncMain.productoIdRef !== null) {
+    // Memoria de vínculos (todos los IDs ya están resueltos gracias a Subrequest 2)
+    if (!esSinBoleta && (syncMain.productoId !== null || presMemItems.length > 0)) {
+      if (esDesgFlag === 1 && syncMain.productoId !== null) {
         const gkey = String(
           it.grupo_desglose || `${codProv || ""}|${normalizarDescripcionWorker(it.descripcion_comprobante)}`
         );
@@ -1747,47 +2105,29 @@ export async function guardarRecepcionWorker(client, body, usuario = "sistema") 
         desgloseGrupos.get(gkey).push({
           codigo_proveedor: codProv,
           descripcion_comprobante: it.descripcion_comprobante,
-          producto_id_ref: syncMain.productoIdRef,
+          producto_id: Number(syncMain.productoId),
           producto_nombre: syncMain.productoNombre,
           cantidad: it.cantidad,
           cantidad_linea_original: Number(it.cantidad_linea_original || it.cantidad || 1),
           unidades_por_bulto: it.unidades_por_bulto,
           importe_prorrateado: it.importe_prorrateado,
         });
-      } else if (presMemRefs.length > 0) {
-        const tieneNuevoEnPres = presMemRefs.some(
-          (pm) => pm.producto_id_ref && typeof pm.producto_id_ref === "object"
-        );
-        if (!tieneNuevoEnPres) {
-          const desgJson = JSON.stringify({
+      } else if (presMemItems.length > 0) {
+        memoriaPendiente.push({
+          codigo_proveedor: codProv,
+          descripcion_comprobante: it.descripcion_comprobante,
+          producto_id: syncMain.productoId,
+          unidades_por_bulto: it.unidades_por_bulto,
+          desglose_json: JSON.stringify({
             tipo: "presentaciones",
-            items: presMemRefs.map((pm) => ({
-              producto_id: Number(pm.producto_id_ref),
-              unidades_por_bulto: pm.unidades_por_bulto,
-              tipo_costo: pm.tipo_costo,
-            })),
-          });
-          memoriaPendiente.push({
-            codigo_proveedor: codProv,
-            descripcion_comprobante: it.descripcion_comprobante,
-            producto_id_ref: syncMain.productoIdRef,
-            unidades_por_bulto: it.unidades_por_bulto,
-            desglose_json: desgJson,
-          });
-        } else {
-          memoriaPresentacionesDiferida.push({
-            codigo_proveedor: codProv,
-            descripcion_comprobante: it.descripcion_comprobante,
-            producto_id_ref: syncMain.productoIdRef,
-            unidades_por_bulto: it.unidades_por_bulto,
-            presMemRefs,
-          });
-        }
+            items: presMemItems,
+          }),
+        });
       } else {
         memoriaPendiente.push({
           codigo_proveedor: codProv,
           descripcion_comprobante: it.descripcion_comprobante,
-          producto_id_ref: syncMain.productoIdRef,
+          producto_id: syncMain.productoId,
           unidades_por_bulto: it.unidades_por_bulto,
           desglose_json: null,
         });
@@ -1795,128 +2135,139 @@ export async function guardarRecepcionWorker(client, body, usuario = "sistema") 
     }
   }
 
-  // Agregar memoria de códigos simples y presentaciones resueltas al batch atómico
-  const pushUpsertMemoriaStmt = (
-    targetStmts,
-    { codigo_proveedor, descripcion_comprobante, producto_id_ref, unidades_por_bulto, desglose_json }
-  ) => {
-    const descNorm = normalizarDescripcionWorker(descripcion_comprobante);
-    if (!descNorm) return;
-    const existingMem = codigo_proveedor
-      ? memPorCod.get(codigo_proveedor.toLowerCase())
-      : memPorDesc.get(descNorm);
-
-    const pidExpr = producto_id_ref && typeof producto_id_ref === "object"
-      ? "(SELECT id FROM productos WHERE nombre = ? COLLATE NOCASE LIMIT 1)"
-      : "?";
-    const pidArg = producto_id_ref && typeof producto_id_ref === "object"
-      ? producto_id_ref.nombreNuevo
-      : producto_id_ref;
-
-    if (existingMem) {
-      targetStmts.push({
-        sql: `UPDATE producto_proveedor_codigos
-              SET descripcion_normalizada = ?, producto_id = ${pidExpr}, unidades_por_bulto = ?, desglose_json = ?, updated_at = ?
-              WHERE id = ?;`,
-        args: [descNorm, pidArg, unidades_por_bulto, desglose_json, nowUtc, existingMem.id],
-      });
-    } else {
-      targetStmts.push({
-        sql: `INSERT INTO producto_proveedor_codigos (
-                preventista, codigo_proveedor, descripcion_normalizada,
-                producto_id, unidades_por_bulto, desglose_json, updated_at
-              )
-              VALUES (?, ?, ?, ${pidExpr}, ?, ?, ?);`,
-        args: [preventista, codigo_proveedor, descNorm, pidArg, unidades_por_bulto, desglose_json, nowUtc],
-      });
-    }
-  };
-
-  if (!esSinBoleta) {
-    for (const memItem of memoriaPendiente) {
-      pushUpsertMemoriaStmt(statements, memItem);
-    }
-
-    for (const aliasStmt of aliasUpsertStmts) {
-      statements.push(aliasStmt);
-    }
-  }
-
-  const batchRes = await client.batch(statements, "write");
-  const recepcionId = Number(batchRes[0].lastInsertRowid);
-
-  // Persistir memoria diferida de desgloses de combos o presentaciones con alta inline recién creada
-  if (!esSinBoleta && (desgloseGrupos.size > 0 || memoriaPresentacionesDiferida.length > 0)) {
-    const postStmts = [];
-    const resolveRefId = async (ref) => {
-      if (ref && typeof ref === "object") {
-        const rP = await client.execute({
-          sql: "SELECT id FROM productos WHERE nombre = ? COLLATE NOCASE LIMIT 1;",
-          args: [ref.nombreNuevo],
-        });
-        return rP.rows.length > 0 ? Number(rP.rows[0].id) : null;
-      }
-      return ref !== null && ref !== undefined ? Number(ref) : null;
-    };
-
+  // Convertir desgloseGrupos a memoriaPendiente (sin subrequests adicionales)
+  if (!esSinBoleta && desgloseGrupos.size > 0) {
     for (const subs of desgloseGrupos.values()) {
       const totalGrupoImp = subs.reduce((acc, s) => acc + s.importe_prorrateado, 0);
       const cantOrig = subs[0].cantidad_linea_original || 1;
-      const plantilla = [];
-      for (const s of subs) {
-        const resolvedPid = await resolveRefId(s.producto_id_ref);
-        const pct = totalGrupoImp > 0
-          ? Number(((s.importe_prorrateado / totalGrupoImp) * 100).toFixed(4))
-          : Number((100 / subs.length).toFixed(4));
-        plantilla.push({
-          producto_id: resolvedPid,
-          producto_nombre: s.producto_nombre,
-          multiplicador_cantidad: Number((s.cantidad / cantOrig).toFixed(4)),
-          unidades_por_bulto: s.unidades_por_bulto,
-          porcentaje_importe: pct,
-        });
-      }
+      const plantilla = subs.map((s) => ({
+        producto_id: s.producto_id,
+        producto_nombre: s.producto_nombre,
+        multiplicador_cantidad: Number((s.cantidad / cantOrig).toFixed(4)),
+        unidades_por_bulto: s.unidades_por_bulto,
+        porcentaje_importe:
+          totalGrupoImp > 0
+            ? Number(((s.importe_prorrateado / totalGrupoImp) * 100).toFixed(4))
+            : Number((100 / subs.length).toFixed(4)),
+      }));
       const primPid = plantilla.length === 1 ? plantilla[0].producto_id : null;
       const primBulto = plantilla.length === 1 ? plantilla[0].unidades_por_bulto : 1;
-      pushUpsertMemoriaStmt(postStmts, {
+      memoriaPendiente.push({
         codigo_proveedor: subs[0].codigo_proveedor,
         descripcion_comprobante: subs[0].descripcion_comprobante,
-        producto_id_ref: primPid,
+        producto_id: primPid,
         unidades_por_bulto: primBulto,
         desglose_json: JSON.stringify(plantilla),
       });
     }
+  }
 
-    for (const defPres of memoriaPresentacionesDiferida) {
-      const mainPid = await resolveRefId(defPres.producto_id_ref);
-      const resolvedPresItems = [];
-      for (const pm of defPres.presMemRefs) {
-        const rPid = await resolveRefId(pm.producto_id_ref);
-        if (rPid !== null) {
-          resolvedPresItems.push({
-            producto_id: rPid,
-            unidades_por_bulto: pm.unidades_por_bulto,
-            tipo_costo: pm.tipo_costo,
-          });
-        }
-      }
-      pushUpsertMemoriaStmt(postStmts, {
-        codigo_proveedor: defPres.codigo_proveedor,
-        descripcion_comprobante: defPres.descripcion_comprobante,
-        producto_id_ref: mainPid,
-        unidades_por_bulto: defPres.unidades_por_bulto,
-        desglose_json: resolvedPresItems.length > 0
-          ? JSON.stringify({ tipo: "presentaciones", items: resolvedPresItems })
-          : null,
-      });
+  // Deduplicar memoriaPendiente por clave (último ítem gana) y generar sentencias de upsert
+  if (!esSinBoleta) {
+    const dedupMem = new Map();
+    for (const memItem of memoriaPendiente) {
+      const descNorm = normalizarDescripcionWorker(memItem.descripcion_comprobante);
+      if (!descNorm) continue;
+      const key = memItem.codigo_proveedor
+        ? `c:${memItem.codigo_proveedor.toLowerCase()}`
+        : `d:${descNorm}`;
+      dedupMem.set(key, { ...memItem, descNorm });
     }
 
-    if (postStmts.length > 0) {
-      await client.batch(postStmts, "write");
+    for (const memItem of dedupMem.values()) {
+      const existingMem = memItem.codigo_proveedor
+        ? memPorCod.get(memItem.codigo_proveedor.toLowerCase())
+        : memPorDesc.get(memItem.descNorm);
+
+      if (existingMem) {
+        writeStmts.push({
+          sql: `UPDATE producto_proveedor_codigos
+                SET descripcion_normalizada = ?, producto_id = ?, unidades_por_bulto = ?, desglose_json = ?, updated_at = ?
+                WHERE id = ?;`,
+          args: [
+            memItem.descNorm,
+            memItem.producto_id,
+            memItem.unidades_por_bulto,
+            memItem.desglose_json,
+            nowUtc,
+            existingMem.id,
+          ],
+        });
+      } else {
+        writeStmts.push({
+          sql: `INSERT INTO producto_proveedor_codigos (
+                  preventista, codigo_proveedor, descripcion_normalizada,
+                  producto_id, unidades_por_bulto, desglose_json, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?);`,
+          args: [
+            preventista,
+            memItem.codigo_proveedor,
+            memItem.descNorm,
+            memItem.producto_id,
+            memItem.unidades_por_bulto,
+            memItem.desglose_json,
+            nowUtc,
+          ],
+        });
+      }
+    }
+
+    for (const aliasStmt of aliasUpsertStmts) {
+      writeStmts.push(aliasStmt);
     }
   }
 
-  const recepcion = await obtenerRecepcionPorIdWorker(client, recepcionId);
+  let writeRes;
+  try {
+    writeRes = await client.batch(writeStmts, "write");
+  } catch (err) {
+    // Limpieza best-effort de cabecera y productos creados en Subrequest 2 para evitar huérfanos
+    try {
+      const cleanupStmts = [
+        { sql: "DELETE FROM compras_recepciones_items WHERE recepcion_id = ?;", args: [recepcionId] },
+        { sql: "DELETE FROM compras_recepciones WHERE id = ?;", args: [recepcionId] },
+      ];
+      for (const newPid of createdProductIds) {
+        cleanupStmts.push({ sql: "DELETE FROM productos WHERE id = ?;", args: [newPid] });
+      }
+      await client.batch(cleanupStmts, "write");
+    } catch {
+      // ignorar fallo secundario de limpieza
+    }
+    throw err;
+  }
+
+  // Construir objeto recepcion en memoria con los IDs exactos devueltos por RETURNING id (0 subrequests extra)
+  const itemsOut = insertedItemsMeta.map((meta) => {
+    const r = writeRes[meta.stmtIdx];
+    const itemId = Number(r?.rows?.[0]?.id ?? r?.lastInsertRowid ?? 0);
+    return mapearFilaItemWorker({
+      id: itemId,
+      ...meta,
+    });
+  });
+
+  const recepcion = {
+    id: recepcionId,
+    fecha_recepcion: String(fechaRecepcion),
+    preventista: String(preventista),
+    es_sin_boleta: esSinBoleta,
+    emisor_razon_social: emisorRs,
+    emisor_cuit: emisorCuit,
+    tipo_comprobante: tipoComp,
+    numero_comprobante: numComp,
+    condicion_pago: condPago,
+    subtotal_raw: subtotalRawFinal,
+    impuestos_percepciones: impuestosPercep,
+    total_final: totalFinalEfectivo,
+    observaciones,
+    usuario,
+    created_at: createdAt,
+    cantidad_items: itemsOut.length,
+    items: itemsOut,
+  };
+
   const partesMsg = [
     `Recepción #${recepcionId} guardada`,
     `${costosActualizados} costo(s) actualizado(s)`,
@@ -2116,8 +2467,8 @@ export async function eliminarRecepcionWorker(client, recepcionId) {
   };
 }
 
-async function prepararStatementsUpsertAliasWorker(
-  client,
+function prepararStatementsUpsertAliasDesdeFilasWorker(
+  aliasesRows,
   { preventista, cuit, razon_social_patron, palabras_clave, forzarPatron = false }
 ) {
   const prev = String(preventista || "").trim();
@@ -2133,17 +2484,11 @@ async function prepararStatementsUpsertAliasWorker(
     return [];
   }
 
+  const rows = Array.isArray(aliasesRows) ? aliasesRows : [];
+
   if (cuitNorm) {
-    const rsCuit = await client.execute({
-      sql: `SELECT id, preventista_real, cuit, razon_social_patron, palabras_clave
-            FROM proveedor_aliases
-            WHERE REPLACE(REPLACE(COALESCE(cuit, ''), '-', ''), ' ', '') = ?
-            ORDER BY id ASC
-            LIMIT 1;`,
-      args: [cuitNorm],
-    });
-    if (rsCuit.rows.length > 0) {
-      const row = rsCuit.rows[0];
+    const row = rows.find((r) => String(r.cuit || "").replace(/[-\s]/g, "") === cuitNorm);
+    if (row) {
       const eid = Number(row.id);
       const oldPrev = String(row.preventista_real || "").trim();
       const oldRs = row.razon_social_patron && String(row.razon_social_patron).trim()
@@ -2181,16 +2526,9 @@ async function prepararStatementsUpsertAliasWorker(
   }
 
   if (!cuitNorm && rsNorm) {
-    const rsPat = await client.execute({
-      sql: `SELECT id, cuit, palabras_clave
-            FROM proveedor_aliases
-            WHERE LOWER(TRIM(COALESCE(razon_social_patron, ''))) = LOWER(TRIM(?))
-            ORDER BY id ASC
-            LIMIT 1;`,
-      args: [rsNorm],
-    });
-    if (rsPat.rows.length > 0) {
-      const row = rsPat.rows[0];
+    const rsLow = rsNorm.trim().toLowerCase();
+    const row = rows.find((r) => String(r.razon_social_patron || "").trim().toLowerCase() === rsLow);
+    if (row) {
       const eid = Number(row.id);
       const oldCuit = normalizarCuitWorker(row.cuit);
       const oldKw = row.palabras_clave && String(row.palabras_clave).trim()
@@ -2216,19 +2554,19 @@ async function prepararStatementsUpsertAliasWorker(
     }
   }
 
-  const rsEx = await client.execute({
-    sql: `SELECT id, palabras_clave
-          FROM proveedor_aliases
-          WHERE LOWER(TRIM(preventista_real)) = LOWER(TRIM(?))
-            AND COALESCE(cuit, '') = COALESCE(?, '')
-            AND LOWER(TRIM(COALESCE(razon_social_patron, ''))) = LOWER(TRIM(COALESCE(?, '')))
-          LIMIT 1;`,
-    args: [prev, cuitNorm, rsNorm],
-  });
-  if (rsEx.rows.length > 0) {
-    const eid = Number(rsEx.rows[0].id);
-    const oldKw = rsEx.rows[0].palabras_clave && String(rsEx.rows[0].palabras_clave).trim()
-      ? String(rsEx.rows[0].palabras_clave).trim()
+  const prevLow = prev.toLowerCase();
+  const cuitCmp = cuitNorm || "";
+  const rsLowCmp = (rsNorm || "").trim().toLowerCase();
+  const rowEx = rows.find(
+    (r) =>
+      String(r.preventista_real || "").trim().toLowerCase() === prevLow &&
+      String(r.cuit || "") === cuitCmp &&
+      String(r.razon_social_patron || "").trim().toLowerCase() === rsLowCmp
+  );
+  if (rowEx) {
+    const eid = Number(rowEx.id);
+    const oldKw = rowEx.palabras_clave && String(rowEx.palabras_clave).trim()
+      ? String(rowEx.palabras_clave).trim()
       : null;
     const newKw = kwNorm !== null ? kwNorm : oldKw;
     return [
@@ -2246,6 +2584,13 @@ async function prepararStatementsUpsertAliasWorker(
       args: [prev, cuitNorm, rsNorm, kwNorm],
     },
   ];
+}
+
+async function prepararStatementsUpsertAliasWorker(client, opts) {
+  const rs = await client.execute(
+    "SELECT id, preventista_real, cuit, razon_social_patron, palabras_clave FROM proveedor_aliases ORDER BY id ASC;"
+  );
+  return prepararStatementsUpsertAliasDesdeFilasWorker(rs.rows, opts);
 }
 
 export async function listarAliasesPreventistasWorker(client) {

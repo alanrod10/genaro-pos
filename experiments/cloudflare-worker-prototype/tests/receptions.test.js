@@ -766,3 +766,330 @@ test("Worker Paridad Mig 018: Aliases, extracción mockeada, prorrateo exacto, d
   assert.equal(Number(p121AfterErrRs.rows[0].costo), 3900);
   assert.equal(Number(p121AfterErrRs.rows[0].precio_dia), 5200);
 });
+
+test("Worker Regresión Subrequests O(1): POST /api/receptions y POST /api/receptions/extract con 25 ítems + presentaciones + 2 productos nuevos", async () => {
+  const { createClient: createWebClient } = await import("@libsql/client/web");
+
+  // 1. Verificar que @libsql/client/web envía cada batch ("read" y "write") en 1 único fetch() a /v2/pipeline
+  const pipelineFetches = [];
+  const mockPipelineFetch = async (input, init) => {
+    const u = typeof input === "string" ? input : input.url;
+    const bodyText = init?.body ? String(init.body) : (input instanceof Request ? await input.clone().text() : "");
+    const parsedBody = bodyText ? JSON.parse(bodyText) : null;
+    pipelineFetches.push({ url: u, reqTypes: (parsedBody?.requests || []).map((r) => r.type) });
+    const results = (parsedBody?.requests || []).map((r) => {
+      if (r.type === "batch") {
+        return {
+          type: "ok",
+          response: {
+            type: "batch",
+            result: {
+              step_results: r.batch.steps.map(() => ({
+                cols: [{ name: "id" }],
+                rows: [[{ type: "integer", value: "1" }]],
+                affected_row_count: 1,
+                last_insert_rowid: "1",
+              })),
+              step_errors: r.batch.steps.map(() => null),
+            },
+          },
+        };
+      }
+      return { type: "ok", response: { type: r.type } };
+    });
+    return new Response(JSON.stringify({ baton: null, base_url: null, results }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+  const webClient = createWebClient({
+    url: "https://mock-turso.example.turso.io",
+    authToken: "mock-token",
+    fetch: mockPipelineFetch,
+  });
+  await webClient.batch(["SELECT 1", "SELECT 2", "SELECT 3"], "read");
+  await webClient.batch(["INSERT INTO t VALUES (1)", "UPDATE t SET x = 2"], "write");
+  assert.equal(pipelineFetches.length, 2, "Cada batch (read/write) debe consumir exactamente 1 fetch HTTP");
+  assert.ok(pipelineFetches[0].url.endsWith("/v2/pipeline"));
+  assert.ok(pipelineFetches[1].url.endsWith("/v2/pipeline"));
+
+  // 2. Preparar base en memoria con 23 productos principales + 5 productos de presentación (28 existentes)
+  const rawDbClient = createClient({ url: ":memory:" });
+  await inicializarEsquemaCompleto(rawDbClient);
+  await poblarDatosPrueba(rawDbClient);
+
+  const fechaPrecioBase = "2026-08-01T10:00:00Z";
+  const seedStmts = [];
+  for (let i = 1; i <= 23; i++) {
+    const pid = 500 + i;
+    const costoBase = 1000 + i * 10;
+    const pvpBase = 1500 + i * 20;
+    seedStmts.push({
+      sql: `INSERT INTO productos (
+              id, nombre, categoria, proveedor, unidad,
+              costo, costo_normal, costo_promo, precio_dia, precio_noche,
+              activo, fecha_costo_actualizado, fecha_precio_actualizado
+            )
+            VALUES (?, ?, 'Almacén', 'General', 'Unidad', ?, ?, NULL, ?, ?, 1, ?, ?);`,
+      args: [pid, `Prod Yaguar ${i}`, costoBase, costoBase, pvpBase, pvpBase, fechaPrecioBase, fechaPrecioBase],
+    });
+  }
+  for (let p = 1; p <= 5; p++) {
+    const presPid = 600 + p;
+    seedStmts.push({
+      sql: `INSERT INTO productos (
+              id, nombre, categoria, proveedor, unidad,
+              costo, costo_normal, costo_promo, precio_dia, precio_noche,
+              activo, fecha_costo_actualizado, fecha_precio_actualizado
+            )
+            VALUES (?, ?, 'Almacén', 'General', 'Unidad', 100, 100, NULL, 200, 200, 1, ?, ?);`,
+      args: [presPid, `Pres Unidad Yaguar ${p}`, fechaPrecioBase, fechaPrecioBase],
+    });
+  }
+  await rawDbClient.batch(seedStmts, "write");
+
+  // Wrapper instrumentado para contar subrequests reales a Turso (cada execute o batch = 1 subrequest HTTP)
+  const counter = { execute: 0, batch: 0, total: 0, log: [] };
+  const resetCounter = () => {
+    counter.execute = 0;
+    counter.batch = 0;
+    counter.total = 0;
+    counter.log = [];
+  };
+  const countedClient = {
+    async execute(stmt) {
+      counter.execute += 1;
+      counter.total += 1;
+      counter.log.push({ type: "execute" });
+      return rawDbClient.execute(stmt);
+    },
+    async batch(stmts, mode) {
+      counter.batch += 1;
+      counter.total += 1;
+      counter.log.push({ type: "batch", mode, count: stmts.length });
+      return rawDbClient.batch(stmts, mode);
+    },
+  };
+
+  const jwtSecret = crypto.randomBytes(32);
+  const serverSecret = crypto.randomBytes(32);
+  const scramServer = new ScramServer(new Map(), serverSecret);
+  const adminToken = generarJwt("alan", "admin", jwtSecret, 3600);
+
+  const dispatchCounted = async (method, path, body = null, envExtra = {}) => {
+    const env = {
+      JWT_SECRET: jwtSecret,
+      SCRAM_SERVER_SECRET: serverSecret,
+      ...envExtra,
+    };
+    const req = new Request(`http://127.0.0.1:8787${path}`, {
+      method,
+      headers: new Headers({
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminToken}`,
+      }),
+      body: body !== null ? JSON.stringify(body) : undefined,
+    });
+    const resp = await handleRequest(req, env, countedClient, scramServer);
+    const data = await resp.json().catch(() => ({}));
+    return { status: resp.status, data };
+  };
+
+  // 3. Construir factura grande de 25 ítems: 23 existentes (5 con presentaciones) + 2 productos nuevos
+  const items25 = [];
+  let sumRaw = 0;
+  for (let i = 1; i <= 23; i++) {
+    const pid = 500 + i;
+    const impRaw = 2400 + i * 100;
+    sumRaw += impRaw;
+    const pvpBase = 1500 + i * 20;
+    // Ítems impares cambian PVP (+150); ítems pares mantienen exactamente el mismo PVP
+    const pvpEnviado = i % 2 === 1 ? pvpBase + 150 : pvpBase;
+    const itemObj = {
+      incluido: true,
+      codigo_proveedor: `YAG-${String(i).padStart(3, "0")}`,
+      descripcion_comprobante: `ARTICULO YAGUAR ${i} X2`,
+      producto_id: pid,
+      cantidad: 2,
+      unidades_por_bulto: 1,
+      importe_linea_raw: impRaw,
+      tipo_costo: "normal",
+      precio_venta: pvpEnviado,
+      actualizar_catalogo: true,
+      activar_preventista: true,
+    };
+    if (i <= 5) {
+      itemObj.presentaciones = [
+        {
+          producto_id: 600 + i,
+          unidades_por_bulto: 12,
+          tipo_costo: "normal",
+          precio_venta: i === 1 ? 250 : 200, // solo pres #1 cambia PVP
+          actualizar_catalogo: true,
+          activar_preventista: true,
+        },
+      ];
+    }
+    items25.push(itemObj);
+  }
+
+  // + 2 productos nuevos inline (ítems #24 y #25)
+  items25.push({
+    incluido: true,
+    codigo_proveedor: "YAG-024",
+    descripcion_comprobante: "NUEVO YAGUAR ALFA X6",
+    crear_producto_nuevo: {
+      nombre: "Nuevo Yaguar Alfa",
+      categoria: "Almacén",
+      unidad: "Unidad",
+      precio_venta: 1950,
+    },
+    cantidad: 1,
+    unidades_por_bulto: 6,
+    importe_linea_raw: 7200,
+    tipo_costo: "normal",
+  });
+  sumRaw += 7200;
+
+  items25.push({
+    incluido: true,
+    codigo_proveedor: "YAG-025",
+    descripcion_comprobante: "NUEVO YAGUAR BETA X10",
+    crear_producto_nuevo: {
+      nombre: "Nuevo Yaguar Beta",
+      categoria: "Almacén",
+      unidad: "Unidad",
+      precio_venta: 1250,
+    },
+    cantidad: 1,
+    unidades_por_bulto: 10,
+    importe_linea_raw: 8500,
+    tipo_costo: "normal",
+  });
+  sumRaw += 8500;
+
+  // Total final con percepción/impuesto extra para ejercitar prorrateo exacto al centavo
+  const totalFinalFactura = Number((sumRaw + 1735.47).toFixed(2));
+
+  resetCounter();
+  const saveBig = await dispatchCounted("POST", "/api/receptions", {
+    fecha_recepcion: "2026-12-07",
+    preventista: "Yaguar",
+    emisor_razon_social: "SUPERMERCADOS MAYORISTAS YAGUAR S.A.",
+    emisor_cuit: "30-61122334-9",
+    tipo_comprobante: "FACTURA B",
+    numero_comprobante: "0012-00099881",
+    condicion_pago: "Transferencia",
+    total_final: totalFinalFactura,
+    recordar_alias: true,
+    items: items25,
+  });
+
+  assert.equal(saveBig.status, 201);
+  assert.ok(
+    counter.total <= 5,
+    `POST /api/receptions con 25 ítems + 5 presentaciones + 2 nuevos debe consumir <= 5 subrequests (consumió ${counter.total})`
+  );
+  assert.equal(counter.total, 3, `Esperado exactamente 3 subrequests batch en guardado (fue ${counter.total})`);
+
+  // Verificar persistencia completa
+  assert.equal(saveBig.data.productos_creados, 2);
+  assert.equal(saveBig.data.costos_actualizados, 28); // 23 principales + 5 presentaciones
+  assert.equal(saveBig.data.precios_venta_actualizados, 13); // 12 impares (1..23) + 1 presentación (#1)
+  assert.equal(saveBig.data.items_guardados, 30); // 25 principales + 5 presentaciones (es_desglose=2)
+
+  const bigRecId = saveBig.data.recepcion.id;
+  const sumProrrRs = await rawDbClient.execute({
+    sql: "SELECT ROUND(SUM(importe_prorrateado), 2) as sum_prorr, COUNT(*) as cnt FROM compras_recepciones_items WHERE recepcion_id = ?;",
+    args: [bigRecId],
+  });
+  assert.equal(Number(sumProrrRs.rows[0].sum_prorr), totalFinalFactura);
+  assert.equal(Number(sumProrrRs.rows[0].cnt), 30);
+
+  // Verificar PVP + fecha_precio_actualizado selectiva
+  const p501Rs = await rawDbClient.execute("SELECT proveedor, precio_dia, fecha_precio_actualizado FROM productos WHERE id = 501;");
+  assert.equal(p501Rs.rows[0].proveedor, "Yaguar");
+  assert.equal(Number(p501Rs.rows[0].precio_dia), 1670); // 1520 + 150
+  assert.notEqual(p501Rs.rows[0].fecha_precio_actualizado, fechaPrecioBase);
+
+  const p502Rs = await rawDbClient.execute("SELECT proveedor, precio_dia, fecha_precio_actualizado FROM productos WHERE id = 502;");
+  assert.equal(p502Rs.rows[0].proveedor, "Yaguar");
+  assert.equal(Number(p502Rs.rows[0].precio_dia), 1540); // sin cambios
+  assert.equal(p502Rs.rows[0].fecha_precio_actualizado, fechaPrecioBase);
+
+  const p601Rs = await rawDbClient.execute("SELECT proveedor, precio_dia, fecha_precio_actualizado FROM productos WHERE id = 601;");
+  assert.equal(p601Rs.rows[0].proveedor, "Yaguar");
+  assert.equal(Number(p601Rs.rows[0].precio_dia), 250);
+  assert.notEqual(p601Rs.rows[0].fecha_precio_actualizado, fechaPrecioBase);
+
+  const p602Rs = await rawDbClient.execute("SELECT proveedor, precio_dia, fecha_precio_actualizado FROM productos WHERE id = 602;");
+  assert.equal(p602Rs.rows[0].proveedor, "Yaguar");
+  assert.equal(Number(p602Rs.rows[0].precio_dia), 200);
+  assert.equal(p602Rs.rows[0].fecha_precio_actualizado, fechaPrecioBase);
+
+  // Verificar memoria guardada para los 25 códigos
+  const memCntRs = await rawDbClient.execute(
+    "SELECT COUNT(*) as cnt FROM producto_proveedor_codigos WHERE LOWER(TRIM(preventista)) = 'yaguar';"
+  );
+  assert.equal(Number(memCntRs.rows[0].cnt), 25);
+
+  // 4. Test POST /api/receptions/extract con 25 ítems memorizados (+ 5 presentaciones): <= 3 subrequests DB tras Gemini
+  const mockBigExtract = {
+    emisor_razon_social: "SUPERMERCADOS MAYORISTAS YAGUAR S.A.",
+    emisor_cuit: "30-61122334-9",
+    tipo_comprobante: "FACTURA B",
+    numero_comprobante: "0012-00099881",
+    condicion_pago: "Transferencia",
+    subtotal_items: sumRaw,
+    impuestos_percepciones: 1735.47,
+    total_final: totalFinalFactura,
+    items: items25.map((it) => ({
+      codigo_proveedor: it.codigo_proveedor,
+      descripcion: it.descripcion_comprobante,
+      cantidad: it.cantidad,
+      importe_linea: it.importe_linea_raw,
+      es_informativo_cero: false,
+    })),
+  };
+
+  let dbCallsBeforeGemini = 0;
+  let dbCallsAfterGemini = 0;
+  let geminiCalled = false;
+  const geminiFetchCounted = async () => {
+    dbCallsBeforeGemini = counter.total;
+    geminiCalled = true;
+    return makeGeminiMockFetch(mockBigExtract)();
+  };
+
+  resetCounter();
+  const extBig = await dispatchCounted(
+    "POST",
+    "/api/receptions/extract",
+    { files: [{ mime_type: "image/jpeg", data_base64: SAMPLE_B64 }] },
+    { GEMINI_API_KEY: "test-key", GEMINI_FETCH: geminiFetchCounted }
+  );
+  dbCallsAfterGemini = counter.total - dbCallsBeforeGemini;
+
+  assert.equal(geminiCalled, true);
+  assert.equal(extBig.status, 200);
+  assert.ok(
+    dbCallsAfterGemini <= 3,
+    `POST /api/receptions/extract tras Gemini con 25 ítems debe consumir <= 3 subrequests DB (consumió ${dbCallsAfterGemini})`
+  );
+  assert.equal(dbCallsAfterGemini, 2, `Esperado exactamente 2 subrequests DB post-Gemini (fue ${dbCallsAfterGemini})`);
+  assert.equal(counter.total, 3, `Esperado exactamente 3 subrequests DB totales en extract (fue ${counter.total})`);
+
+  assert.equal(extBig.data.preventista_sugerido, "Yaguar");
+  assert.equal(extBig.data.alias_encontrado, true);
+  assert.equal(extBig.data.posible_duplicado, true);
+  assert.equal(extBig.data.items.length, 25);
+  for (let i = 0; i < 25; i++) {
+    assert.equal(extBig.data.items[i].vinculo_memorizado, true, `Ítem #${i + 1} debe venir memorizado`);
+    assert.ok(extBig.data.items[i].producto_id > 0, `Ítem #${i + 1} debe tener producto_id hidratado`);
+    if (i < 5) {
+      assert.equal(extBig.data.items[i].presentaciones_sugeridas.length, 1);
+      assert.equal(extBig.data.items[i].presentaciones_sugeridas[0].producto_id, 601 + i);
+      assert.ok(extBig.data.items[i].presentaciones_sugeridas[0].costo_unitario_final > 0);
+    }
+  }
+});
