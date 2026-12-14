@@ -487,7 +487,7 @@ def cargar_gastos_turso(
                origen_fondos, metodo_pago, anulado
         FROM gastos_retiros
         {condicion}
-        ORDER BY fecha_hora_utc DESC, id DESC
+        ORDER BY replace(substr(fecha_hora_utc, 1, 19), 'T', ' ') DESC, id DESC
     """
     with _conexion(conn) as conexion:
         filas = conexion.execute(query).fetchall()
@@ -761,8 +761,8 @@ def calcular_arqueo_diario_turso(fecha_objetivo: str, conn=None) -> dict:
                 SELECT monto_efectivo, monto_transferencia, total_venta
                 FROM tickets
                 WHERE anulado = 0
-                  AND fecha_hora_utc >= ?
-                  AND fecha_hora_utc < ?
+                  AND replace(substr(fecha_hora_utc, 1, 19), 'T', ' ') >= ?
+                  AND replace(substr(fecha_hora_utc, 1, 19), 'T', ' ') < ?
                 """,
                 (inicio_utc, fin_utc),
             ).fetchall()

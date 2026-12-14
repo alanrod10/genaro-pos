@@ -1,6 +1,12 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
-import { ItemVentaInput, TicketDetalle, TicketResumen } from "../types/sales";
+import {
+  ItemVentaInput,
+  TicketDetalle,
+  TicketResumen,
+  VentasHistorialResumen,
+} from "../types/sales";
 import { getApiClient, obtenerSesionGuardada } from "../services/api";
+import { fechaHoyJujuy } from "../utils/date";
 
 interface SalesHistoryAdminProps {
   onAddToast: (mensaje: string, tipo?: "info" | "success" | "warning" | "error") => void;
@@ -11,13 +17,16 @@ export const SalesHistoryAdmin: React.FC<SalesHistoryAdminProps> = ({
   onAddToast,
   isDemo,
 }) => {
-  // Lista de ventas
+  // Lista de ventas y resumen global filtrado
   const [ventas, setVentas] = useState<TicketResumen[]>([]);
+  const [resumenBackend, setResumenBackend] = useState<VentasHistorialResumen | null>(null);
+  const [totalRegistros, setTotalRegistros] = useState<number>(0);
   const [isLoading, setIsLoading] = useState<boolean>(false);
+  const [isLoadingMore, setIsLoadingMore] = useState<boolean>(false);
 
-  // Filtros
+  // Filtros (con API real inicia en el día local de Jujuy para no cargar Todas por defecto)
   const [busqueda, setBusqueda] = useState<string>("");
-  const [filtroFecha, setFiltroFecha] = useState<string>("");
+  const [filtroFecha, setFiltroFecha] = useState<string>(() => (isDemo ? "" : fechaHoyJujuy()));
   const [filtroMetodo, setFiltroMetodo] = useState<string>("TODOS");
   const [mostrarAnuladas, setMostrarAnuladas] = useState<boolean>(true);
 
@@ -38,6 +47,7 @@ export const SalesHistoryAdmin: React.FC<SalesHistoryAdminProps> = ({
   const [isSavingItemEdit, setIsSavingItemEdit] = useState<boolean>(false);
 
   const isMountedRef = useRef(true);
+  const requestSeqRef = useRef(0);
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
@@ -47,6 +57,7 @@ export const SalesHistoryAdmin: React.FC<SalesHistoryAdminProps> = ({
 
   // Carga de historial desde la API (Real o Demo)
   const cargarHistorial = useCallback(async () => {
+    const seq = ++requestSeqRef.current;
     setIsLoading(true);
     const api = getApiClient();
     try {
@@ -56,22 +67,77 @@ export const SalesHistoryAdmin: React.FC<SalesHistoryAdminProps> = ({
         busqueda.trim() || undefined,
         mostrarAnuladas
       );
-      if (!isMountedRef.current) return;
+      if (!isMountedRef.current || seq !== requestSeqRef.current) return;
       if (res.status === 200 && res.data) {
         setVentas(res.data.ventas);
+        setResumenBackend(res.data.resumen ?? null);
+        setTotalRegistros(
+          res.data.resumen?.total_registros ?? res.data.total ?? res.data.ventas.length
+        );
       } else {
         onAddToast(res.error || "Error al cargar historial de ventas.", "error");
       }
     } catch (err: unknown) {
-      if (!isMountedRef.current) return;
+      if (!isMountedRef.current || seq !== requestSeqRef.current) return;
       const msg = err instanceof Error ? err.message : "Error de red al consultar ventas.";
       onAddToast(msg, "error");
     } finally {
-      if (isMountedRef.current) {
+      if (isMountedRef.current && seq === requestSeqRef.current) {
         setIsLoading(false);
       }
     }
   }, [filtroFecha, filtroMetodo, busqueda, mostrarAnuladas, onAddToast]);
+
+  const cargarMasVentas = useCallback(async () => {
+    if (isLoading || isLoadingMore || ventas.length >= totalRegistros) return;
+    const seq = requestSeqRef.current;
+    setIsLoadingMore(true);
+    const api = getApiClient();
+    try {
+      const res = await api.obtenerHistorialVentas(
+        filtroFecha || undefined,
+        filtroMetodo !== "TODOS" ? filtroMetodo : undefined,
+        busqueda.trim() || undefined,
+        mostrarAnuladas,
+        { offset: ventas.length }
+      );
+      if (!isMountedRef.current || seq !== requestSeqRef.current) return;
+      if (res.status === 200 && res.data) {
+        const nuevosItems = res.data.ventas || [];
+        setVentas((prev) => {
+          const vistos = new Set(prev.map((item) => item.ticket_id));
+          const anexar = nuevosItems.filter((item) => !vistos.has(item.ticket_id));
+          return [...prev, ...anexar];
+        });
+        if (res.data.resumen) {
+          setResumenBackend(res.data.resumen);
+          setTotalRegistros(res.data.resumen.total_registros);
+        } else if (typeof res.data.total === "number") {
+          setTotalRegistros(res.data.total);
+        }
+      } else {
+        onAddToast(res.error || "Error al cargar más ventas.", "error");
+      }
+    } catch (err: unknown) {
+      if (!isMountedRef.current || seq !== requestSeqRef.current) return;
+      const msg = err instanceof Error ? err.message : "Error de red al paginar ventas.";
+      onAddToast(msg, "error");
+    } finally {
+      if (isMountedRef.current && seq === requestSeqRef.current) {
+        setIsLoadingMore(false);
+      }
+    }
+  }, [
+    isLoading,
+    isLoadingMore,
+    ventas.length,
+    totalRegistros,
+    filtroFecha,
+    filtroMetodo,
+    busqueda,
+    mostrarAnuladas,
+    onAddToast,
+  ]);
 
   useEffect(() => {
     cargarHistorial();
@@ -191,8 +257,19 @@ export const SalesHistoryAdmin: React.FC<SalesHistoryAdminProps> = ({
     }
   };
 
-  // Métricas de ventas filtradas
+  // Métricas de ventas filtradas: prioriza resumen precalculado en SQL por el backend
+  // (sobre el universo completo sin truncar), con fallback local solo para modo Demo.
   const metricas = useMemo(() => {
+    if (resumenBackend) {
+      return {
+        totalFacturado: resumenBackend.total_facturado,
+        totalEfvo: resumenBackend.total_efectivo,
+        totalTransf: resumenBackend.total_transferencia,
+        cantActivas: resumenBackend.cant_activas,
+        cantAnuladas: resumenBackend.cant_anuladas,
+      };
+    }
+
     const activas = ventas.filter((v) => !v.anulado);
     const anuladas = ventas.filter((v) => v.anulado);
 
@@ -207,7 +284,7 @@ export const SalesHistoryAdmin: React.FC<SalesHistoryAdminProps> = ({
       cantActivas: activas.length,
       cantAnuladas: anuladas.length,
     };
-  }, [ventas]);
+  }, [ventas, resumenBackend]);
 
   return (
     <div className="sales-history-container" data-testid="sales-history-container">
@@ -249,13 +326,7 @@ export const SalesHistoryAdmin: React.FC<SalesHistoryAdminProps> = ({
             <button
               type="button"
               className="btn-quick-today"
-              onClick={() => {
-                const now = new Date();
-                const pad = (n: number) => String(n).padStart(2, "0");
-                setFiltroFecha(
-                  `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`
-                );
-              }}
+              onClick={() => setFiltroFecha(fechaHoyJujuy())}
               data-testid="btn-sales-today"
             >
               Hoy
@@ -510,6 +581,39 @@ export const SalesHistoryAdmin: React.FC<SalesHistoryAdminProps> = ({
           </div>
         ))}
       </div>
+
+      {/* Contador de paginación y botón Cargar más */}
+      {ventas.length > 0 && (
+        <div
+          className="sales-pagination-footer"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "12px",
+            marginTop: "14px",
+            padding: "10px 14px",
+            borderRadius: "10px",
+            background: "var(--bg-surface, rgba(148, 163, 184, 0.08))",
+          }}
+          data-testid="sales-pagination-footer"
+        >
+          <span className="text-muted" data-testid="sales-pagination-counter">
+            Mostrando {ventas.length} de {Math.max(ventas.length, totalRegistros)} tickets
+          </span>
+          {ventas.length < totalRegistros && (
+            <button
+              type="button"
+              className="btn-refresh"
+              onClick={cargarMasVentas}
+              disabled={isLoadingMore || isLoading}
+              data-testid="btn-load-more-sales"
+            >
+              {isLoadingMore ? "Cargando..." : "Cargar más"}
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Modal Detalle Exhaustivo del Ticket */}
       {selectedTicketId && (

@@ -613,16 +613,22 @@ export async function handleRequest(request, env, dbClient, scramServer) {
       const busqueda = url.searchParams.get("busqueda");
       const incluirAnuladasParam = url.searchParams.get("incluir_anuladas");
       const incluirAnuladas = incluirAnuladasParam === null ? true : incluirAnuladasParam === "true";
-      const limit = parseInt(url.searchParams.get("limit") || "50", 10);
-      const ventas = await listarVentas(dbClient, {
+      const rawLimit = url.searchParams.get("limit") ?? url.searchParams.get("limite");
+      const parsedLimit = rawLimit !== null && rawLimit !== "" ? parseInt(rawLimit, 10) : NaN;
+      const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? parsedLimit : (fecha ? 500 : 100);
+      const rawOffset = url.searchParams.get("offset");
+      const parsedOffset = rawOffset !== null && rawOffset !== "" ? parseInt(rawOffset, 10) : 0;
+      const offset = Number.isFinite(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0;
+      const resultado = await listarVentas(dbClient, {
         fecha,
         ticket_id: ticketId,
         metodo_pago: metodoPago,
         busqueda,
         incluir_anuladas: incluirAnuladas,
         limit,
+        offset,
       });
-      return jsonResponse({ total: ventas.length, ventas });
+      return jsonResponse(resultado);
     }
 
     // 12. POST /api/sales/:ticket_id/anular

@@ -516,11 +516,23 @@ class TicketDetalleOut(BaseModel):
     auditoria: List[VentaAuditoriaOut] = []
 
 
+class VentasHistorialResumenOut(BaseModel):
+    """Totales agregados sobre el universo completo filtrado (sin truncar por LIMIT)."""
+
+    total_registros: int
+    cant_activas: int
+    cant_anuladas: int
+    total_facturado: int
+    total_efectivo: int
+    total_transferencia: int
+
+
 class VentasHistorialResponse(BaseModel):
     """Respuesta paginada o filtrada del historial de ventas."""
 
     total: int
     ventas: List[TicketResumenOut]
+    resumen: Optional[VentasHistorialResumenOut] = None
 
 
 class AnularVentaIn(BaseModel):

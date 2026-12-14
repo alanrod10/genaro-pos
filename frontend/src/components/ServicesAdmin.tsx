@@ -7,6 +7,9 @@ import {
 } from "../types/services";
 import { getApiClient, isReadOnlySmokeActive } from "../services/api";
 import { guardarServicioColaLocal } from "../services/db";
+import { fechaHoyJujuy } from "../utils/date";
+
+export { fechaHoyJujuy };
 
 export const PLATAFORMAS_ORIGEN = [
   "PREPAY",
@@ -55,16 +58,6 @@ export function calcularRecargoPorServicio(
     return tieneCargaPrepayPreviaHoy ? 0 : CARGO_PREPAY_PRIMERA_JORNADA;
   }
   return calcularRecargoAutomatico(monto);
-}
-
-/** Fecha de hoy (YYYY-MM-DD) en America/Argentina/Jujuy, no en UTC ni en la zona del dispositivo. */
-export function fechaHoyJujuy(ahora: Date = new Date()): string {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: "America/Argentina/Jujuy",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(ahora);
 }
 
 /** Breakpoint en píxeles coincidente con el responsive de index.css (@media max-width: 800px). */

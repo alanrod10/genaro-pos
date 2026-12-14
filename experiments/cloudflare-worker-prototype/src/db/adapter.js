@@ -1665,43 +1665,78 @@ export async function registrarVentaIdempotente(client, { ticket, items, usuario
 
 export async function listarVentas(
   client,
-  { fecha = null, ticket_id = null, metodo_pago = null, busqueda = null, incluir_anuladas = true, limit = 50 } = {}
+  {
+    fecha = null,
+    ticket_id = null,
+    metodo_pago = null,
+    busqueda = null,
+    incluir_anuladas = true,
+    limit = null,
+    offset = 0,
+  } = {}
 ) {
-  let sql = `
+  let baseWhere = "WHERE 1=1";
+  const baseArgs = [];
+  if (ticket_id) {
+    baseWhere += " AND t.id = ?";
+    baseArgs.push(ticket_id);
+  }
+  if (metodo_pago && metodo_pago !== "TODOS") {
+    baseWhere += " AND t.metodo_pago = ?";
+    baseArgs.push(metodo_pago.toUpperCase());
+  }
+  if (fecha) {
+    const { desdeUtc, hastaUtc } = obtenerRangoUtcDiaJujuy(fecha);
+    baseWhere += " AND t.fecha_hora_utc >= ? AND t.fecha_hora_utc <= ?";
+    baseArgs.push(desdeUtc, hastaUtc);
+  }
+  if (busqueda && String(busqueda).trim()) {
+    const q = `%${String(busqueda).trim()}%`;
+    baseWhere +=
+      " AND (t.id LIKE ? OR EXISTS (SELECT 1 FROM ticket_items ti2 WHERE ti2.ticket_id = t.id AND ti2.producto_nombre LIKE ?))";
+    baseArgs.push(q, q);
+  }
+
+  const defaultLimit = fecha ? 500 : 100;
+  const parsedLimit = limit !== null && limit !== undefined ? Number(limit) : NaN;
+  const effectiveLimit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.trunc(parsedLimit) : defaultLimit;
+  const parsedOffset = Number(offset);
+  const effectiveOffset = Number.isFinite(parsedOffset) && parsedOffset >= 0 ? Math.trunc(parsedOffset) : 0;
+
+  const rowsWhere = incluir_anuladas ? baseWhere : `${baseWhere} AND t.anulado = 0`;
+  const sqlRows = `
     SELECT t.id, t.fecha_hora_utc, t.total_venta, t.monto_efectivo, t.monto_transferencia, t.metodo_pago, t.anulado, t.motivo_anulacion,
            COUNT(ti.id) as cantidad_items,
            GROUP_CONCAT(ti.producto_nombre || ' x' || CAST(ti.cantidad AS TEXT), ', ') as resumen_items
     FROM tickets t
     LEFT JOIN ticket_items ti ON ti.ticket_id = t.id
-    WHERE 1=1
+    ${rowsWhere}
+    GROUP BY t.id
+    ORDER BY t.fecha_hora_utc DESC, t.id DESC
+    LIMIT ? OFFSET ?;
   `;
-  const args = [];
-  if (!incluir_anuladas) {
-    sql += " AND t.anulado = 0";
-  }
-  if (ticket_id) {
-    sql += " AND t.id = ?";
-    args.push(ticket_id);
-  }
-  if (metodo_pago && metodo_pago !== "TODOS") {
-    sql += " AND t.metodo_pago = ?";
-    args.push(metodo_pago.toUpperCase());
-  }
-  if (fecha) {
-    const { desdeUtc, hastaUtc } = obtenerRangoUtcDiaJujuy(fecha);
-    sql += " AND t.fecha_hora_utc >= ? AND t.fecha_hora_utc <= ?";
-    args.push(desdeUtc, hastaUtc);
-  }
-  if (busqueda && String(busqueda).trim()) {
-    const q = `%${String(busqueda).trim()}%`;
-    sql += " AND (t.id LIKE ? OR EXISTS (SELECT 1 FROM ticket_items ti2 WHERE ti2.ticket_id = t.id AND ti2.producto_nombre LIKE ?))";
-    args.push(q, q);
-  }
-  sql += " GROUP BY t.id ORDER BY t.fecha_hora_utc DESC LIMIT ?;";
-  args.push(limit);
+  const rowsArgs = [...baseArgs, effectiveLimit, effectiveOffset];
 
-  const rs = await client.execute({ sql, args });
-  return rs.rows.map((r) => ({
+  const sqlResumen = `
+    SELECT
+      COALESCE(SUM(CASE WHEN t.anulado = 0 THEN 1 ELSE 0 END), 0) as cant_activas,
+      COALESCE(SUM(CASE WHEN t.anulado != 0 THEN 1 ELSE 0 END), 0) as cant_anuladas,
+      COALESCE(SUM(CASE WHEN t.anulado = 0 THEN t.total_venta ELSE 0 END), 0) as total_facturado,
+      COALESCE(SUM(CASE WHEN t.anulado = 0 THEN t.monto_efectivo ELSE 0 END), 0) as total_efectivo,
+      COALESCE(SUM(CASE WHEN t.anulado = 0 THEN t.monto_transferencia ELSE 0 END), 0) as total_transferencia
+    FROM tickets t
+    ${baseWhere};
+  `;
+
+  const [rs, rsResumen] = await client.batch(
+    [
+      { sql: sqlRows, args: rowsArgs },
+      { sql: sqlResumen, args: baseArgs },
+    ],
+    "read"
+  );
+
+  const ventas = rs.rows.map((r) => ({
     ...r,
     id: r.id,
     ticket_id: r.id,
@@ -1717,6 +1752,25 @@ export async function listarVentas(
     motivo_anulacion: r.motivo_anulacion || undefined,
     resumen_items: r.resumen_items || "",
   }));
+
+  const agg = rsResumen.rows[0] || {};
+  const cantActivas = Number(agg.cant_activas) || 0;
+  const cantAnuladas = Number(agg.cant_anuladas) || 0;
+  const totalRegistros = incluir_anuladas ? cantActivas + cantAnuladas : cantActivas;
+  const resumen = {
+    total_registros: totalRegistros,
+    cant_activas: cantActivas,
+    cant_anuladas: cantAnuladas,
+    total_facturado: Number(agg.total_facturado) || 0,
+    total_efectivo: Number(agg.total_efectivo) || 0,
+    total_transferencia: Number(agg.total_transferencia) || 0,
+  };
+
+  return {
+    total: totalRegistros,
+    ventas,
+    resumen,
+  };
 }
 
 export async function obtenerDetalleVenta(client, ticketId) {
@@ -2623,6 +2677,7 @@ function mapearFilaGasto(row) {
   return {
     id: Number(row.id),
     legacy_row_id: row.legacy_row_id || null,
+    fecha: formatearFechaLocalAr(row.fecha_hora_utc),
     fecha_hora_utc: row.fecha_hora_utc,
     tipo: row.tipo,
     categoria: row.tipo,
@@ -2782,16 +2837,17 @@ export async function listarGastos(client, { fecha = null, tipo = null, categori
 export async function obtenerResumenGastos(client, { fecha = null, desde = null, hasta = null } = {}) {
   let sql = `
     SELECT
-      COUNT(*) as cantidad_gastos,
-      COALESCE(SUM(monto_salida), 0) as total_gastos,
-      COALESCE(SUM(CASE WHEN metodo_pago = 'EFECTIVO' THEN monto_salida ELSE 0 END), 0) as total_efectivo,
-      COALESCE(SUM(CASE WHEN metodo_pago = 'TRANSFERENCIA' THEN monto_salida ELSE 0 END), 0) as total_transferencia,
-      COALESCE(SUM(CASE WHEN tipo = 'Gasto Operativo' THEN monto_salida ELSE 0 END), 0) as total_operativo,
-      COALESCE(SUM(CASE WHEN tipo = 'Pago a Proveedor' THEN monto_salida ELSE 0 END), 0) as total_proveedores,
-      COALESCE(SUM(CASE WHEN tipo = 'Retiro de Caja' THEN monto_salida ELSE 0 END), 0) as total_retiros,
-      COALESCE(SUM(CASE WHEN tipo = 'Otros' THEN monto_salida ELSE 0 END), 0) as total_otros
+      COALESCE(SUM(CASE WHEN anulado = 0 THEN 1 ELSE 0 END), 0) as cantidad_gastos,
+      COALESCE(SUM(CASE WHEN anulado != 0 THEN 1 ELSE 0 END), 0) as operaciones_anuladas,
+      COALESCE(SUM(CASE WHEN anulado = 0 THEN monto_salida ELSE 0 END), 0) as total_gastos,
+      COALESCE(SUM(CASE WHEN anulado = 0 AND metodo_pago = 'EFECTIVO' THEN monto_salida ELSE 0 END), 0) as total_efectivo,
+      COALESCE(SUM(CASE WHEN anulado = 0 AND metodo_pago = 'TRANSFERENCIA' THEN monto_salida ELSE 0 END), 0) as total_transferencia,
+      COALESCE(SUM(CASE WHEN anulado = 0 AND tipo = 'Gasto Operativo' THEN monto_salida ELSE 0 END), 0) as total_operativo,
+      COALESCE(SUM(CASE WHEN anulado = 0 AND tipo = 'Pago a Proveedor' THEN monto_salida ELSE 0 END), 0) as total_proveedores,
+      COALESCE(SUM(CASE WHEN anulado = 0 AND tipo = 'Retiro de Caja' THEN monto_salida ELSE 0 END), 0) as total_retiros,
+      COALESCE(SUM(CASE WHEN anulado = 0 AND tipo = 'Otros' THEN monto_salida ELSE 0 END), 0) as total_otros
     FROM gastos_retiros
-    WHERE anulado = 0
+    WHERE 1=1
   `;
   const args = [];
   if (fecha) {
@@ -2814,11 +2870,13 @@ export async function obtenerResumenGastos(client, { fecha = null, desde = null,
   const rs = await client.execute({ sql, args });
   const row = rs.rows[0] || {};
   const cantidadGastos = Number(row.cantidad_gastos) || 0;
+  const operacionesAnuladas = Number(row.operaciones_anuladas) || 0;
   const totalGastos = Number(row.total_gastos) || 0;
   const totalEfectivo = Number(row.total_efectivo) || 0;
   const totalTransferencia = Number(row.total_transferencia) || 0;
   return {
     cantidad_gastos: cantidadGastos,
+    operaciones_anuladas: operacionesAnuladas,
     total_gastos: totalGastos,
     total_efectivo: totalEfectivo,
     total_transferencia: totalTransferencia,

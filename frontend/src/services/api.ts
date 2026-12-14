@@ -173,7 +173,8 @@ export interface IApiClient {
     fecha?: string,
     metodo_pago?: string,
     busqueda?: string,
-    incluir_anuladas?: boolean
+    incluir_anuladas?: boolean,
+    paginacion?: { limit?: number; offset?: number }
   ): Promise<ApiResponse<VentasHistorialResponse>>;
   obtenerDetalleVenta(ticket_id: string): Promise<ApiResponse<TicketDetalle>>;
   anularVenta(ticket_id: string, motivo: string, usuario?: string): Promise<ApiResponse<TicketDetalle>>;
@@ -880,21 +881,25 @@ export class MockApiClient implements IApiClient {
     fecha?: string,
     metodo_pago?: string,
     busqueda?: string,
-    incluir_anuladas: boolean = true
+    incluir_anuladas: boolean = true,
+    paginacion?: { limit?: number; offset?: number }
   ): Promise<ApiResponse<VentasHistorialResponse>> {
     await new Promise((r) => setTimeout(r, 50));
     try {
       await inicializarVentasDemoSiVacio();
-      const ventas = await listarVentasHistorialDemo({
+      const todas = await listarVentasHistorialDemo({
         fecha,
         metodo_pago,
         busqueda,
         incluir_anuladas,
       });
+      const offset = paginacion?.offset && paginacion.offset > 0 ? paginacion.offset : 0;
+      const limit = paginacion?.limit && paginacion.limit > 0 ? paginacion.limit : todas.length;
+      const ventas = paginacion ? todas.slice(offset, offset + limit) : todas;
       return {
         status: 200,
         data: {
-          total: ventas.length,
+          total: todas.length,
           ventas,
         },
       };
@@ -2786,7 +2791,8 @@ export class RealApiClient implements IApiClient {
     fecha?: string,
     metodo_pago?: string,
     busqueda?: string,
-    incluir_anuladas: boolean = true
+    incluir_anuladas: boolean = true,
+    paginacion?: { limit?: number; offset?: number }
   ): Promise<ApiResponse<VentasHistorialResponse>> {
     try {
       const params = new URLSearchParams();
@@ -2794,6 +2800,12 @@ export class RealApiClient implements IApiClient {
       if (metodo_pago && metodo_pago !== "TODOS") params.append("metodo_pago", metodo_pago);
       if (busqueda && busqueda.trim()) params.append("busqueda", busqueda.trim());
       params.append("incluir_anuladas", String(incluir_anuladas));
+      if (paginacion?.limit !== undefined && paginacion.limit > 0) {
+        params.append("limit", String(paginacion.limit));
+      }
+      if (paginacion?.offset !== undefined && paginacion.offset >= 0) {
+        params.append("offset", String(paginacion.offset));
+      }
 
       const resp = await this.fetchWithAuth(`${this.baseUrl}/api/sales?${params.toString()}`);
       if (!resp.ok) {

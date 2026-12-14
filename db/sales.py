@@ -786,7 +786,7 @@ def cargar_movimientos_turso(conn=None):
                    monto_transferencia
             FROM tickets
             WHERE anulado = 0
-            ORDER BY fecha_hora_utc DESC, id DESC
+            ORDER BY replace(substr(fecha_hora_utc, 1, 19), 'T', ' ') DESC, id DESC
             """
         ).fetchall()
 
@@ -815,7 +815,7 @@ def cargar_items_turso(conn=None):
             FROM ticket_items AS ti
             JOIN tickets AS t ON t.id = ti.ticket_id
             WHERE t.anulado = 0
-            ORDER BY t.fecha_hora_utc DESC, t.id DESC, ti.id
+            ORDER BY replace(substr(t.fecha_hora_utc, 1, 19), 'T', ' ') DESC, t.id DESC, ti.id
             """
         ).fetchall()
 
@@ -843,29 +843,38 @@ def listar_ventas_turso(
     metodo_pago=None,
     incluir_anuladas=True,
     busqueda=None,
-    limite=200,
+    limite=None,
+    offset=0,
+    retornar_resumen=False,
     conn=None,
 ):
-    """Consulta el listado de tickets con filtros y cuenta de ítems."""
-    with _conexion(conn) as conexion:
-        where_clauses = []
-        params = []
+    """Consulta el listado de tickets con filtros, paginación y agregación opcional."""
+    effective_limit = (
+        int(limite)
+        if limite is not None and int(limite) > 0
+        else (500 if fecha else 100)
+    )
+    effective_offset = max(0, int(offset or 0))
 
-        if not incluir_anuladas:
-            where_clauses.append("t.anulado = 0")
+    with _conexion(conn) as conexion:
+        base_clauses = []
+        base_params = []
 
         if fecha:
             inicio_utc, fin_utc = _rango_utc_dia_local(fecha)
-            where_clauses.append("t.fecha_hora_utc >= ? AND t.fecha_hora_utc < ?")
-            params.extend([inicio_utc, fin_utc])
+            base_clauses.append(
+                "replace(substr(t.fecha_hora_utc, 1, 19), 'T', ' ') >= ? "
+                "AND replace(substr(t.fecha_hora_utc, 1, 19), 'T', ' ') < ?"
+            )
+            base_params.extend([inicio_utc, fin_utc])
 
         if metodo_pago and metodo_pago.upper() != "TODOS":
-            where_clauses.append("t.metodo_pago = ?")
-            params.append(metodo_pago.upper())
+            base_clauses.append("t.metodo_pago = ?")
+            base_params.append(metodo_pago.upper())
 
         if busqueda and busqueda.strip():
             term = f"%{busqueda.strip()}%"
-            where_clauses.append(
+            base_clauses.append(
                 """(
                     t.id LIKE ? OR EXISTS (
                         SELECT 1 FROM ticket_items ti2
@@ -873,22 +882,26 @@ def listar_ventas_turso(
                     )
                 )"""
             )
-            params.extend([term, term])
+            base_params.extend([term, term])
 
-        where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+        rows_clauses = list(base_clauses)
+        if not incluir_anuladas:
+            rows_clauses.append("t.anulado = 0")
+
+        rows_where_sql = f"WHERE {' AND '.join(rows_clauses)}" if rows_clauses else ""
         query = f"""
             SELECT t.id, t.fecha_hora_utc, t.total_venta, t.monto_efectivo,
                    t.monto_transferencia, t.metodo_pago, t.anulado, t.motivo_anulacion,
                    COUNT(ti.id) as cant_items
             FROM tickets t
             LEFT JOIN ticket_items ti ON ti.ticket_id = t.id
-            {where_sql}
+            {rows_where_sql}
             GROUP BY t.id
-            ORDER BY t.fecha_hora_utc DESC, t.id DESC
-            LIMIT ?
+            ORDER BY replace(substr(t.fecha_hora_utc, 1, 19), 'T', ' ') DESC, t.id DESC
+            LIMIT ? OFFSET ?
         """
-        params.append(limite)
-        filas = conexion.execute(query, params).fetchall()
+        rows_params = [*base_params, effective_limit, effective_offset]
+        filas = conexion.execute(query, rows_params).fetchall()
 
         resultado = []
         for r in filas:
@@ -904,7 +917,35 @@ def listar_ventas_turso(
                 "motivo_anulacion": str(r[7]) if r[7] else None,
                 "cantidad_items": int(r[8]),
             })
-        return resultado
+
+        if not retornar_resumen:
+            return resultado
+
+        base_where_sql = f"WHERE {' AND '.join(base_clauses)}" if base_clauses else ""
+        query_resumen = f"""
+            SELECT
+                COALESCE(SUM(CASE WHEN t.anulado = 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN t.anulado != 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN t.anulado = 0 THEN t.total_venta ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN t.anulado = 0 THEN t.monto_efectivo ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN t.anulado = 0 THEN t.monto_transferencia ELSE 0 END), 0)
+            FROM tickets t
+            {base_where_sql}
+        """
+        agg = conexion.execute(query_resumen, base_params).fetchone()
+        cant_activas = int(agg[0] or 0) if agg else 0
+        cant_anuladas = int(agg[1] or 0) if agg else 0
+        total_registros = (cant_activas + cant_anuladas) if incluir_anuladas else cant_activas
+
+        resumen = {
+            "total_registros": total_registros,
+            "cant_activas": cant_activas,
+            "cant_anuladas": cant_anuladas,
+            "total_facturado": int(agg[2] or 0) if agg else 0,
+            "total_efectivo": int(agg[3] or 0) if agg else 0,
+            "total_transferencia": int(agg[4] or 0) if agg else 0,
+        }
+        return resultado, resumen
 
 
 def obtener_detalle_ticket_turso(ticket_id, conn=None):

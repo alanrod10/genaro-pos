@@ -651,4 +651,124 @@ describe("GenaroPOS — Módulo de Historial y Auditoría de Ventas (Frontend / 
     vi.unstubAllGlobals();
     activarModoDemo();
   });
+
+  // 13. Regresión forense: KPIs desde resumen del backend sin truncar, filtro inicial fechaHoyJujuy y paginación Cargar más
+  it("13. Renderiza tarjetas KPI usando resumen completo del backend aunque la lista venga paginada y carga siguiente página con offset", async () => {
+    const { RealApiClient, setApiClient } = await import("../src/services/api");
+    const { SalesHistoryAdmin } = await import("../src/components/SalesHistoryAdmin");
+    const { fechaHoyJujuy } = await import("../src/utils/date");
+
+    const hoyJujuy = fechaHoyJujuy();
+
+    const resumenGlobal = {
+      total_registros: 3,
+      cant_activas: 54,
+      cant_anuladas: 2,
+      total_facturado: 239800,
+      total_efectivo: 121900,
+      total_transferencia: 117900,
+    };
+
+    const page1Ventas = [
+      {
+        ticket_id: "T-PAGE1-A",
+        fecha: "13/12/2026 22:57:04",
+        fecha_hora_utc: "2026-12-14T01:57:04.000Z",
+        total_venta: 4400,
+        monto_efectivo: 0,
+        monto_transferencia: 4400,
+        metodo_pago: "TRANSFERENCIA",
+        cantidad_items: 1,
+        anulado: false,
+        resumen_items: "Coca Cola x1",
+      },
+      {
+        ticket_id: "T-PAGE1-B",
+        fecha: "13/12/2026 22:50:00",
+        fecha_hora_utc: "2026-12-14T01:50:00.000Z",
+        total_venta: 2500,
+        monto_efectivo: 2500,
+        monto_transferencia: 0,
+        metodo_pago: "EFECTIVO",
+        cantidad_items: 1,
+        anulado: false,
+        resumen_items: "Alfajor x1",
+      },
+    ];
+
+    const page2Ventas = [
+      {
+        ticket_id: "T-PAGE2-OLDEST",
+        fecha: "13/12/2026 00:24:56",
+        fecha_hora_utc: "2026-12-13T03:24:56.000Z",
+        total_venta: 3000,
+        monto_efectivo: 3000,
+        monto_transferencia: 0,
+        metodo_pago: "EFECTIVO",
+        cantidad_items: 1,
+        anulado: false,
+        resumen_items: "Galletitas x3",
+      },
+    ];
+
+    const requestedUrls: string[] = [];
+    const mockFetch = vi.fn().mockImplementation((url: string) => {
+      requestedUrls.push(url);
+      const parsed = new URL(url);
+      const offset = Number(parsed.searchParams.get("offset") || "0");
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          total: 3,
+          ventas: offset === 2 ? page2Ventas : page1Ventas,
+          resumen: resumenGlobal,
+        }),
+      });
+    });
+
+    vi.stubGlobal("fetch", mockFetch);
+
+    const realClient = new RealApiClient("http://127.0.0.1:8000", false);
+    realClient.setAuthToken("jwt_test_token");
+    setApiClient(realClient);
+
+    render(<SalesHistoryAdmin onAddToast={vi.fn()} isDemo={false} />);
+
+    // 1. Verifica que inicia filtrado en la fecha actual de Jujuy (no en Todas)
+    const dateInput = screen.getByTestId("input-filter-date") as HTMLInputElement;
+    expect(dateInput.value).toBe(hoyJujuy);
+
+    // 2. Aunque ventas.length === 2 ($6.900), las tarjetas KPI reflejan el resumen completo ($239.800 / 54 activos / 2 anulados)
+    await waitFor(() => {
+      expect(screen.getByTestId("kpi-total-facturado")).toHaveTextContent("$239.800");
+      expect(screen.getByTestId("kpi-total-efvo")).toHaveTextContent("$121.900");
+      expect(screen.getByTestId("kpi-total-transf")).toHaveTextContent("$117.900");
+      expect(screen.getByTestId("kpi-cant-anuladas")).toHaveTextContent("2");
+      expect(screen.getByText("54 tickets activos")).toBeInTheDocument();
+    });
+
+    expect(requestedUrls[0]).toContain(`fecha=${hoyJujuy}`);
+    expect(screen.getByTestId("sales-pagination-counter")).toHaveTextContent(
+      "Mostrando 2 de 3 tickets"
+    );
+    const btnLoadMore = screen.getByTestId("btn-load-more-sales");
+    expect(btnLoadMore).toBeInTheDocument();
+
+    // 3. Clic en "Cargar más" solicita offset=2 y anexa el ticket faltante sin duplicar
+    fireEvent.click(btnLoadMore);
+
+    await waitFor(() => {
+      expect(screen.getAllByText(/T-PAGE2-OLDEST/).length).toBeGreaterThan(0);
+      expect(screen.getByTestId("sales-pagination-counter")).toHaveTextContent(
+        "Mostrando 3 de 3 tickets"
+      );
+      expect(screen.queryByTestId("btn-load-more-sales")).not.toBeInTheDocument();
+    });
+
+    expect(requestedUrls.some((u) => u.includes("offset=2"))).toBe(true);
+
+    vi.unstubAllGlobals();
+    activarModoDemo();
+  });
 });

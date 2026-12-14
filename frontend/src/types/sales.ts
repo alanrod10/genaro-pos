@@ -109,7 +109,17 @@ export interface TicketDetalle {
   auditoria?: VentaAuditoria[];
 }
 
+export interface VentasHistorialResumen {
+  total_registros: number;
+  cant_activas: number;
+  cant_anuladas: number;
+  total_facturado: number;
+  total_efectivo: number;
+  total_transferencia: number;
+}
+
 export interface VentasHistorialResponse {
   total: number;
   ventas: TicketResumen[];
+  resumen?: VentasHistorialResumen;
 }

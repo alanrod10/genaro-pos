@@ -2,7 +2,7 @@
 import logging
 import sqlite3
 from typing import Any, Optional
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from api.dependencies import AuthenticatedUser, get_current_user, get_db_connection
 from db.readiness import ErrorEsquemaNoPreparado
 from api.schemas import (
@@ -12,6 +12,7 @@ from api.schemas import (
     VentaRequest,
     VentaResponse,
     VentasHistorialResponse,
+    VentasHistorialResumenOut,
 )
 from db.sales import (
     ErrorConflictoIdempotencia,
@@ -162,24 +163,45 @@ def listar_ventas(
     busqueda: Optional[str] = None,
     metodo_pago: Optional[str] = None,
     incluir_anuladas: bool = True,
-    limite: int = 100,
+    limit: Optional[int] = Query(default=None, ge=1),
+    limite: Optional[int] = Query(default=None, ge=1),
+    offset: int = Query(default=0, ge=0),
     conn: Optional[Any] = Depends(get_db_connection),
 ) -> VentasHistorialResponse:
-    """Consulta el historial de tickets con filtros y conteo de ítems."""
+    """Consulta el historial de tickets con filtros, paginación y agregación completa."""
+    effective_limit = (
+        limit
+        if limit is not None
+        else (limite if limite is not None else (500 if fecha else 100))
+    )
     try:
-        ventas = listar_ventas_turso(
+        ventas, resumen = listar_ventas_turso(
             fecha=fecha,
             metodo_pago=metodo_pago,
             incluir_anuladas=incluir_anuladas,
             busqueda=busqueda,
-            limite=limite,
+            limite=effective_limit,
+            offset=offset,
+            retornar_resumen=True,
             conn=conn,
         )
-        return VentasHistorialResponse(total=len(ventas), ventas=ventas)
+        return VentasHistorialResponse(
+            total=resumen["total_registros"],
+            ventas=ventas,
+            resumen=VentasHistorialResumenOut(**resumen),
+        )
     except Exception as e:
         if "no such table" in str(e).lower():
             logger.warning("Tablas de tickets/ventas no encontradas: %s", e)
-            return VentasHistorialResponse(total=0, ventas=[])
+            empty_resumen = VentasHistorialResumenOut(
+                total_registros=0,
+                cant_activas=0,
+                cant_anuladas=0,
+                total_facturado=0,
+                total_efectivo=0,
+                total_transferencia=0,
+            )
+            return VentasHistorialResponse(total=0, ventas=[], resumen=empty_resumen)
         logger.error("Error al listar historial de ventas: %s", e)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

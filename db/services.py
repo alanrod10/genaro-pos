@@ -530,7 +530,10 @@ def cargar_cargas_turso(
         if rango is None:
             fecha_invalida = True
         else:
-            condiciones.append("fecha_hora_utc >= ? AND fecha_hora_utc < ?")
+            condiciones.append(
+                "replace(substr(fecha_hora_utc, 1, 19), 'T', ' ') >= ? "
+                "AND replace(substr(fecha_hora_utc, 1, 19), 'T', ' ') < ?"
+            )
             params.extend(rango)
 
     if plataforma_origen:
@@ -555,7 +558,7 @@ def cargar_cargas_turso(
         SELECT {columnas_sql}
         FROM cargas_servicios
         {condicion}
-        ORDER BY fecha_hora_utc DESC, id DESC
+        ORDER BY replace(substr(fecha_hora_utc, 1, 19), 'T', ' ') DESC, id DESC
     """
 
     if fecha_invalida:
@@ -572,7 +575,7 @@ def cargar_cargas_turso(
                            pago_transferencia, anulado
                     FROM cargas_servicios
                     {condicion}
-                    ORDER BY fecha_hora_utc DESC, id DESC
+                    ORDER BY replace(substr(fecha_hora_utc, 1, 19), 'T', ' ') DESC, id DESC
                 """
                 filas = conexion.execute(query_fallback, params).fetchall()
 

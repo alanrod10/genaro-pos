@@ -1733,14 +1733,20 @@ export async function eliminarProductoDemo(
 // ==============================================================================
 
 export function fechaArgentinaTexto(date: Date = new Date()): string {
-  const pad = (n: number) => (n < 10 ? `0${n}` : `${n}`);
-  const d = pad(date.getDate());
-  const m = pad(date.getMonth() + 1);
-  const y = date.getFullYear();
-  const h = pad(date.getHours());
-  const min = pad(date.getMinutes());
-  const s = pad(date.getSeconds());
-  return `${d}/${m}/${y} ${h}:${min}:${s}`;
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "America/Argentina/Jujuy",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }).formatToParts(date);
+  const get = (type: string) => parts.find((p) => p.type === type)?.value || "00";
+  const hRaw = get("hour");
+  const h = hRaw === "24" ? "00" : hRaw;
+  return `${get("day")}/${get("month")}/${get("year")} ${h}:${get("minute")}:${get("second")}`;
 }
 
 export const CARGAS_DEMO_INICIALES: CargaServicio[] = [
@@ -2712,10 +2718,12 @@ export async function cancelarPedidoDemo(id: string, motivo: string): Promise<Pe
 // ==============================================================================
 
 export function formatearFechaISO(d: Date): string {
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Argentina/Jujuy",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(d);
 }
 
 export function extraerFechaISO(fechaStr: string | undefined): string {
@@ -2792,12 +2800,12 @@ export async function calcularMetricasDashboardDemo(
   // Generar lista de días para serie temporal
   const diasSerie: string[] = [];
   try {
-    let curr = new Date(desde + "T00:00:00");
-    const end = new Date(hasta + "T00:00:00");
+    let curr = new Date(desde + "T12:00:00Z");
+    const end = new Date(hasta + "T12:00:00Z");
     let safeCount = 0;
     while (curr <= end && safeCount <= 31) {
       diasSerie.push(formatearFechaISO(curr));
-      curr.setDate(curr.getDate() + 1);
+      curr.setUTCDate(curr.getUTCDate() + 1);
       safeCount++;
     }
   } catch {

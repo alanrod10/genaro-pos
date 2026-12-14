@@ -9,6 +9,7 @@ import {
 } from "../types/expenses";
 import { getApiClient, isReadOnlySmokeActive, obtenerSesionGuardada } from "../services/api";
 import { guardarGastoColaLocal } from "../services/db";
+import { fechaHoyJujuy } from "../utils/date";
 
 const CATEGORIAS_GASTOS = [
   "Proveedores",
@@ -73,11 +74,7 @@ export const ExpensesCashAdmin: React.FC<ExpensesCashAdminProps> = ({
   // ============================================================================
   // ESTADO DE ARQUEO Y CIERRES
   // ============================================================================
-  const [fechaArqueo, setFechaArqueo] = useState<string>(() => {
-    const now = new Date();
-    const pad = (n: number) => String(n).padStart(2, "0");
-    return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
-  });
+  const [fechaArqueo, setFechaArqueo] = useState<string>(() => fechaHoyJujuy());
   const [arqueo, setArqueo] = useState<ArqueoDiario | null>(null);
   const [isLoadingArqueo, setIsLoadingArqueo] = useState<boolean>(false);
 
@@ -841,11 +838,7 @@ export const ExpensesCashAdmin: React.FC<ExpensesCashAdminProps> = ({
             <button
               type="button"
               className="btn-quick-today"
-              onClick={() => {
-                const now = new Date();
-                const pad = (n: number) => String(n).padStart(2, "0");
-                setFechaArqueo(`${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`);
-              }}
+              onClick={() => setFechaArqueo(fechaHoyJujuy())}
               data-testid="btn-arqueo-today"
             >
               Hoy

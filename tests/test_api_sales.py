@@ -811,3 +811,169 @@ def test_listar_ventas_filtro_fecha_respeta_zona_horaria_argentina(client):
     assert resp_26.status_code == 200
     ids_26 = {v["ticket_id"] for v in resp_26.json()["ventas"]}
     assert ids_26 == {"T-AR-NEXT-0000"}
+
+
+def test_historial_resumen_sin_truncar_y_paginacion_limit_offset(client):
+    """Verifica que con >50 tickets en un día, limit=50 devuelva resumen del universo completo,
+    offset=50 pagine los restantes sin duplicar y sin limit explícito traiga los 56 del día."""
+    for idx in range(56):
+        es_efvo = idx < 31
+        if idx == 30:
+            monto = 1900
+        elif idx == 53:
+            monto = 7900
+        elif idx == 54:
+            monto = 2700
+            es_efvo = True
+        elif idx == 55:
+            monto = 6500
+            es_efvo = False
+        else:
+            monto = 4000 if es_efvo else 5000
+
+        tid = f"T-PAG-{idx + 1:03d}"
+        hh = idx // 3
+        mm = (idx % 3) * 20
+        fecha_ar = f"13/12/2026 {hh:02d}:{mm:02d}:10"
+        resp_create = client.post(
+            "/api/sales",
+            json={
+                "ticket": {
+                    "ticket_id": tid,
+                    "fecha": fecha_ar,
+                    "total_venta": monto,
+                    "monto_efectivo": monto if es_efvo else 0,
+                    "monto_transf": 0 if es_efvo else monto,
+                    "metodo_pago": "EFECTIVO" if es_efvo else "TRANSFERENCIA",
+                },
+                "items": [
+                    {
+                        "producto": "Gaseosa Cola",
+                        "cantidad": 1,
+                        "unidad": "Unidad",
+                        "precio_unit": monto,
+                        "subtotal": monto,
+                    }
+                ],
+            },
+        )
+        assert resp_create.status_code == 201
+
+    # Anular los últimos 2 tickets (54 activos + 2 anulados = 56 registros)
+    assert client.post("/api/sales/T-PAG-055/anular", json={"motivo": "Prueba 1"}).status_code == 200
+    assert client.post("/api/sales/T-PAG-056/anular", json={"motivo": "Prueba 2"}).status_code == 200
+
+    # 1. Página 1 con limit=50: resumen refleja las 54 activas por $239.800
+    r_p1 = client.get("/api/sales?fecha=2026-12-13&limit=50")
+    assert r_p1.status_code == 200
+    d_p1 = r_p1.json()
+    assert len(d_p1["ventas"]) == 50
+    assert d_p1["total"] == 56
+    assert d_p1["resumen"] == {
+        "total_registros": 56,
+        "cant_activas": 54,
+        "cant_anuladas": 2,
+        "total_facturado": 239800,
+        "total_efectivo": 121900,
+        "total_transferencia": 117900,
+    }
+
+    # 2. Página 2 con limit=50&offset=50: devuelve los 6 tickets restantes sin duplicados
+    r_p2 = client.get("/api/sales?fecha=2026-12-13&limit=50&offset=50")
+    assert r_p2.status_code == 200
+    d_p2 = r_p2.json()
+    assert len(d_p2["ventas"]) == 6
+    assert d_p2["resumen"] == d_p1["resumen"]
+    ids_p1 = {v["ticket_id"] for v in d_p1["ventas"]}
+    ids_p2 = {v["ticket_id"] for v in d_p2["ventas"]}
+    assert ids_p1.isdisjoint(ids_p2)
+
+    # 3. Con fecha sin limit explícito (default 500): devuelve los 56 registros completos
+    r_full = client.get("/api/sales?fecha=2026-12-13")
+    assert r_full.status_code == 200
+    assert len(r_full.json()["ventas"]) == 56
+
+    # 4. Con incluir_anuladas=false: total_registros baja a 54 para paginación exacta
+    r_only_act = client.get("/api/sales?fecha=2026-12-13&incluir_anuladas=false&limite=50")
+    assert r_only_act.status_code == 200
+    assert len(r_only_act.json()["ventas"]) == 50
+    assert r_only_act.json()["total"] == 54
+    assert r_only_act.json()["resumen"]["total_registros"] == 54
+    assert r_only_act.json()["resumen"]["cant_activas"] == 54
+    assert r_only_act.json()["resumen"]["cant_anuladas"] == 2
+
+
+def test_regresion_colision_timestamps_iso_T_vs_espacio_en_ventas_y_arqueo(client, sqlite_conn):
+    """Regresión forense: tickets persistidos por Cloudflare Worker con ISO 'T' y '.000Z'
+    en la franja 00:00-02:59 UTC (21:00-23:59 ART del día anterior) deben incluirse/excluirse
+    exactamente tanto en GET /api/sales como en calcular_arqueo_diario_turso."""
+    from db.expenses import calcular_arqueo_diario_turso
+
+    sqlite_conn.executescript("""
+        CREATE TABLE IF NOT EXISTS cargas_servicios (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            legacy_row_id TEXT,
+            fecha_hora_utc TEXT NOT NULL,
+            servicio TEXT NOT NULL,
+            monto_carga INTEGER NOT NULL,
+            monto_adicional INTEGER NOT NULL DEFAULT 0,
+            total_cobrado INTEGER NOT NULL,
+            pago_efectivo INTEGER NOT NULL DEFAULT 0,
+            pago_transferencia INTEGER NOT NULL DEFAULT 0,
+            anulado INTEGER NOT NULL DEFAULT 0,
+            idempotency_key TEXT,
+            plataforma_origen TEXT,
+            servicio_destino TEXT
+        );
+        CREATE TABLE IF NOT EXISTS gastos_retiros (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            legacy_row_id TEXT,
+            fecha_hora_utc TEXT NOT NULL,
+            tipo TEXT NOT NULL,
+            detalle TEXT NOT NULL,
+            monto_salida INTEGER NOT NULL,
+            origen_fondos TEXT NOT NULL DEFAULT 'Caja diaria',
+            metodo_pago TEXT NOT NULL DEFAULT 'EFECTIVO',
+            anulado INTEGER NOT NULL DEFAULT 0,
+            idempotency_key TEXT
+        );
+    """)
+
+    # 1) 2026-12-13T01:30:00.000Z -> 12/12/2026 22:30:00 ART (PERTENECE AL 12/12, NO AL 13/12)
+    sqlite_conn.execute(
+        """
+        INSERT INTO tickets (id, fecha_hora_utc, total_venta, monto_efectivo, monto_transferencia, metodo_pago, anulado)
+        VALUES ('T-ISO-DEC12-2230', '2026-12-13T01:30:00.000Z', 8000, 8000, 0, 'EFECTIVO', 0)
+        """
+    )
+    # 2) 2026-12-14T01:30:00.000Z -> 13/12/2026 22:30:00 ART (PERTENECE AL 13/12)
+    sqlite_conn.execute(
+        """
+        INSERT INTO tickets (id, fecha_hora_utc, total_venta, monto_efectivo, monto_transferencia, metodo_pago, anulado)
+        VALUES ('T-ISO-DEC13-2230', '2026-12-14T01:30:00.000Z', 4400, 0, 4400, 'TRANSFERENCIA', 0)
+        """
+    )
+    # 3) Formato espacio de FastAPI en el mismo día 13/12 (15:00 ART = 18:00 UTC)
+    sqlite_conn.execute(
+        """
+        INSERT INTO tickets (id, fecha_hora_utc, total_venta, monto_efectivo, monto_transferencia, metodo_pago, anulado)
+        VALUES ('T-SPC-DEC13-1500', '2026-12-13 18:00:00', 2500, 2500, 0, 'EFECTIVO', 0)
+        """
+    )
+    sqlite_conn.commit()
+
+    resp = client.get("/api/sales?fecha=2026-12-13")
+    assert resp.status_code == 200
+    body = resp.json()
+    ids = {v["ticket_id"] for v in body["ventas"]}
+    assert "T-ISO-DEC13-2230" in ids
+    assert "T-SPC-DEC13-1500" in ids
+    assert "T-ISO-DEC12-2230" not in ids
+    assert body["resumen"]["total_facturado"] == 6900
+    assert body["resumen"]["total_efectivo"] == 2500
+    assert body["resumen"]["total_transferencia"] == 4400
+
+    arqueo = calcular_arqueo_diario_turso("2026-12-13", conn=sqlite_conn)
+    assert arqueo["total_ventas"] == 6900
+    assert arqueo["ventas_efvo"] == 2500
+    assert arqueo["ventas_transf"] == 4400
