@@ -133,6 +133,10 @@ class ProductoCatalogo(BaseModel):
     fecha_act: str
     fecha_costo_actualizado: Optional[str] = None
     fecha_precio_actualizado: Optional[str] = None
+    controla_stock: int = 0
+    stock_actual: float = 0.0
+    stock_minimo: float = 0.0
+    fecha_stock_actualizado: Optional[str] = None
     proveedores: List[ProductoProveedorOut] = Field(default_factory=list)
 
     @classmethod
@@ -163,8 +167,15 @@ class ProductoCatalogo(BaseModel):
 
         raw_fc = data.get("fecha_costo_actualizado")
         raw_fp = data.get("fecha_precio_actualizado")
+        raw_fs = data.get("fecha_stock_actualizado")
         fc = str(raw_fc).strip() if raw_fc is not None and str(raw_fc).strip() else None
         fp = str(raw_fp).strip() if raw_fp is not None and str(raw_fp).strip() else None
+        fs = str(raw_fs).strip() if raw_fs is not None and str(raw_fs).strip() else None
+
+        raw_ctrl = data.get("controla_stock", 0)
+        ctrl_int = 1 if (raw_ctrl is True or raw_ctrl == 1 or str(raw_ctrl) == "1") else 0
+        sa_val = round(float(data.get("stock_actual", 0.0) or 0.0), 3)
+        sm_val = round(float(data.get("stock_minimo", 0.0) or 0.0), 3)
 
         return cls(
             id_producto=int(data.get("ID_PRODUCTO", data.get("id_producto", 0))),
@@ -183,6 +194,10 @@ class ProductoCatalogo(BaseModel):
             fecha_act=str(data.get("FECHA_ACT", data.get("fecha_act", ""))).strip(),
             fecha_costo_actualizado=fc,
             fecha_precio_actualizado=fp,
+            controla_stock=ctrl_int,
+            stock_actual=sa_val,
+            stock_minimo=sm_val,
+            fecha_stock_actualizado=fs,
             proveedores=provs_out,
         )
 
@@ -275,6 +290,10 @@ class ItemVentaInput(BaseModel):
     ticket_id: Optional[str] = Field(
         default=None,
         validation_alias=AliasChoices("ticket_id", "TICKET_ID"),
+    )
+    producto_id: Optional[int] = Field(
+        default=None,
+        validation_alias=AliasChoices("producto_id", "PRODUCTO_ID", "id_producto", "ID_PRODUCTO"),
     )
     producto: str = Field(
         min_length=1,
@@ -1231,6 +1250,7 @@ class ReceptionPresentacionIn(BaseModel):
     actualizar_catalogo: bool = True
     activar_preventista: bool = True
     activar_como_actual: Optional[bool] = None
+    sumar_stock: bool = True
 
 
 class ReceptionItemIn(BaseModel):
@@ -1255,6 +1275,7 @@ class ReceptionItemIn(BaseModel):
     actualizar_catalogo: bool = True
     activar_como_actual: bool = True
     activar_preventista: Optional[bool] = None
+    sumar_stock: bool = True
     presentaciones: Optional[List[ReceptionPresentacionIn]] = None
 
 
@@ -1346,6 +1367,7 @@ class ReceptionSaveOut(BaseModel):
     productos_actualizados: int = 0
     costos_actualizados: int = 0
     precios_venta_actualizados: int = 0
+    productos_stock_actualizados: int = 0
     items_guardados: int = 0
     posible_duplicado: bool = False
     mensaje: str
@@ -1360,6 +1382,108 @@ class ReceptionDeleteOut(BaseModel):
     status: str
     id: int
     mensaje: str
+
+
+# ==============================================================================
+# MÓDULO CONTROL DE STOCK SELECTIVO (MIGRACIÓN 019)
+# ==============================================================================
+
+
+class StockItemOut(BaseModel):
+    id: int
+    id_producto: int
+    nombre: str
+    categoria: str
+    proveedor: str
+    unidad: str = "Unidad"
+    costo_vigente: float
+    precio_venta: float
+    controla_stock: int
+    stock_actual: float
+    stock_minimo: float
+    fecha_stock_actualizado: Optional[str] = None
+    fecha_stock_actualizado_jujuy: Optional[str] = None
+    estado_stock: str
+    valorizado: float
+
+
+class StockResumenOut(BaseModel):
+    total_controlados: int
+    sin_stock_o_negativo: int
+    bajo_minimo: int
+    ok: int
+    valorizado_total: float
+
+
+class StockListOut(BaseModel):
+    items: List[StockItemOut] = Field(default_factory=list)
+    resumen: StockResumenOut
+
+
+class StockBulkConfigItemIn(BaseModel):
+    producto_id: int = Field(..., gt=0)
+    controla_stock: Union[bool, int]
+    stock_inicial: Optional[float] = None
+    stock_minimo: Optional[float] = Field(default=None, ge=0)
+
+
+class StockBulkConfigIn(BaseModel):
+    items: List[StockBulkConfigItemIn] = Field(..., min_length=1)
+
+
+class StockBulkConfigOut(BaseModel):
+    actualizados: int
+    movimientos_creados: int = 0
+    items: List[StockItemOut] = Field(default_factory=list)
+    mensaje: str
+
+
+class StockMinimoIn(BaseModel):
+    stock_minimo: float = Field(..., ge=0)
+
+
+class StockConteoIn(BaseModel):
+    stock_fisico: float
+    motivo: Optional[str] = None
+
+
+class StockAjusteIn(BaseModel):
+    cantidad_delta: float
+    tipo: str
+    motivo: str = Field(..., min_length=1)
+
+
+class StockMovimientoOut(BaseModel):
+    id: int
+    producto_id: int
+    fecha_hora_utc: str
+    fecha_hora_jujuy: str
+    tipo: str
+    cantidad_delta: float
+    stock_anterior: float
+    stock_nuevo: float
+    referencia_tipo: Optional[str] = None
+    referencia_id: Optional[str] = None
+    motivo: Optional[str] = None
+    usuario: Optional[str] = None
+
+
+class StockMovimientoOpOut(BaseModel):
+    item: StockItemOut
+    movimiento: StockMovimientoOut
+    mensaje: str
+
+
+class StockMovimientosListOut(BaseModel):
+    producto_id: int
+    producto_nombre: str
+    controla_stock: int
+    stock_actual: float
+    stock_minimo: float
+    total: int
+    limit: int
+    offset: int
+    movimientos: List[StockMovimientoOut] = Field(default_factory=list)
 
 
 

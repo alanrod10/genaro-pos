@@ -1,4 +1,5 @@
 import {
+  esStockControlado,
   Producto,
   ProductoDeleteResponse,
   ProductoInput,
@@ -7,6 +8,7 @@ import {
   ProductoProveedorUpdateInput,
 } from "../types/catalog";
 import {
+  ItemVentaInput,
   TicketDetalle,
   TicketResumen,
   VentaAuditoria,
@@ -862,6 +864,122 @@ export async function obtenerCatalogoCache(): Promise<{
   });
 }
 
+function round3Local(v: number): number {
+  const res = Math.round(Number(v || 0) * 1000) / 1000;
+  return Object.is(res, -0) ? 0 : res;
+}
+
+/**
+ * Descuenta en memoria stock_actual de productos con controla_stock activo tras una venta
+ * (tanto online como encolada offline). Jamás bloquea ni recorta negativos.
+ */
+export function aplicarDescuentoStockProductos(
+  productos: Producto[],
+  items: ItemVentaInput[]
+): Producto[] {
+  if (!Array.isArray(items) || items.length === 0 || !Array.isArray(productos)) {
+    return productos;
+  }
+
+  const byId = new Map<number, number>();
+  const byName = new Map<string, number>();
+
+  for (const it of items) {
+    const qty = Number(it.cantidad || 0);
+    if (!Number.isFinite(qty) || qty <= 0) continue;
+    if (it.producto_id !== undefined && it.producto_id !== null && Number.isFinite(Number(it.producto_id))) {
+      const pid = Number(it.producto_id);
+      byId.set(pid, round3Local((byId.get(pid) || 0) + qty));
+    } else if (it.producto && it.producto.trim()) {
+      const key = it.producto.trim().toLowerCase();
+      byName.set(key, round3Local((byName.get(key) || 0) + qty));
+    }
+  }
+
+  if (byId.size === 0 && byName.size === 0) return productos;
+
+  // Evitar ambigüedad por nombre si existieran duplicados
+  const nameCounts = new Map<string, number>();
+  for (const p of productos) {
+    const k = p.nombre.trim().toLowerCase();
+    nameCounts.set(k, (nameCounts.get(k) || 0) + 1);
+  }
+
+  const nowIso = new Date().toISOString();
+  let changed = false;
+
+  const next = productos.map((prod) => {
+    if (!esStockControlado(prod)) return prod;
+    let delta = 0;
+    const dId = byId.get(prod.id_producto);
+    if (dId) delta = round3Local(delta + dId);
+    const nameKey = prod.nombre.trim().toLowerCase();
+    if (nameCounts.get(nameKey) === 1) {
+      const dName = byName.get(nameKey);
+      if (dName) delta = round3Local(delta + dName);
+    }
+    if (delta <= 0) return prod;
+    changed = true;
+    const stockAnt = Number(prod.stock_actual ?? 0);
+    return {
+      ...prod,
+      stock_actual: round3Local(stockAnt - delta),
+      fecha_stock_actualizado: nowIso,
+    };
+  });
+
+  return changed ? next : productos;
+}
+
+export async function descontarStockCatalogoLocal(
+  items: ItemVentaInput[],
+  usarAlmacenDemo: boolean
+): Promise<void> {
+  if (!Array.isArray(items) || items.length === 0) return;
+  const storeName = usarAlmacenDemo ? STORE_CATALOGO_DEMO : STORE_CATALOGO;
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, "readwrite");
+    const store = tx.objectStore(storeName);
+    const getAllReq = store.getAll();
+    getAllReq.onsuccess = () => {
+      const actuales = (getAllReq.result || []) as Producto[];
+      if (actuales.length === 0) return;
+      const actualizados = aplicarDescuentoStockProductos(actuales, items);
+      if (actualizados !== actuales) {
+        for (const p of actualizados) {
+          store.put(p);
+        }
+      }
+    };
+    getAllReq.onerror = () => reject(getAllReq.error);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function actualizarProductoDemoDirecto(
+  id_producto: number,
+  mutator: (p: Producto) => Producto
+): Promise<Producto | null> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_CATALOGO_DEMO, "readwrite");
+    const store = tx.objectStore(STORE_CATALOGO_DEMO);
+    const req = store.get(id_producto);
+    let resultado: Producto | null = null;
+    req.onsuccess = () => {
+      const actual = req.result as Producto | undefined;
+      if (!actual) return;
+      resultado = mutator(asegurarProveedoresInicialesDemo(actual));
+      store.put(resultado);
+    };
+    req.onerror = () => reject(req.error);
+    tx.oncomplete = () => resolve(resultado);
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
 // ==============================================================================
 // OPERACIONES DEL CATÁLOGO DEMO INDEPENDIENTE (Modo Demo Público / Offline)
 // ==============================================================================
@@ -970,6 +1088,10 @@ function asegurarProveedoresInicialesDemo(prod: Producto): Producto {
     activo: prod.activo !== undefined ? prod.activo : true,
     fecha_costo_actualizado: prod.fecha_costo_actualizado ?? null,
     fecha_precio_actualizado: prod.fecha_precio_actualizado ?? null,
+    controla_stock: prod.controla_stock === 1 || prod.controla_stock === true ? 1 : 0,
+    stock_actual: Number.isFinite(Number(prod.stock_actual)) ? round3Local(Number(prod.stock_actual)) : 0,
+    stock_minimo: Number.isFinite(Number(prod.stock_minimo)) ? round3Local(Number(prod.stock_minimo)) : 0,
+    fecha_stock_actualizado: prod.fecha_stock_actualizado ?? null,
     proveedores: proveedores.map((s) => ({
       ...s,
       costo_normal:

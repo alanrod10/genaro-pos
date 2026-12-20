@@ -256,7 +256,22 @@ def _normalizar_venta(ticket, items):
             else None
         )
 
+        raw_pid = item.get("PRODUCTO_ID")
+        if raw_pid is None and "producto_id" in item:
+            raw_pid = item.get("producto_id")
+        if raw_pid is None and "id_producto" in item:
+            raw_pid = item.get("id_producto")
+        producto_id_in = None
+        if raw_pid is not None and str(raw_pid).strip() != "":
+            try:
+                pid_int = int(raw_pid)
+                if pid_int > 0:
+                    producto_id_in = pid_int
+            except (TypeError, ValueError):
+                producto_id_in = None
+
         items_normalizados.append({
+            "producto_id": producto_id_in,
             "producto_nombre": nombre,
             "cantidad": float(cantidad),
             "unidad": str(item.get("UNIDAD", "Unidad") or "Unidad").strip(),
@@ -365,6 +380,194 @@ def _resolver_productos_ids_lote(conn, nombres):
     return {k: v["id"] for k, v in lote.items()}
 
 
+def _resolver_productos_por_ids_lote(conn, ids):
+    """Consulta en lote costo e identidad para producto_ids enviados explícitamente."""
+    ids_unicos = sorted({int(i) for i in ids if i is not None and int(i) > 0})
+    if not ids_unicos:
+        return {}
+    placeholders = ", ".join("?" for _ in ids_unicos)
+    try:
+        filas = conn.execute(
+            f"SELECT id, costo FROM productos WHERE id IN ({placeholders});",
+            tuple(ids_unicos),
+        ).fetchall()
+        return {
+            int(f[0]): {
+                "id": int(f[0]),
+                "costo": _costo_snapshot(f[1], "costo") if f[1] is not None else None,
+            }
+            for f in filas
+        }
+    except Exception:
+        try:
+            filas = conn.execute(
+                f"SELECT id FROM productos WHERE id IN ({placeholders});",
+                tuple(ids_unicos),
+            ).fetchall()
+            return {int(f[0]): {"id": int(f[0]), "costo": None} for f in filas}
+        except Exception:
+            return {}
+
+
+def _aplicar_descuento_stock_venta_en_tx(conexion, ticket_id, items_resueltos, usuario="sistema"):
+    """Descuenta stock en la misma transacción para ítems con controla_stock = 1 (nunca bloquea)."""
+    from db.stock import now_utc_iso, round3, tiene_esquema_stock
+
+    if not tiene_esquema_stock(conexion):
+        return
+
+    cant_por_pid = {}
+    for pid, cantidad in items_resueltos:
+        if pid is None:
+            continue
+        pid_i = int(pid)
+        cant_por_pid[pid_i] = round3(cant_por_pid.get(pid_i, 0.0) + float(cantidad))
+
+    if not cant_por_pid:
+        return
+
+    pids = sorted(cant_por_pid.keys())
+    placeholders = ", ".join("?" for _ in pids)
+    filas = conexion.execute(
+        f"""
+        SELECT id, COALESCE(controla_stock, 0), COALESCE(stock_actual, 0)
+        FROM productos
+        WHERE id IN ({placeholders});
+        """,
+        tuple(pids),
+    ).fetchall()
+
+    now_iso = now_utc_iso()
+    for fila in filas:
+        pid = int(fila[0])
+        if int(fila[1] or 0) != 1:
+            continue
+        qty = cant_por_pid.get(pid, 0.0)
+        if qty <= 0:
+            continue
+        stock_ant = round3(fila[2] if fila[2] is not None else 0.0)
+        stock_nuevo = round3(stock_ant - qty)
+        delta = round3(-qty)
+        conexion.execute(
+            """
+            UPDATE productos
+            SET stock_actual = ?, fecha_stock_actualizado = ?
+            WHERE id = ?;
+            """,
+            (stock_nuevo, now_iso, pid),
+        )
+        conexion.execute(
+            """
+            INSERT INTO stock_movimientos (
+                producto_id, fecha_hora_utc, tipo, cantidad_delta,
+                stock_anterior, stock_nuevo, referencia_tipo, referencia_id,
+                motivo, usuario
+            )
+            VALUES (?, ?, 'venta', ?, ?, ?, 'ticket', ?, ?, ?);
+            """,
+            (
+                pid,
+                now_iso,
+                delta,
+                stock_ant,
+                stock_nuevo,
+                str(ticket_id),
+                f"Venta ticket {ticket_id}",
+                usuario or "sistema",
+            ),
+        )
+
+
+def _revertir_stock_anulacion_venta_en_tx(conexion, ticket_id, motivo, usuario="sistema"):
+    """Reintegra stock al anular un ticket solo para productos que descontaron y siguen controlados."""
+    from db.stock import now_utc_iso, round3, tiene_esquema_stock
+
+    if not tiene_esquema_stock(conexion):
+        return
+
+    ya_revertido = conexion.execute(
+        """
+        SELECT 1 FROM stock_movimientos
+        WHERE referencia_tipo = 'ticket' AND referencia_id = ? AND tipo = 'anulacion_venta'
+        LIMIT 1;
+        """,
+        (str(ticket_id),),
+    ).fetchone()
+    if ya_revertido:
+        return
+
+    movs_venta = conexion.execute(
+        """
+        SELECT producto_id, SUM(ABS(cantidad_delta))
+        FROM stock_movimientos
+        WHERE referencia_tipo = 'ticket' AND referencia_id = ? AND tipo = 'venta'
+        GROUP BY producto_id;
+        """,
+        (str(ticket_id),),
+    ).fetchall()
+    if not movs_venta:
+        return
+
+    reintegros = {
+        int(r[0]): round3(r[1] or 0.0)
+        for r in movs_venta
+        if r[0] is not None and float(r[1] or 0.0) > 0
+    }
+    if not reintegros:
+        return
+
+    pids = sorted(reintegros.keys())
+    placeholders = ", ".join("?" for _ in pids)
+    filas = conexion.execute(
+        f"""
+        SELECT id, COALESCE(controla_stock, 0), COALESCE(stock_actual, 0)
+        FROM productos
+        WHERE id IN ({placeholders});
+        """,
+        tuple(pids),
+    ).fetchall()
+
+    now_iso = now_utc_iso()
+    motivo_txt = str(motivo or "").strip() or f"Anulación ticket {ticket_id}"
+    for fila in filas:
+        pid = int(fila[0])
+        if int(fila[1] or 0) != 1:
+            continue
+        qty = reintegros.get(pid, 0.0)
+        if qty <= 0:
+            continue
+        stock_ant = round3(fila[2] if fila[2] is not None else 0.0)
+        stock_nuevo = round3(stock_ant + qty)
+        conexion.execute(
+            """
+            UPDATE productos
+            SET stock_actual = ?, fecha_stock_actualizado = ?
+            WHERE id = ?;
+            """,
+            (stock_nuevo, now_iso, pid),
+        )
+        conexion.execute(
+            """
+            INSERT INTO stock_movimientos (
+                producto_id, fecha_hora_utc, tipo, cantidad_delta,
+                stock_anterior, stock_nuevo, referencia_tipo, referencia_id,
+                motivo, usuario
+            )
+            VALUES (?, ?, 'anulacion_venta', ?, ?, ?, 'ticket', ?, ?, ?);
+            """,
+            (
+                pid,
+                now_iso,
+                qty,
+                stock_ant,
+                stock_nuevo,
+                str(ticket_id),
+                motivo_txt,
+                usuario or "sistema",
+            ),
+        )
+
+
 def registrar_venta_turso(ticket, items, usuario="sistema", conn=None):
     """Guarda ticket e ítems juntos; ante un fallo hace rollback completo."""
     cabecera, detalle = _normalizar_venta(ticket, items)
@@ -391,19 +594,28 @@ def registrar_venta_turso(ticket, items, usuario="sistema", conn=None):
                 ),
             )
 
+            prod_info_por_id = _resolver_productos_por_ids_lote(
+                conexion, [item.get("producto_id") for item in detalle if item.get("producto_id")]
+            )
             prod_info_por_nombre = _resolver_productos_lote(
-                conexion, [item["producto_nombre"] for item in detalle]
+                conexion, [item["producto_nombre"] for item in detalle if not item.get("producto_id")]
             )
 
             placeholders_items = ", ".join(
                 ["(?, ?, ?, ?, ?, ?, ?, ?, ?)"] * len(detalle)
             )
             params_items = []
+            items_resueltos_stock = []
             for item in detalle:
-                prod = prod_info_por_nombre.get(
-                    item["producto_nombre"].strip().lower()
-                )
+                pid_explicit = item.get("producto_id")
+                if pid_explicit and pid_explicit in prod_info_por_id:
+                    prod = prod_info_por_id[pid_explicit]
+                else:
+                    prod = prod_info_por_nombre.get(
+                        item["producto_nombre"].strip().lower()
+                    )
                 producto_id = prod["id"] if prod else None
+                items_resueltos_stock.append((producto_id, item["cantidad"]))
                 snapshot_costo = item.get("costo_unitario_snapshot")
                 costo_unitario = (
                     snapshot_costo
@@ -440,6 +652,10 @@ def registrar_venta_turso(ticket, items, usuario="sistema", conn=None):
                         "La columna 'costo_unitario' no existe en 'ticket_items'. Se requiere aplicar la migración 009 antes de registrar ventas."
                     ) from e
                 raise
+
+            _aplicar_descuento_stock_venta_en_tx(
+                conexion, cabecera["id"], items_resueltos_stock, usuario=usuario
+            )
 
             # Auditoría atómica de creación de ticket (migración 007)
             datos_nuevos = {
@@ -652,19 +868,28 @@ def registrar_venta_idempotente_turso(ticket, items, usuario="sistema", conn=Non
                 ),
             )
 
+            prod_info_por_id = _resolver_productos_por_ids_lote(
+                conexion, [item.get("producto_id") for item in detalle if item.get("producto_id")]
+            )
             prod_info_por_nombre = _resolver_productos_lote(
-                conexion, [item["producto_nombre"] for item in detalle]
+                conexion, [item["producto_nombre"] for item in detalle if not item.get("producto_id")]
             )
 
             placeholders_items = ", ".join(
                 ["(?, ?, ?, ?, ?, ?, ?, ?, ?)"] * len(detalle)
             )
             params_items = []
+            items_resueltos_stock = []
             for item in detalle:
-                prod = prod_info_por_nombre.get(
-                    item["producto_nombre"].strip().lower()
-                )
+                pid_explicit = item.get("producto_id")
+                if pid_explicit and pid_explicit in prod_info_por_id:
+                    prod = prod_info_por_id[pid_explicit]
+                else:
+                    prod = prod_info_por_nombre.get(
+                        item["producto_nombre"].strip().lower()
+                    )
                 producto_id = prod["id"] if prod else None
+                items_resueltos_stock.append((producto_id, item["cantidad"]))
                 snapshot_costo = item.get("costo_unitario_snapshot")
                 costo_unitario = (
                     snapshot_costo
@@ -701,6 +926,10 @@ def registrar_venta_idempotente_turso(ticket, items, usuario="sistema", conn=Non
                         "La columna 'costo_unitario' no existe en 'ticket_items'. Se requiere aplicar la migración 009 antes de registrar ventas."
                     ) from e
                 raise
+
+            _aplicar_descuento_stock_venta_en_tx(
+                conexion, cabecera["id"], items_resueltos_stock, usuario=usuario
+            )
 
             # Auditoría atómica de creación de ticket (migración 007)
             datos_nuevos = {
@@ -1076,6 +1305,10 @@ def anular_venta_turso(
             WHERE id = ?
             """,
             (motivo, ticket_id),
+        )
+
+        _revertir_stock_anulacion_venta_en_tx(
+            conexion, ticket_id, motivo=motivo, usuario=usuario
         )
 
         new_state = {

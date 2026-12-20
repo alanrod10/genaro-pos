@@ -221,7 +221,9 @@ def delete_reception(
 ) -> ReceptionDeleteOut:
     """Elimina una recepción y sus ítems en cascada sin alterar catálogo ni ventas históricas."""
     try:
-        res = eliminar_recepcion_turso(recepcion_id, conn=conn)
+        res = eliminar_recepcion_turso(
+            recepcion_id, conn=conn, actor=current_user.username
+        )
         return ReceptionDeleteOut(**res)
     except RecepcionNoEncontrada as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc

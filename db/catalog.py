@@ -151,6 +151,10 @@ def cargar_catalogo_turso_filas(
     has_fecha_precio = "fecha_precio_actualizado" in cols_prod
     has_costo_normal = "costo_normal" in cols_prod
     has_costo_promo = "costo_promo" in cols_prod
+    has_controla_stock = "controla_stock" in cols_prod
+    has_stock_actual = "stock_actual" in cols_prod
+    has_stock_minimo = "stock_minimo" in cols_prod
+    has_fecha_stock = "fecha_stock_actualizado" in cols_prod
 
     col_fecha_costo = (
         "fecha_costo_actualizado" if has_fecha_costo else "NULL AS fecha_costo_actualizado"
@@ -163,6 +167,18 @@ def cargar_catalogo_turso_filas(
     )
     col_costo_promo = (
         "costo_promo" if has_costo_promo else "NULL AS costo_promo"
+    )
+    col_controla_stock = (
+        "COALESCE(controla_stock, 0) AS controla_stock" if has_controla_stock else "0 AS controla_stock"
+    )
+    col_stock_actual = (
+        "COALESCE(stock_actual, 0) AS stock_actual" if has_stock_actual else "0 AS stock_actual"
+    )
+    col_stock_minimo = (
+        "COALESCE(stock_minimo, 0) AS stock_minimo" if has_stock_minimo else "0 AS stock_minimo"
+    )
+    col_fecha_stock = (
+        "fecha_stock_actualizado" if has_fecha_stock else "NULL AS fecha_stock_actualizado"
     )
 
     cursor = conn.execute(
@@ -181,7 +197,11 @@ def cargar_catalogo_turso_filas(
             {col_fecha_costo},
             {col_fecha_precio},
             {col_costo_normal},
-            {col_costo_promo}
+            {col_costo_promo},
+            {col_controla_stock},
+            {col_stock_actual},
+            {col_stock_minimo},
+            {col_fecha_stock}
         FROM productos
         WHERE activo = 1
         ORDER BY id ASC;
@@ -296,6 +316,15 @@ def cargar_catalogo_turso_filas(
     else:
       p_costo_promo = None
 
+    p_controla_stock = 1 if (len(fila) > 14 and int(fila[14] or 0) == 1) else 0
+    p_stock_actual = round(float(fila[15] or 0.0), 3) if len(fila) > 15 and fila[15] is not None else 0.0
+    p_stock_minimo = round(float(fila[16] or 0.0), 3) if len(fila) > 16 and fila[16] is not None else 0.0
+    p_fecha_stock = (
+        str(fila[17]).strip()
+        if len(fila) > 17 and fila[17] is not None and str(fila[17]).strip()
+        else None
+    )
+
     datos.append({
         "ID_PRODUCTO": p_id,
         "NOMBRE": p_nom,
@@ -311,6 +340,10 @@ def cargar_catalogo_turso_filas(
         "FECHA_ACT": p_fecha,
         "fecha_costo_actualizado": p_fecha_costo,
         "fecha_precio_actualizado": p_fecha_precio,
+        "controla_stock": p_controla_stock,
+        "stock_actual": p_stock_actual,
+        "stock_minimo": p_stock_minimo,
+        "fecha_stock_actualizado": p_fecha_stock,
         "proveedores": proveedores_por_producto.get(p_id, []),
     })
 
@@ -515,6 +548,16 @@ def eliminar_producto_inteligente_turso(
       if tiene_rec_items:
         conn.execute(
             "UPDATE compras_recepciones_items SET producto_id = NULL WHERE producto_id = ?;",
+            (id_producto,),
+        )
+      tiene_stock_mov = bool(
+          conn.execute(
+              "SELECT 1 FROM sqlite_master WHERE type='table' AND name='stock_movimientos';"
+          ).fetchone()
+      )
+      if tiene_stock_mov:
+        conn.execute(
+            "DELETE FROM stock_movimientos WHERE producto_id = ?;",
             (id_producto,),
         )
       if tiene_auditoria:

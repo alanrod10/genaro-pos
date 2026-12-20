@@ -1933,7 +1933,62 @@ def guardar_recepcion_turso(
         costos_actualizados = 0
         precios_venta_actualizados = 0
         items_guardados = 0
+        stock_actualizados_ids: set = set()
         desglose_grupos: Dict[str, List[Dict[str, Any]]] = {}
+
+        from db.stock import now_utc_iso, round3, tiene_esquema_stock
+        esquema_stock_ok = tiene_esquema_stock(conn)
+        motivo_stock_rec = f"Recepción {preventista}" + (f" #{num_comp}" if num_comp else "")
+
+        def _sumar_stock_recepcion_si_corresponde(
+            pid_rec: Optional[int],
+            cant_rec: float,
+            bulto_rec: float,
+            sumar_flag: Any,
+        ) -> None:
+            if not esquema_stock_ok or pid_rec is None or sumar_flag is False:
+                return
+            delta = round3(float(cant_rec) * float(bulto_rec))
+            if delta <= 0:
+                return
+            row_st = conn.execute(
+                "SELECT COALESCE(controla_stock, 0), COALESCE(stock_actual, 0) FROM productos WHERE id = ?;",
+                (int(pid_rec),),
+            ).fetchone()
+            if not row_st or int(row_st[0] or 0) != 1:
+                return
+            stock_ant = round3(row_st[1] if row_st[1] is not None else 0.0)
+            stock_nuevo = round3(stock_ant + delta)
+            ts_now = now_utc_iso()
+            conn.execute(
+                """
+                UPDATE productos
+                SET stock_actual = ?, fecha_stock_actualizado = ?
+                WHERE id = ?;
+                """,
+                (stock_nuevo, ts_now, int(pid_rec)),
+            )
+            conn.execute(
+                """
+                INSERT INTO stock_movimientos (
+                    producto_id, fecha_hora_utc, tipo, cantidad_delta,
+                    stock_anterior, stock_nuevo, referencia_tipo, referencia_id,
+                    motivo, usuario
+                )
+                VALUES (?, ?, 'recepcion', ?, ?, ?, 'recepcion', ?, ?, ?);
+                """,
+                (
+                    int(pid_rec),
+                    ts_now,
+                    delta,
+                    stock_ant,
+                    stock_nuevo,
+                    str(recepcion_id),
+                    motivo_stock_rec,
+                    actor or "sistema",
+                ),
+            )
+            stock_actualizados_ids.add(int(pid_rec))
 
         for it in items_calc:
             costo_u = _normalizar_monto(it["costo_unitario_final"])
@@ -1986,6 +2041,13 @@ def guardar_recepcion_turso(
             )
             items_guardados += 1
 
+            _sumar_stock_recepcion_si_corresponde(
+                producto_id,
+                float(it["cantidad"]),
+                float(it["unidades_por_bulto"]),
+                it.get("sumar_stock", True),
+            )
+
             # Procesar presentaciones adicionales del renglón (es_desglose = 2, importe = 0)
             pres_mem_items: List[Dict[str, Any]] = []
             for pres in it.get("_presentaciones_calc") or []:
@@ -2029,6 +2091,13 @@ def guardar_recepcion_turso(
                     ),
                 )
                 items_guardados += 1
+
+                _sumar_stock_recepcion_si_corresponde(
+                    sync_pres["producto_id"],
+                    float(it["cantidad"]),
+                    float(pres["unidades_por_bulto"]),
+                    pres.get("sumar_stock", True),
+                )
 
                 if sync_pres["producto_id"] is not None:
                     pres_mem_items.append(
@@ -2123,12 +2192,15 @@ def guardar_recepcion_turso(
             pass
 
         detalle = obtener_recepcion_por_id_turso(recepcion_id, conn=conn)
+        productos_stock_actualizados = len(stock_actualizados_ids)
         partes_msg = [
             f"Recepción #{recepcion_id} guardada",
             f"{costos_actualizados} costo(s) actualizado(s)",
         ]
         if precios_venta_actualizados > 0:
             partes_msg.append(f"{precios_venta_actualizados} precio(s) de venta actualizado(s)")
+        if productos_stock_actualizados > 0:
+            partes_msg.append(f"{productos_stock_actualizados} stock(s) sumado(s)")
         partes_msg.append(f"{productos_creados} producto(s) creado(s).")
         return {
             "recepcion": detalle,
@@ -2136,6 +2208,7 @@ def guardar_recepcion_turso(
             "productos_actualizados": costos_actualizados,
             "costos_actualizados": costos_actualizados,
             "precios_venta_actualizados": precios_venta_actualizados,
+            "productos_stock_actualizados": productos_stock_actualizados,
             "items_guardados": items_guardados,
             "posible_duplicado": posible_duplicado,
             "mensaje": " · ".join(partes_msg),
@@ -2357,8 +2430,9 @@ def obtener_recepcion_por_id_turso(
 def eliminar_recepcion_turso(
     recepcion_id: int,
     conn: Optional[Any] = None,
+    actor: str = "sistema",
 ) -> Dict[str, Any]:
-    """Elimina una recepción y sus ítems en cascada sin alterar ticket_items ni productos."""
+    """Elimina una recepción y sus ítems en cascada, revirtiendo el stock sumado si aplica."""
     cerrar = False
     if conn is None:
         conn = _obtener_conexion_turso()
@@ -2372,6 +2446,79 @@ def eliminar_recepcion_turso(
         ).fetchone()
         if not row:
             raise RecepcionNoEncontrada(f"No existe ninguna recepción con ID {recepcion_id}.")
+
+        # Revertir stock sumado por esta recepción (solo si el producto sigue controlado y no fue ya revertido)
+        from db.stock import now_utc_iso, round3, tiene_esquema_stock
+        if tiene_esquema_stock(conn):
+            ref_id = str(int(recepcion_id))
+            ya_rev = conn.execute(
+                """
+                SELECT 1 FROM stock_movimientos
+                WHERE referencia_tipo = 'recepcion' AND referencia_id = ? AND tipo = 'eliminacion_recepcion'
+                LIMIT 1;
+                """,
+                (ref_id,),
+            ).fetchone()
+            if not ya_rev:
+                movs_rec = conn.execute(
+                    """
+                    SELECT producto_id, SUM(cantidad_delta)
+                    FROM stock_movimientos
+                    WHERE referencia_tipo = 'recepcion' AND referencia_id = ? AND tipo = 'recepcion'
+                    GROUP BY producto_id;
+                    """,
+                    (ref_id,),
+                ).fetchall()
+                ts_now = now_utc_iso()
+                prev_label = str(row[1] or "").strip()
+                comp_label = str(row[2] or "").strip()
+                motivo_rev = f"Eliminación recepción #{recepcion_id}" + (
+                    f" ({prev_label}" + (f" #{comp_label}" if comp_label else "") + ")"
+                    if prev_label
+                    else ""
+                )
+                for m_row in movs_rec:
+                    pid = m_row[0]
+                    sum_delta = round3(m_row[1] or 0.0)
+                    if pid is None or sum_delta <= 0:
+                        continue
+                    p_st = conn.execute(
+                        "SELECT COALESCE(controla_stock, 0), COALESCE(stock_actual, 0) FROM productos WHERE id = ?;",
+                        (int(pid),),
+                    ).fetchone()
+                    if not p_st or int(p_st[0] or 0) != 1:
+                        continue
+                    stock_ant = round3(p_st[1] if p_st[1] is not None else 0.0)
+                    delta_rev = round3(-sum_delta)
+                    stock_nuevo = round3(stock_ant + delta_rev)
+                    conn.execute(
+                        """
+                        UPDATE productos
+                        SET stock_actual = ?, fecha_stock_actualizado = ?
+                        WHERE id = ?;
+                        """,
+                        (stock_nuevo, ts_now, int(pid)),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO stock_movimientos (
+                            producto_id, fecha_hora_utc, tipo, cantidad_delta,
+                            stock_anterior, stock_nuevo, referencia_tipo, referencia_id,
+                            motivo, usuario
+                        )
+                        VALUES (?, ?, 'eliminacion_recepcion', ?, ?, ?, 'recepcion', ?, ?, ?);
+                        """,
+                        (
+                            int(pid),
+                            ts_now,
+                            delta_rev,
+                            stock_ant,
+                            stock_nuevo,
+                            ref_id,
+                            motivo_rev,
+                            actor or "sistema",
+                        ),
+                    )
 
         conn.execute(
             "DELETE FROM compras_recepciones_items WHERE recepcion_id = ?;",

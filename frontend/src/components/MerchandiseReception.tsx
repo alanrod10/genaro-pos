@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { CATEGORIAS_CANONICAS, Producto } from "../types/catalog";
+import { CATEGORIAS_CANONICAS, esStockControlado, Producto } from "../types/catalog";
 import {
   CANONICAL_PREVENTISTAS,
   CONDICIONES_PAGO_OPCIONES,
@@ -46,6 +46,7 @@ interface DraftPresentacion {
   precio_venta_original: number | null;
   actualizar_catalogo: boolean;
   activar_preventista: boolean;
+  sumar_stock: boolean;
   crear_nuevo: boolean;
   nuevo_nombre: string;
   nuevo_categoria: string;
@@ -74,6 +75,7 @@ interface DraftRow {
   precio_venta_original: number | null;
   actualizar_catalogo: boolean;
   activar_como_actual: boolean;
+  sumar_stock: boolean;
   presentaciones: DraftPresentacion[];
   // Alta inline de producto nuevo
   crear_nuevo: boolean;
@@ -313,6 +315,7 @@ function createEmptyPresentacion(defaultTipoCosto: "normal" | "promo" = "normal"
     precio_venta_original: null,
     actualizar_catalogo: false,
     activar_preventista: true,
+    sumar_stock: true,
     crear_nuevo: false,
     nuevo_nombre: "",
     nuevo_categoria: "Otros",
@@ -343,6 +346,7 @@ function createEmptyManualRow(): DraftRow {
     precio_venta_original: null,
     actualizar_catalogo: false,
     activar_como_actual: true,
+    sumar_stock: true,
     presentaciones: [],
     crear_nuevo: false,
     nuevo_nombre: "",
@@ -721,6 +725,7 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
             precio_venta_original: subPvOrig,
             actualizar_catalogo: subPid != null,
             activar_como_actual: true,
+            sumar_stock: true,
             presentaciones: [],
             crear_nuevo: false,
             nuevo_nombre: item.descripcion,
@@ -755,6 +760,7 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
               precio_venta_original: presPvOrig,
               actualizar_catalogo: true,
               activar_preventista: true,
+              sumar_stock: true,
               crear_nuevo: false,
               nuevo_nombre: "",
               nuevo_categoria: "Otros",
@@ -785,6 +791,7 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
           precio_venta_original: mainPvOrig,
           actualizar_catalogo: mainPid != null,
           activar_como_actual: true,
+          sumar_stock: true,
           presentaciones: hidratadasPres,
           crear_nuevo: false,
           nuevo_nombre: item.descripcion,
@@ -1170,6 +1177,7 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
         precio_venta_original: pvOrig,
         actualizar_catalogo: true,
         activar_como_actual: true,
+        sumar_stock: true,
         presentaciones: [],
         crear_nuevo: false,
         nuevo_nombre: "",
@@ -1515,6 +1523,7 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
           precio_venta: pvPresPayload,
           actualizar_catalogo: pres.crear_nuevo ? true : pres.actualizar_catalogo,
           activar_preventista: pres.activar_preventista,
+          sumar_stock: pres.sumar_stock,
         });
       }
 
@@ -1540,6 +1549,7 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
         actualizar_catalogo: row.crear_nuevo ? true : row.actualizar_catalogo,
         activar_como_actual: row.activar_como_actual,
         activar_preventista: row.activar_como_actual,
+        sumar_stock: row.sumar_stock,
         presentaciones: presentacionesPayload.length > 0 ? presentacionesPayload : undefined,
       });
     }
@@ -1579,6 +1589,7 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
           costos_actualizados,
           productos_creados,
           precios_venta_actualizados = 0,
+          productos_stock_actualizados = 0,
         } = res.data;
         const partes = ["Recepción guardada"];
         if (costos_actualizados > 0) {
@@ -1594,6 +1605,13 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
               precios_venta_actualizados === 1
                 ? "precio de venta actualizado"
                 : "precios de venta actualizados"
+            }`
+          );
+        }
+        if (productos_stock_actualizados > 0) {
+          partes.push(
+            `${productos_stock_actualizados} ${
+              productos_stock_actualizados === 1 ? "stock sumado" : "stocks sumados"
             }`
           );
         }
@@ -2734,6 +2752,32 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
                         />
                         <span>Activar preventista</span>
                       </label>
+                      {!row.crear_nuevo &&
+                        row.producto_id !== null &&
+                        esStockControlado(productosPorId.get(row.producto_id)) && (
+                          <label
+                            className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-400 cursor-pointer select-none"
+                            data-testid={`label-rec-sumar-stock-${idx}`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={row.sumar_stock}
+                              onChange={(e) =>
+                                updateRow(row.uid, { sumar_stock: e.target.checked })
+                              }
+                              data-testid={`chk-rec-sumar-stock-${idx}`}
+                            />
+                            <span>
+                              Sumar stock (+
+                              {Math.round(
+                                (Number(row.cantidad) || 0) *
+                                  (Number(row.unidades_por_bulto) || 1) *
+                                  1000
+                              ) / 1000}{" "}
+                              u.)
+                            </span>
+                          </label>
+                        )}
                     </div>
                   </div>
 
@@ -3107,6 +3151,29 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
                                   />
                                   <span>Activar preventista</span>
                                 </label>
+                                {!pres.crear_nuevo &&
+                                  pres.producto_id !== null &&
+                                  esStockControlado(linkedPresProd) && (
+                                    <label
+                                      className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-400 cursor-pointer select-none"
+                                      data-testid={`label-pres-sumar-stock-${idx}-${pIdx}`}
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        checked={pres.sumar_stock}
+                                        onChange={(e) =>
+                                          updatePresentacion(row.uid, pres.uid, {
+                                            sumar_stock: e.target.checked,
+                                          })
+                                        }
+                                        data-testid={`chk-pres-sumar-stock-${idx}-${pIdx}`}
+                                      />
+                                      <span>
+                                        Sumar stock (+
+                                        {Math.round((divPres ?? 0) * 1000) / 1000} u.)
+                                      </span>
+                                    </label>
+                                  )}
                               </div>
                             </div>
                           </div>

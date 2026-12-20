@@ -71,6 +71,14 @@ import {
   guardarAliasPreventistaWorker,
 } from "../db/receptions.js";
 import {
+  listarStockWorker,
+  configurarStockMasivoWorker,
+  actualizarStockMinimoWorker,
+  registrarConteoFisicoWorker,
+  registrarAjusteStockWorker,
+  listarMovimientosStockWorker,
+} from "../db/stock.js";
+import {
   obtenerEstadoLaboratorioWorker,
   obtenerResumenGeneralWorker,
   obtenerFondosCatalogoWorker,
@@ -584,7 +592,74 @@ export async function handleRequest(request, env, dbClient, scramServer) {
       const authErr = requireRole(["admin", "socio", "administrador"], "eliminar recepciones de mercadería");
       if (authErr) return authErr;
       const id = matchReceptionById[1];
-      const res = await eliminarRecepcionWorker(dbClient, id);
+      const res = await eliminarRecepcionWorker(dbClient, id, currentUser);
+      return jsonResponse(res);
+    }
+
+    // ==========================================
+    // --- CONTROL DE STOCK SELECTIVO (MIG 019) ---
+    // ==========================================
+
+    // GET /api/stock
+    if (method === "GET" && path === "/api/stock") {
+      const authErr = requireRole(["admin", "socio", "administrador"], "consultar el control de stock");
+      if (authErr) return authErr;
+      const q = url.searchParams.get("q");
+      const categoria = url.searchParams.get("categoria");
+      const proveedor = url.searchParams.get("proveedor");
+      const soloAlertasRaw = (url.searchParams.get("solo_alertas") || "").toLowerCase();
+      const solo_alertas = soloAlertasRaw === "true" || soloAlertasRaw === "1";
+      const res = await listarStockWorker(dbClient, { q, categoria, proveedor, solo_alertas });
+      return jsonResponse(res);
+    }
+
+    // POST /api/stock/config/bulk
+    if (method === "POST" && path === "/api/stock/config/bulk") {
+      const authErr = requireRole(["admin", "socio", "administrador"], "configurar productos controlados de stock");
+      if (authErr) return authErr;
+      const body = await request.json();
+      const res = await configurarStockMasivoWorker(dbClient, body, currentUser);
+      return jsonResponse(res);
+    }
+
+    // PATCH /api/stock/:producto_id/minimo
+    const matchStockMinimo = path.match(/^\/api\/stock\/([^/]+)\/minimo\/?$/);
+    if (method === "PATCH" && matchStockMinimo) {
+      const authErr = requireRole(["admin", "socio", "administrador"], "actualizar stock mínimo");
+      if (authErr) return authErr;
+      const body = await request.json();
+      const res = await actualizarStockMinimoWorker(dbClient, matchStockMinimo[1], body, currentUser);
+      return jsonResponse(res);
+    }
+
+    // POST /api/stock/:producto_id/conteo
+    const matchStockConteo = path.match(/^\/api\/stock\/([^/]+)\/conteo\/?$/);
+    if (method === "POST" && matchStockConteo) {
+      const authErr = requireRole(["admin", "socio", "administrador"], "registrar conteo físico de stock");
+      if (authErr) return authErr;
+      const body = await request.json();
+      const res = await registrarConteoFisicoWorker(dbClient, matchStockConteo[1], body, currentUser);
+      return jsonResponse(res);
+    }
+
+    // POST /api/stock/:producto_id/ajuste
+    const matchStockAjuste = path.match(/^\/api\/stock\/([^/]+)\/ajuste\/?$/);
+    if (method === "POST" && matchStockAjuste) {
+      const authErr = requireRole(["admin", "socio", "administrador"], "registrar ajuste o merma de stock");
+      if (authErr) return authErr;
+      const body = await request.json();
+      const res = await registrarAjusteStockWorker(dbClient, matchStockAjuste[1], body, currentUser);
+      return jsonResponse(res);
+    }
+
+    // GET /api/stock/:producto_id/movimientos
+    const matchStockMovimientos = path.match(/^\/api\/stock\/([^/]+)\/movimientos\/?$/);
+    if (method === "GET" && matchStockMovimientos) {
+      const authErr = requireRole(["admin", "socio", "administrador"], "consultar kardex de movimientos de stock");
+      if (authErr) return authErr;
+      const limit = url.searchParams.get("limit") ? parseInt(url.searchParams.get("limit"), 10) : 50;
+      const offset = url.searchParams.get("offset") ? parseInt(url.searchParams.get("offset"), 10) : 0;
+      const res = await listarMovimientosStockWorker(dbClient, matchStockMovimientos[1], { limit, offset });
       return jsonResponse(res);
     }
 

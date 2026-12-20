@@ -174,6 +174,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
         },
         items: items.map((it) => ({
           ticket_id: ticketId,
+          producto_id: it.producto_id,
           producto: it.nombre.trim(),
           cantidad: parseFloat(it.cantidad.toFixed(6)),
           unidad: it.unidad.trim() || "Unidad",

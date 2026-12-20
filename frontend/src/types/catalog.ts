@@ -62,7 +62,16 @@ export interface Producto {
   fecha_act: string;
   fecha_costo_actualizado?: string | null;
   fecha_precio_actualizado?: string | null;
+  controla_stock?: boolean | number;
+  stock_actual?: number;
+  stock_minimo?: number;
+  fecha_stock_actualizado?: string | null;
   proveedores?: ProductoProveedor[];
+}
+
+export function esStockControlado(prod?: Pick<Producto, "controla_stock"> | null): boolean {
+  if (!prod) return false;
+  return prod.controla_stock === 1 || prod.controla_stock === true;
 }
 
 export interface ProductoInput {

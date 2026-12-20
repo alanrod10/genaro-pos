@@ -34,6 +34,10 @@ import {
   obtenerSesionGuardada,
 } from "./services/api";
 import {
+  actualizarEstadoVenta,
+  actualizarEstadoVentaDemo,
+  aplicarDescuentoStockProductos,
+  descontarStockCatalogoLocal,
   GastoColaLocal,
   guardarCatalogoCache,
   guardarVentaLocal,
@@ -632,6 +636,18 @@ export const App: React.FC = () => {
 
     if (res.estado === "sincronizada") {
       // 3. Confirmación exitosa del backend:
+      // - Descontar stock inmediatamente en memoria e IndexedDB para reflejar en Caja al instante
+      setProductos((prev) => aplicarDescuentoStockProductos(prev, payload.items));
+      await descontarStockCatalogoLocal(payload.items, usarAlmacenDemo).catch(() => {});
+      if (usarAlmacenDemo) {
+        await actualizarEstadoVentaDemo(payload.ticket.ticket_id, {
+          stock_descontado_local: true,
+        }).catch(() => {});
+      } else {
+        await actualizarEstadoVenta(payload.ticket.ticket_id, {
+          stock_descontado_local: true,
+        }).catch(() => {});
+      }
       // - Vaciar el carrito automáticamente
       // - Reiniciar el estado temporal del ticket
       // - Mantener intacto el catálogo
@@ -647,7 +663,18 @@ export const App: React.FC = () => {
       );
       throw new Error(res.mensaje || "Venta requiere revisión en el servidor");
     } else {
-      // Estado 'pendiente' o fallo de confirmación/sincronización: NO vaciar carrito
+      // Estado 'pendiente' (encolada offline): descontar stock localmente al instante para Caja
+      setProductos((prev) => aplicarDescuentoStockProductos(prev, payload.items));
+      await descontarStockCatalogoLocal(payload.items, usarAlmacenDemo).catch(() => {});
+      if (usarAlmacenDemo) {
+        await actualizarEstadoVentaDemo(payload.ticket.ticket_id, {
+          stock_descontado_local: true,
+        }).catch(() => {});
+      } else {
+        await actualizarEstadoVenta(payload.ticket.ticket_id, {
+          stock_descontado_local: true,
+        }).catch(() => {});
+      }
       addToast(
         `Venta ${payload.ticket.ticket_id} encolada pero no confirmada aún por el servidor (${res.mensaje || "error de sincronización"}). El carrito no fue vaciado.`,
         "warning"

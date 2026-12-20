@@ -3,6 +3,7 @@ export type MetodoPago = "EFECTIVO" | "TRANSFERENCIA" | "MIXTO";
 export interface ItemVentaInput {
   id?: number;
   ticket_id?: string;
+  producto_id?: number;
   producto: string;
   producto_nombre?: string;
   cantidad: number;
@@ -55,6 +56,7 @@ export interface VentaLocal {
   anulado?: boolean;
   motivo_anulacion?: string;
   auditoria?: VentaAuditoria[];
+  stock_descontado_local?: boolean;
 }
 
 export interface ItemCarrito {

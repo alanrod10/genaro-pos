@@ -333,6 +333,13 @@ function mapearProductoWorker(p, proveedores = []) {
     ? String(p.fecha_precio_actualizado).trim()
     : "";
   const fechaAct = String(p.fecha_actualizacion ?? p.fecha_act ?? "");
+  const fsRaw =
+    p.fecha_stock_actualizado !== undefined && p.fecha_stock_actualizado !== null
+      ? String(p.fecha_stock_actualizado).trim()
+      : "";
+  const controlaStockInt = Number(p.controla_stock ?? 0) === 1 || p.controla_stock === true ? 1 : 0;
+  const stockActualVal = Math.round(Number(p.stock_actual ?? 0) * 1000) / 1000;
+  const stockMinimoVal = Math.round(Number(p.stock_minimo ?? 0) * 1000) / 1000;
 
   return {
     ...p,
@@ -358,6 +365,10 @@ function mapearProductoWorker(p, proveedores = []) {
     fecha_act: fechaAct,
     fecha_costo_actualizado: fcRaw || null,
     fecha_precio_actualizado: fpRaw || null,
+    controla_stock: controlaStockInt,
+    stock_actual: Object.is(stockActualVal, -0) ? 0 : stockActualVal,
+    stock_minimo: Object.is(stockMinimoVal, -0) ? 0 : stockMinimoVal,
+    fecha_stock_actualizado: fsRaw || null,
     proveedores: Array.isArray(proveedores) ? proveedores : [],
   };
 }
@@ -589,6 +600,18 @@ export async function obtenerProductoDetalle(client, id) {
   const cpCol = cols.has("costo_promo")
     ? "costo_promo"
     : "NULL as costo_promo";
+  const csCol = cols.has("controla_stock")
+    ? "COALESCE(controla_stock, 0) as controla_stock"
+    : "0 as controla_stock";
+  const saCol = cols.has("stock_actual")
+    ? "COALESCE(stock_actual, 0) as stock_actual"
+    : "0 as stock_actual";
+  const smCol = cols.has("stock_minimo")
+    ? "COALESCE(stock_minimo, 0) as stock_minimo"
+    : "0 as stock_minimo";
+  const fsCol = cols.has("fecha_stock_actualizado")
+    ? "fecha_stock_actualizado"
+    : "NULL as fecha_stock_actualizado";
 
   const prodIdNum = Number(id);
   const isNumeric = /^\d+$/.test(String(id));
@@ -603,7 +626,11 @@ export async function obtenerProductoDetalle(client, id) {
                  ${fcCol},
                  ${fpCol},
                  ${cnCol},
-                 ${cpCol}
+                 ${cpCol},
+                 ${csCol},
+                 ${saCol},
+                 ${smCol},
+                 ${fsCol}
           FROM productos
           WHERE ${isNumeric ? "id = ?" : "id = ? OR nombre = ?"};`,
     args: isNumeric ? [prodIdNum] : [id, String(id)],
@@ -630,6 +657,18 @@ export async function listarProductos(client, { includeInactive = false, search 
   const cpCol = cols.has("costo_promo")
     ? "costo_promo"
     : "NULL as costo_promo";
+  const csCol = cols.has("controla_stock")
+    ? "COALESCE(controla_stock, 0) as controla_stock"
+    : "0 as controla_stock";
+  const saCol = cols.has("stock_actual")
+    ? "COALESCE(stock_actual, 0) as stock_actual"
+    : "0 as stock_actual";
+  const smCol = cols.has("stock_minimo")
+    ? "COALESCE(stock_minimo, 0) as stock_minimo"
+    : "0 as stock_minimo";
+  const fsCol = cols.has("fecha_stock_actualizado")
+    ? "fecha_stock_actualizado"
+    : "NULL as fecha_stock_actualizado";
 
   let sql = `
     SELECT id,
@@ -644,7 +683,11 @@ export async function listarProductos(client, { includeInactive = false, search 
            ${fcCol},
            ${fpCol},
            ${cnCol},
-           ${cpCol}
+           ${cpCol},
+           ${csCol},
+           ${saCol},
+           ${smCol},
+           ${fsCol}
     FROM productos
     WHERE 1=1
   `;
@@ -1361,6 +1404,15 @@ export async function eliminarProductoInteligente(client, id, usuario) {
           args: [realId],
         });
       }
+      const hasStockMov = await client.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='stock_movimientos';"
+      );
+      if (hasStockMov.rows.length > 0) {
+        deleteBatch.push({
+          sql: "DELETE FROM stock_movimientos WHERE producto_id = ?;",
+          args: [realId],
+        });
+      }
     } catch {}
     deleteBatch.push(
       {
@@ -1467,7 +1519,17 @@ export function normalizarPayloadVenta(ticket, items) {
       costoSnapshot = Math.round(cVal);
     }
 
+    const rawPid = it?.producto_id ?? it?.id_producto ?? null;
+    let productoIdIn = null;
+    if (rawPid !== null && rawPid !== undefined && String(rawPid).trim() !== "") {
+      const parsedPid = Number(rawPid);
+      if (Number.isInteger(parsedPid) && parsedPid > 0) {
+        productoIdIn = parsedPid;
+      }
+    }
+
     return {
+      producto_id: productoIdIn,
       producto_nombre: productoNombre,
       cantidad,
       unidad: String(it?.unidad || "Unidad").trim(),
@@ -1497,17 +1559,63 @@ export async function registrarVentaIdempotente(client, { ticket, items, usuario
   const { cabecera, items: detalle, sumaSubtotales } = normalizarPayloadVenta(ticket, items);
   const ticketId = cabecera.id;
 
-  // 1. Comprobación de idempotencia por ID de ticket
-  const prev = await client.execute({
-    sql: "SELECT id, total_venta, monto_efectivo, monto_transferencia, metodo_pago, fecha_hora_utc, anulado FROM tickets WHERE id = ?;",
-    args: [ticketId],
-  });
-  if (prev.rows.length > 0) {
-    const row = prev.rows[0];
-    const prevItemsRs = await client.execute({
+  const round3Stock = (v) => {
+    const res = Math.round(Number(v) * 1000) / 1000;
+    return Object.is(res, -0) ? 0 : res;
+  };
+
+  // SUBREQUEST 1: Batch de lectura único (idempotencia + catálogo + estado de stock) -> O(1) subrequests
+  const explicitPids = [...new Set(detalle.map((i) => i.producto_id).filter((id) => id !== null && id !== undefined))];
+  const nombresUnicos = [...new Set(detalle.map((i) => i.producto_nombre.toLowerCase()))];
+
+  const readStmts = [
+    {
+      sql: "SELECT id, total_venta, monto_efectivo, monto_transferencia, metodo_pago, fecha_hora_utc, anulado FROM tickets WHERE id = ?;",
+      args: [ticketId],
+    },
+    {
       sql: "SELECT producto_nombre, cantidad, precio_unitario, subtotal FROM ticket_items WHERE ticket_id = ? ORDER BY id ASC;",
       args: [ticketId],
+    },
+  ];
+
+  let explicitPidsIdx = -1;
+  if (explicitPids.length > 0) {
+    explicitPidsIdx = readStmts.length;
+    const pidPh = explicitPids.map(() => "?").join(",");
+    readStmts.push({
+      sql: `SELECT id, costo as costo_unitario,
+                   COALESCE(controla_stock, 0) as controla_stock,
+                   COALESCE(stock_actual, 0) as stock_actual
+            FROM productos
+            WHERE id IN (${pidPh});`,
+      args: explicitPids,
     });
+  }
+
+  let namesIdx = -1;
+  if (nombresUnicos.length > 0) {
+    namesIdx = readStmts.length;
+    const namePh = nombresUnicos.map(() => "?").join(",");
+    readStmts.push({
+      sql: `SELECT LOWER(nombre) as nombre_lower, COUNT(*) as cnt,
+                   MIN(id) as id,
+                   MIN(costo) as costo_unitario,
+                   MIN(COALESCE(controla_stock, 0)) as controla_stock,
+                   MIN(COALESCE(stock_actual, 0)) as stock_actual
+            FROM productos
+            WHERE activo = 1 AND LOWER(nombre) IN (${namePh})
+            GROUP BY LOWER(nombre);`,
+      args: nombresUnicos,
+    });
+  }
+
+  const readRes = await client.batch(readStmts, "read");
+  const prev = readRes[0];
+  const prevItemsRs = readRes[1];
+
+  if (prev.rows.length > 0) {
+    const row = prev.rows[0];
     const sameHeader =
       Number(row.anulado) === 0 &&
       Math.abs(Number(row.total_venta) - cabecera.total_venta) <= 0.01 &&
@@ -1553,23 +1661,29 @@ export async function registrarVentaIdempotente(client, { ticket, items, usuario
     );
   }
 
-  // Resolver productos activos no ambiguos en catálogo
-  const nombresUnicos = [...new Set(detalle.map((i) => i.producto_nombre.toLowerCase()))];
-  const placeholders = nombresUnicos.map(() => "?").join(",");
-  const prodsRs = await client.execute({
-    sql: `SELECT LOWER(nombre) as nombre_lower, COUNT(*) as cnt, MIN(id) as id, MIN(costo) as costo_unitario
-          FROM productos
-          WHERE activo = 1 AND LOWER(nombre) IN (${placeholders})
-          GROUP BY LOWER(nombre);`,
-    args: nombresUnicos,
-  });
-  const prodsMap = new Map();
-  for (const r of prodsRs.rows) {
-    if (Number(r.cnt) === 1) {
-      prodsMap.set(r.nombre_lower, {
+  const prodsByIdMap = new Map();
+  if (explicitPidsIdx >= 0) {
+    for (const r of readRes[explicitPidsIdx].rows) {
+      prodsByIdMap.set(Number(r.id), {
         id: Number(r.id),
         costo_unitario: r.costo_unitario !== null && r.costo_unitario !== undefined ? Number(r.costo_unitario) : null,
+        controla_stock: Number(r.controla_stock ?? 0) === 1 ? 1 : 0,
+        stock_actual: round3Stock(r.stock_actual ?? 0),
       });
+    }
+  }
+
+  const prodsByNameMap = new Map();
+  if (namesIdx >= 0) {
+    for (const r of readRes[namesIdx].rows) {
+      if (Number(r.cnt) === 1) {
+        prodsByNameMap.set(r.nombre_lower, {
+          id: Number(r.id),
+          costo_unitario: r.costo_unitario !== null && r.costo_unitario !== undefined ? Number(r.costo_unitario) : null,
+          controla_stock: Number(r.controla_stock ?? 0) === 1 ? 1 : 0,
+          stock_actual: round3Stock(r.stock_actual ?? 0),
+        });
+      }
     }
   }
 
@@ -1589,10 +1703,15 @@ export async function registrarVentaIdempotente(client, { ticket, items, usuario
     },
   ];
 
+  // Agrupar cantidades por producto_id para productos controlados (sin bloquear jamás)
+  const stockDeductionsMap = new Map();
+
   for (const it of detalle) {
-    const prod = prodsMap.get(it.producto_nombre.toLowerCase());
+    const prod =
+      it.producto_id !== null && prodsByIdMap.has(it.producto_id)
+        ? prodsByIdMap.get(it.producto_id)
+        : prodsByNameMap.get(it.producto_nombre.toLowerCase());
     const prodId = prod ? prod.id : null;
-    // Conservar snapshot de costo unitario capturado al agregar al carrito si fue provisto
     const costoUnit =
       it.costo_snapshot !== null && it.costo_snapshot !== undefined
         ? it.costo_snapshot
@@ -1611,6 +1730,47 @@ export async function registrarVentaIdempotente(client, { ticket, items, usuario
         it.subtotal,
         it.metodo_pago,
         costoUnit,
+      ],
+    });
+
+    if (prod && prod.controla_stock === 1) {
+      const prevAcc = stockDeductionsMap.get(prod.id);
+      if (prevAcc) {
+        prevAcc.qty = round3Stock(prevAcc.qty + it.cantidad);
+      } else {
+        stockDeductionsMap.set(prod.id, {
+          stockAnterior: prod.stock_actual,
+          qty: round3Stock(it.cantidad),
+        });
+      }
+    }
+  }
+
+  const nowStockIso = new Date().toISOString();
+  for (const [pid, info] of stockDeductionsMap.entries()) {
+    if (info.qty <= 0) continue;
+    const stockNuevo = round3Stock(info.stockAnterior - info.qty);
+    const delta = round3Stock(-info.qty);
+    statements.push({
+      sql: "UPDATE productos SET stock_actual = ?, fecha_stock_actualizado = ? WHERE id = ?;",
+      args: [stockNuevo, nowStockIso, pid],
+    });
+    statements.push({
+      sql: `INSERT INTO stock_movimientos (
+              producto_id, fecha_hora_utc, tipo, cantidad_delta,
+              stock_anterior, stock_nuevo, referencia_tipo, referencia_id,
+              motivo, usuario
+            )
+            VALUES (?, ?, 'venta', ?, ?, ?, 'ticket', ?, ?, ?);`,
+      args: [
+        pid,
+        nowStockIso,
+        delta,
+        info.stockAnterior,
+        stockNuevo,
+        String(cabecera.id),
+        `Venta ticket ${cabecera.id}`,
+        usuario || "sistema",
       ],
     });
   }
@@ -1647,6 +1807,7 @@ export async function registrarVentaIdempotente(client, { ticket, items, usuario
     })
   );
 
+  // SUBREQUEST 2: Batch de escritura único (ticket + items + stock + kardex + auditoría + outbox)
   await client.batch(statements, "write");
 
   return {
@@ -1831,7 +1992,75 @@ export async function anularVenta(client, ticketId, usuario, motivo) {
   if (!existing) {
     throw new Error(`NOT_FOUND: El ticket '${ticketId}' no existe.`);
   }
+  if (Number(existing.ticket?.anulado || 0) === 1) {
+    return {
+      ...existing,
+      anulado: true,
+      motivo: existing.ticket?.motivo_anulacion || motivo,
+    };
+  }
+
   const nowUtc = new Date().toISOString();
+  const round3Stock = (v) => {
+    const res = Math.round(Number(v) * 1000) / 1000;
+    return Object.is(res, -0) ? 0 : res;
+  };
+
+  // Consultar movimientos previos de stock en 1 solo batch read para reintegrar sin doble reintegro
+  const stockWriteStmts = [];
+  try {
+    const stockReadRes = await client.batch(
+      [
+        {
+          sql: `SELECT 1 as existe FROM stock_movimientos
+                WHERE referencia_tipo = 'ticket' AND referencia_id = ? AND tipo = 'anulacion_venta'
+                LIMIT 1;`,
+          args: [String(ticketId)],
+        },
+        {
+          sql: `SELECT sm.producto_id,
+                       SUM(ABS(sm.cantidad_delta)) as qty,
+                       COALESCE(p.controla_stock, 0) as controla_stock,
+                       COALESCE(p.stock_actual, 0) as stock_actual
+                FROM stock_movimientos sm
+                JOIN productos p ON p.id = sm.producto_id
+                WHERE sm.referencia_tipo = 'ticket' AND sm.referencia_id = ? AND sm.tipo = 'venta'
+                GROUP BY sm.producto_id;`,
+          args: [String(ticketId)],
+        },
+      ],
+      "read"
+    );
+
+    const yaRevertido = stockReadRes[0].rows.length > 0;
+    if (!yaRevertido) {
+      const motivoTxt = String(motivo || "").trim() || `Anulación ticket ${ticketId}`;
+      for (const r of stockReadRes[1].rows) {
+        if (Number(r.controla_stock ?? 0) !== 1) continue;
+        const qty = round3Stock(r.qty ?? 0);
+        if (qty <= 0) continue;
+        const pid = Number(r.producto_id);
+        const stockAnt = round3Stock(r.stock_actual ?? 0);
+        const stockNuevo = round3Stock(stockAnt + qty);
+        stockWriteStmts.push({
+          sql: "UPDATE productos SET stock_actual = ?, fecha_stock_actualizado = ? WHERE id = ?;",
+          args: [stockNuevo, nowUtc, pid],
+        });
+        stockWriteStmts.push({
+          sql: `INSERT INTO stock_movimientos (
+                  producto_id, fecha_hora_utc, tipo, cantidad_delta,
+                  stock_anterior, stock_nuevo, referencia_tipo, referencia_id,
+                  motivo, usuario
+                )
+                VALUES (?, ?, 'anulacion_venta', ?, ?, ?, 'ticket', ?, ?, ?);`,
+          args: [pid, nowUtc, qty, stockAnt, stockNuevo, String(ticketId), motivoTxt, usuario || "sistema"],
+        });
+      }
+    }
+  } catch {
+    // Fallback seguro si el entorno aún no tiene tabla stock_movimientos
+  }
+
   const outboxStmt = enqueueOutboxStatement({
     eventType: "SALE_VOIDED",
     entityType: "TICKET",
@@ -1856,6 +2085,7 @@ export async function anularVenta(client, ticketId, usuario, motivo) {
       sql: "UPDATE tickets SET anulado = 1, motivo_anulacion = ? WHERE id = ?;",
       args: [motivo, ticketId],
     },
+    ...stockWriteStmts,
     {
       sql: `INSERT INTO ventas_auditoria (ticket_id, item_id, accion, motivo, usuario, creado_en_utc)
             VALUES (?, NULL, 'ANULACION', ?, ?, ?);`,
@@ -4229,7 +4459,11 @@ export async function inicializarEsquemaCompleto(client) {
       activo INTEGER NOT NULL DEFAULT 1 CHECK (activo IN (0, 1)),
       fecha_actualizacion TEXT NOT NULL DEFAULT (datetime ('now')),
       fecha_costo_actualizado TEXT DEFAULT NULL,
-      fecha_precio_actualizado TEXT DEFAULT NULL
+      fecha_precio_actualizado TEXT DEFAULT NULL,
+      controla_stock INTEGER NOT NULL DEFAULT 0,
+      stock_actual REAL NOT NULL DEFAULT 0,
+      stock_minimo REAL NOT NULL DEFAULT 0,
+      fecha_stock_actualizado TEXT
     );`,
     `CREATE TABLE IF NOT EXISTS producto_proveedores (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -4856,7 +5090,23 @@ export async function inicializarEsquemaCompleto(client) {
       tipo_costo TEXT NOT NULL DEFAULT 'normal' CHECK(tipo_costo IN ('normal', 'promo')),
       actualizo_catalogo INTEGER NOT NULL DEFAULT 0
     );`,
-    `CREATE INDEX IF NOT EXISTS idx_recepciones_items_rec ON compras_recepciones_items(recepcion_id);`
+    `CREATE INDEX IF NOT EXISTS idx_recepciones_items_rec ON compras_recepciones_items(recepcion_id);`,
+    `CREATE TABLE IF NOT EXISTS stock_movimientos (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      producto_id INTEGER NOT NULL REFERENCES productos(id),
+      fecha_hora_utc TEXT NOT NULL,
+      tipo TEXT NOT NULL,
+      cantidad_delta REAL NOT NULL,
+      stock_anterior REAL NOT NULL,
+      stock_nuevo REAL NOT NULL,
+      referencia_tipo TEXT,
+      referencia_id TEXT,
+      motivo TEXT,
+      usuario TEXT
+    );`,
+    `CREATE INDEX IF NOT EXISTS idx_stock_mov_prod_fecha ON stock_movimientos(producto_id, fecha_hora_utc DESC);`,
+    `CREATE INDEX IF NOT EXISTS idx_stock_mov_ref ON stock_movimientos(referencia_tipo, referencia_id);`,
+    `CREATE INDEX IF NOT EXISTS idx_productos_controla_stock ON productos(controla_stock);`
   ], "write");
 
   const aliasesSeed = [

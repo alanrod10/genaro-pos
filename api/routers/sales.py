@@ -57,6 +57,7 @@ def crear_venta(
         {
             "TICKET_ID": payload.ticket.ticket_id,
             "FECHA": payload.ticket.fecha,
+            "PRODUCTO_ID": item.producto_id,
             "PRODUCTO": item.producto,
             "CANTIDAD": item.cantidad,
             "UNIDAD": item.unidad,

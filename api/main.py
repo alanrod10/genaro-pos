@@ -43,6 +43,7 @@ from api.routers import (
     reports,
     sales,
     services,
+    stock,
     system,
     tesoreria,
 )
@@ -209,6 +210,12 @@ app.include_router(
     receptions.router,
     prefix="/api/receptions",
     tags=["Recepción de Mercadería"],
+    dependencies=[Depends(get_current_user)],
+)
+app.include_router(
+    stock.router,
+    prefix="/api/stock",
+    tags=["Stock Selectivo"],
     dependencies=[Depends(get_current_user)],
 )
 app.include_router(

@@ -1746,7 +1746,9 @@ export async function guardarRecepcionWorker(client, body, usuario = "sistema") 
                    activo,
                    COALESCE(fecha_actualizacion, '') as fecha_actualizacion,
                    fecha_costo_actualizado,
-                   fecha_precio_actualizado
+                   fecha_precio_actualizado,
+                   COALESCE(controla_stock, 0) as controla_stock,
+                   COALESCE(stock_actual, 0) as stock_actual
             FROM productos
             WHERE id IN (${pidPh});`,
       args: uniquePids,
@@ -1858,6 +1860,8 @@ export async function guardarRecepcionWorker(client, body, usuario = "sistema") 
         fecha_actualizacion: String(p.fecha_actualizacion || ""),
         fecha_costo_actualizado: p.fecha_costo_actualizado ? String(p.fecha_costo_actualizado).trim() : null,
         fecha_precio_actualizado: p.fecha_precio_actualizado ? String(p.fecha_precio_actualizado).trim() : null,
+        controla_stock: Number(p.controla_stock ?? 0) === 1 ? 1 : 0,
+        stock_actual: Math.round(Number(p.stock_actual ?? 0) * 1000) / 1000,
         proveedores: (ppByProd.get(pid) || []).map((s) => ({ ...s })),
       });
     }
@@ -2011,6 +2015,46 @@ export async function guardarRecepcionWorker(client, body, usuario = "sistema") 
   let seqIdx = 0;
   const desgloseGrupos = new Map();
   const memoriaPendiente = [];
+  const stockActualizadosIds = new Set();
+
+  const round3Rec = (v) => {
+    const res = Math.round(Number(v) * 1000) / 1000;
+    return Object.is(res, -0) ? 0 : res;
+  };
+  const motivoStockRec = `Recepción ${preventista}${numComp ? ` #${numComp}` : ""}`;
+  const pushStockRecepcionSiCorresponde = (pidRec, cantRec, bultoRec, sumarFlag) => {
+    if (pidRec === null || pidRec === undefined || sumarFlag === false) return;
+    const prodState = prodsExistentesMap.get(Number(pidRec));
+    if (!prodState || prodState.controla_stock !== 1) return;
+    const delta = round3Rec(Number(cantRec) * Number(bultoRec));
+    if (delta <= 0) return;
+    const stockAnt = round3Rec(prodState.stock_actual ?? 0);
+    const stockNuevo = round3Rec(stockAnt + delta);
+    prodState.stock_actual = stockNuevo;
+    writeStmts.push({
+      sql: "UPDATE productos SET stock_actual = ?, fecha_stock_actualizado = ? WHERE id = ?;",
+      args: [stockNuevo, nowUtc, Number(pidRec)],
+    });
+    writeStmts.push({
+      sql: `INSERT INTO stock_movimientos (
+              producto_id, fecha_hora_utc, tipo, cantidad_delta,
+              stock_anterior, stock_nuevo, referencia_tipo, referencia_id,
+              motivo, usuario
+            )
+            VALUES (?, ?, 'recepcion', ?, ?, ?, 'recepcion', ?, ?, ?);`,
+      args: [
+        Number(pidRec),
+        nowUtc,
+        delta,
+        stockAnt,
+        stockNuevo,
+        String(recepcionId),
+        motivoStockRec,
+        usuario || "sistema",
+      ],
+    });
+    stockActualizadosIds.add(Number(pidRec));
+  };
 
   for (let i = 0; i < itemsCalc.length; i++) {
     const it = itemsCalc[i];
@@ -2051,6 +2095,13 @@ export async function guardarRecepcionWorker(client, body, usuario = "sistema") 
     });
     itemsGuardados++;
 
+    pushStockRecepcionSiCorresponde(
+      syncMain.productoId,
+      it.cantidad,
+      it.unidades_por_bulto,
+      it.sumar_stock !== false
+    );
+
     const presMemItems = [];
     for (const pres of it._presentacionesCalc || []) {
       const costoPres = round2(pres.costo_unitario_final);
@@ -2085,6 +2136,13 @@ export async function guardarRecepcionWorker(client, body, usuario = "sistema") 
         actualizoFlag: syncPres.actualizoFlag,
       });
       itemsGuardados++;
+
+      pushStockRecepcionSiCorresponde(
+        syncPres.productoId,
+        it.cantidad,
+        pres.unidades_por_bulto,
+        pres.sumar_stock !== false
+      );
 
       if (syncPres.productoId !== null) {
         presMemItems.push({
@@ -2268,12 +2326,16 @@ export async function guardarRecepcionWorker(client, body, usuario = "sistema") 
     items: itemsOut,
   };
 
+  const productosStockActualizados = stockActualizadosIds.size;
   const partesMsg = [
     `Recepción #${recepcionId} guardada`,
     `${costosActualizados} costo(s) actualizado(s)`,
   ];
   if (preciosVentaActualizados > 0) {
     partesMsg.push(`${preciosVentaActualizados} precio(s) de venta actualizado(s)`);
+  }
+  if (productosStockActualizados > 0) {
+    partesMsg.push(`${productosStockActualizados} stock(s) sumado(s)`);
   }
   partesMsg.push(`${productosCreados} producto(s) creado(s).`);
   return {
@@ -2282,6 +2344,7 @@ export async function guardarRecepcionWorker(client, body, usuario = "sistema") 
     productos_actualizados: costosActualizados,
     costos_actualizados: costosActualizados,
     precios_venta_actualizados: preciosVentaActualizados,
+    productos_stock_actualizados: productosStockActualizados,
     items_guardados: itemsGuardados,
     posible_duplicado,
     mensaje: partesMsg.join(" · "),
@@ -2437,28 +2500,114 @@ export async function obtenerRecepcionPorIdWorker(client, recepcionId) {
   return cabecera;
 }
 
-export async function eliminarRecepcionWorker(client, recepcionId) {
-  await verificarTablasRecepcionWorker(client);
+export async function eliminarRecepcionWorker(client, recepcionId, usuario = "sistema") {
   const idNum = Number(recepcionId);
   if (!Number.isInteger(idNum) || idNum <= 0) {
     throw new Error(`NOT_FOUND: No existe ninguna recepción con ID ${recepcionId}.`);
   }
 
-  const rs = await client.execute({
-    sql: "SELECT id FROM compras_recepciones WHERE id = ?;",
-    args: [idNum],
-  });
-  if (rs.rows.length === 0) {
-    throw new Error(`NOT_FOUND: No existe ninguna recepción con ID ${recepcionId}.`);
+  const refId = String(idNum);
+  const round3Rec = (v) => {
+    const res = Math.round(Number(v) * 1000) / 1000;
+    return Object.is(res, -0) ? 0 : res;
+  };
+
+  // Subrequest 1: batch read único (tablas + cabecera + movimientos de stock)
+  let readRes;
+  let tieneStockMov = true;
+  try {
+    readRes = await client.batch(
+      [
+        {
+          sql: `SELECT name FROM sqlite_master WHERE type='table' AND name IN ('proveedor_aliases', 'producto_proveedor_codigos', 'compras_recepciones', 'compras_recepciones_items');`,
+          args: [],
+        },
+        {
+          sql: "SELECT id, preventista, numero_comprobante FROM compras_recepciones WHERE id = ?;",
+          args: [idNum],
+        },
+        {
+          sql: `SELECT 1 as existe FROM stock_movimientos
+                WHERE referencia_tipo = 'recepcion' AND referencia_id = ? AND tipo = 'eliminacion_recepcion'
+                LIMIT 1;`,
+          args: [refId],
+        },
+        {
+          sql: `SELECT sm.producto_id,
+                       SUM(sm.cantidad_delta) as qty,
+                       COALESCE(p.controla_stock, 0) as controla_stock,
+                       COALESCE(p.stock_actual, 0) as stock_actual
+                FROM stock_movimientos sm
+                JOIN productos p ON p.id = sm.producto_id
+                WHERE sm.referencia_tipo = 'recepcion' AND sm.referencia_id = ? AND sm.tipo = 'recepcion'
+                GROUP BY sm.producto_id;`,
+          args: [refId],
+        },
+      ],
+      "read"
+    );
+    verificarTablasDesdeRowsWorker(readRes[0].rows);
+  } catch (err) {
+    if (String(err?.message || "").toLowerCase().includes("stock_movimientos")) {
+      tieneStockMov = false;
+      await verificarTablasRecepcionWorker(client);
+      const rsFallback = await client.execute({
+        sql: "SELECT id, preventista, numero_comprobante FROM compras_recepciones WHERE id = ?;",
+        args: [idNum],
+      });
+      readRes = [null, rsFallback, { rows: [] }, { rows: [] }];
+    } else if (esErrorTablaRecepcionFaltanteWorker(err)) {
+      await verificarTablasRecepcionWorker(client);
+      throw err;
+    } else {
+      throw err;
+    }
   }
 
-  await client.batch(
-    [
-      { sql: "DELETE FROM compras_recepciones_items WHERE recepcion_id = ?;", args: [idNum] },
-      { sql: "DELETE FROM compras_recepciones WHERE id = ?;", args: [idNum] },
-    ],
-    "write"
+  if (readRes[1].rows.length === 0) {
+    throw new Error(`NOT_FOUND: No existe ninguna recepción con ID ${recepcionId}.`);
+  }
+  const recRow = readRes[1].rows[0];
+
+  const writeStmts = [];
+  if (tieneStockMov && readRes[2].rows.length === 0) {
+    const nowIso = new Date().toISOString();
+    const prevLabel = String(recRow.preventista || "").trim();
+    const compLabel = String(recRow.numero_comprobante || "").trim();
+    const motivoRev =
+      `Eliminación recepción #${idNum}` +
+      (prevLabel ? ` (${prevLabel}${compLabel ? ` #${compLabel}` : ""})` : "");
+    for (const m of readRes[3].rows) {
+      if (Number(m.controla_stock ?? 0) !== 1) continue;
+      const sumDelta = round3Rec(m.qty ?? 0);
+      if (sumDelta <= 0) continue;
+      const pid = Number(m.producto_id);
+      const stockAnt = round3Rec(m.stock_actual ?? 0);
+      const deltaRev = round3Rec(-sumDelta);
+      const stockNuevo = round3Rec(stockAnt + deltaRev);
+      writeStmts.push({
+        sql: "UPDATE productos SET stock_actual = ?, fecha_stock_actualizado = ? WHERE id = ?;",
+        args: [stockNuevo, nowIso, pid],
+      });
+      writeStmts.push({
+        sql: `INSERT INTO stock_movimientos (
+                producto_id, fecha_hora_utc, tipo, cantidad_delta,
+                stock_anterior, stock_nuevo, referencia_tipo, referencia_id,
+                motivo, usuario
+              )
+              VALUES (?, ?, 'eliminacion_recepcion', ?, ?, ?, 'recepcion', ?, ?, ?);`,
+        args: [pid, nowIso, deltaRev, stockAnt, stockNuevo, refId, motivoRev, usuario || "sistema"],
+      });
+    }
+  }
+
+  writeStmts.push(
+    { sql: "DELETE FROM compras_recepciones_items WHERE recepcion_id = ?;", args: [idNum] },
+    { sql: "DELETE FROM compras_recepciones WHERE id = ?;", args: [idNum] }
   );
+
+  // Subrequest 2: batch write atómico
+  await client.batch(writeStmts, "write");
 
   return {
     status: "eliminada",

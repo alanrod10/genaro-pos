@@ -110,6 +110,7 @@ export interface ReceptionPresentacionInput {
   precio_venta?: number | null;
   actualizar_catalogo: boolean;
   activar_preventista: boolean;
+  sumar_stock?: boolean;
 }
 
 export interface ReceptionItemInput {
@@ -134,6 +135,7 @@ export interface ReceptionItemInput {
   actualizar_catalogo: boolean;
   activar_como_actual: boolean;
   activar_preventista?: boolean;
+  sumar_stock?: boolean;
   presentaciones?: ReceptionPresentacionInput[];
 }
 
@@ -318,6 +320,7 @@ export interface ReceptionSaveResponse {
   productos_actualizados?: number;
   costos_actualizados: number;
   precios_venta_actualizados?: number;
+  productos_stock_actualizados?: number;
   items_guardados: number;
   posible_duplicado: boolean;
   mensaje: string;

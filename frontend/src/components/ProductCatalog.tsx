@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState, useCallback } from "react";
-import { Producto } from "../types/catalog";
+import { esStockControlado, Producto } from "../types/catalog";
 import {
   getProductSearchPriority,
   coincideBusquedaProducto,
@@ -434,6 +434,16 @@ export const ProductCatalog: React.FC<ProductCatalogProps> = ({
           filtrados.map((prod) => {
             const precioActual = prod.precio_venta ?? prod.precio_dia ?? 0;
             const coincideNombre = Boolean(q && prod.nombre.toLowerCase().includes(q));
+            const controlado = esStockControlado(prod);
+            const stockVal = Math.round(Number(prod.stock_actual ?? 0) * 1000) / 1000;
+            const stockClean = Object.is(stockVal, -0) ? 0 : stockVal;
+            const stockMin = Number(prod.stock_minimo ?? 0);
+            const stockPillClass =
+              stockClean <= 0
+                ? "bg-rose-500/12 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300 border-rose-400/40"
+                : stockMin > 0 && stockClean <= stockMin
+                ? "bg-amber-500/15 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300 border-amber-400/40"
+                : "bg-emerald-500/10 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300 border-emerald-400/30";
 
             return (
               <button
@@ -450,9 +460,19 @@ export const ProductCatalog: React.FC<ProductCatalogProps> = ({
               >
                 <div className="product-card-header">
                   <span className="product-category-tag">{formatearCategoriaVisual(prod.categoria)}</span>
-                  {formatearEtiquetaUnidad(prod.unidad, prod.nombre) ? (
-                    <span className="product-unit-tag">{formatearEtiquetaUnidad(prod.unidad, prod.nombre)}</span>
-                  ) : null}
+                  <div className="flex items-center gap-1">
+                    {controlado && (
+                      <span
+                        className={`inline-flex items-center px-1.5 py-0.5 rounded-md text-[10px] font-semibold tabular-nums border ${stockPillClass}`}
+                        data-testid={`pos-stock-badge-${prod.id_producto}`}
+                      >
+                        Stock: {stockClean}
+                      </span>
+                    )}
+                    {formatearEtiquetaUnidad(prod.unidad, prod.nombre) ? (
+                      <span className="product-unit-tag">{formatearEtiquetaUnidad(prod.unidad, prod.nombre)}</span>
+                    ) : null}
+                  </div>
                 </div>
                 <div className="product-name">
                   {coincideNombre ? (

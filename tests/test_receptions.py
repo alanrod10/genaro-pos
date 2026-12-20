@@ -84,7 +84,7 @@ def test_1_migracion_018_y_9_aliases_idempotente():
     assert diag["status"] == "PREPARADO"
     assert diag["listo"] is True
     assert 18 in diag["versiones_aplicadas"]
-    assert max(diag["versiones_aplicadas"]) == 18
+    assert max(diag["versiones_aplicadas"]) >= 18
 
     aliases = conn.execute(
         "SELECT preventista_real, cuit, razon_social_patron, palabras_clave FROM proveedor_aliases ORDER BY id ASC;"

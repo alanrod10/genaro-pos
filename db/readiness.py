@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, Set
 
 logger = logging.getLogger(__name__)
 
-MIGRACIONES_REQUERIDAS: List[int] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+MIGRACIONES_REQUERIDAS: List[int] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
 
 TABLAS_REQUERIDAS: List[str] = [
     "productos",
@@ -36,6 +36,7 @@ TABLAS_REQUERIDAS: List[str] = [
     "producto_proveedor_codigos",
     "compras_recepciones",
     "compras_recepciones_items",
+    "stock_movimientos",
 ]
 
 # Estructuras físicas requeridas por cada versión de migración
@@ -234,6 +235,54 @@ ESTRUCTURAS_POR_MIGRACION: Dict[int, Dict[str, Any]] = {
             ],
         },
     },
+    19: {
+        "tablas": ["stock_movimientos"],
+        "columnas": {
+            "productos": [
+                "controla_stock",
+                "stock_actual",
+                "stock_minimo",
+                "fecha_stock_actualizado",
+            ],
+            "stock_movimientos": [
+                "id",
+                "producto_id",
+                "fecha_hora_utc",
+                "tipo",
+                "cantidad_delta",
+                "stock_anterior",
+                "stock_nuevo",
+                "referencia_tipo",
+                "referencia_id",
+                "motivo",
+                "usuario",
+            ],
+        },
+        "indices": {
+            "productos": [
+                {
+                    "nombre": "idx_productos_controla_stock",
+                    "columnas": ["controla_stock"],
+                    "unique": False,
+                    "partial": False,
+                }
+            ],
+            "stock_movimientos": [
+                {
+                    "nombre": "idx_stock_mov_prod_fecha",
+                    "columnas": ["producto_id", "fecha_hora_utc"],
+                    "unique": False,
+                    "partial": False,
+                },
+                {
+                    "nombre": "idx_stock_mov_ref",
+                    "columnas": ["referencia_tipo", "referencia_id"],
+                    "unique": False,
+                    "partial": False,
+                },
+            ],
+        },
+    },
 }
 
 FOREIGN_KEYS_REQUERIDAS = [
@@ -246,6 +295,7 @@ FOREIGN_KEYS_REQUERIDAS = [
     {"tabla": "pedido_items", "from": "pedido_id", "to_tabla": "pedidos_proveedor", "to_col": "id"},
     {"tabla": "tesoreria_prepay_coordinacion", "from": "jornada_id", "to_tabla": "tesoreria_jornadas", "to_col": "id"},
     {"tabla": "compras_recepciones_items", "from": "recepcion_id", "to_tabla": "compras_recepciones", "to_col": "id"},
+    {"tabla": "stock_movimientos", "from": "producto_id", "to_tabla": "productos", "to_col": "id"},
 ]
 
 
@@ -696,6 +746,23 @@ def comprobar_preparacion_esquema(conn: Optional[Any] = None) -> Dict[str, Any]:
                 "Las tablas de Recepción de Mercadería existen físicamente pero la versión 18 no está registrada en _schema_migrations."
             )
 
+        if "stock_movimientos" in tablas_existentes and 19 not in versiones_set:
+            inconsistencias.append(
+                "La tabla 'stock_movimientos' existe físicamente pero la versión 19 no está registrada en _schema_migrations."
+            )
+
+        if "productos" in tablas_existentes and 19 not in versiones_set:
+            cols_prod_19 = _obtener_cols("productos")
+            if (
+                "controla_stock" in cols_prod_19
+                or "stock_actual" in cols_prod_19
+                or "stock_minimo" in cols_prod_19
+                or "fecha_stock_actualizado" in cols_prod_19
+            ):
+                inconsistencias.append(
+                    "Las columnas de control de stock existen en 'productos' pero la versión 19 no está registrada en _schema_migrations."
+                )
+
         # Clasificación del estado global
         if inconsistencias:
             status = "ESQUEMA_INCONSISTENTE"
@@ -721,7 +788,7 @@ def comprobar_preparacion_esquema(conn: Optional[Any] = None) -> Dict[str, Any]:
             listo = True
             mensaje = (
                 "El esquema de base de datos está 100% preparado y verificado "
-                "con las migraciones 001–018 (incluyendo 001–010 y 011–018)."
+                "con las migraciones 001–019 (incluyendo 001–010 y 011–019)."
             )
 
         return {

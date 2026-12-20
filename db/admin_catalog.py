@@ -631,6 +631,22 @@ def _mapear_fila_producto(
         if len(fila) > 12
         else None
     )
+    p_controla_stock = 1 if (len(fila) > 13 and int(fila[13] or 0) == 1) else 0
+    p_stock_actual = (
+        round(float(fila[14] or 0.0), 3)
+        if len(fila) > 14 and fila[14] is not None
+        else 0.0
+    )
+    p_stock_minimo = (
+        round(float(fila[15] or 0.0), 3)
+        if len(fila) > 15 and fila[15] is not None
+        else 0.0
+    )
+    p_fecha_stock = (
+        str(fila[16]).strip()
+        if len(fila) > 16 and fila[16] is not None and str(fila[16]).strip()
+        else None
+    )
 
     p_margen = (
         round((p_dia - float(p_costo)) / float(p_costo), 4) if float(p_costo) > 0 else 0.0
@@ -664,6 +680,10 @@ def _mapear_fila_producto(
         "fecha_act": p_fecha,
         "fecha_costo_actualizado": p_fecha_costo,
         "fecha_precio_actualizado": p_fecha_precio,
+        "controla_stock": p_controla_stock,
+        "stock_actual": p_stock_actual,
+        "stock_minimo": p_stock_minimo,
+        "fecha_stock_actualizado": p_fecha_stock,
         "proveedores": list(proveedores) if proveedores is not None else [],
     }
 
@@ -675,9 +695,14 @@ def _select_columnas_productos_sql(conn: Any) -> str:
     col_fp = "fecha_precio_actualizado" if "fecha_precio_actualizado" in cols else "NULL AS fecha_precio_actualizado"
     col_cn = "COALESCE(costo_normal, costo) AS costo_normal" if "costo_normal" in cols else "costo AS costo_normal"
     col_cp = "costo_promo" if "costo_promo" in cols else "NULL AS costo_promo"
+    col_cs = "COALESCE(controla_stock, 0) AS controla_stock" if "controla_stock" in cols else "0 AS controla_stock"
+    col_sa = "COALESCE(stock_actual, 0) AS stock_actual" if "stock_actual" in cols else "0 AS stock_actual"
+    col_sm = "COALESCE(stock_minimo, 0) AS stock_minimo" if "stock_minimo" in cols else "0 AS stock_minimo"
+    col_fs = "fecha_stock_actualizado" if "fecha_stock_actualizado" in cols else "NULL AS fecha_stock_actualizado"
     return (
         f"id, nombre, categoria, proveedor, unidad, costo, precio_dia, activo, "
-        f"fecha_actualizacion, {col_fc}, {col_fp}, {col_cn}, {col_cp}"
+        f"fecha_actualizacion, {col_fc}, {col_fp}, {col_cn}, {col_cp}, "
+        f"{col_cs}, {col_sa}, {col_sm}, {col_fs}"
     )
 
 

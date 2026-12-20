@@ -297,6 +297,38 @@ def _verificar_consistencia_previa(conn: Any, version: int, path_archivo: Path, 
                 "Se detiene la ejecución para prevenir inconsistencias en el módulo de Recepción de Mercadería."
             )
 
+    if version == 19 and 19 not in versiones_aplicadas:
+        problemas_19 = []
+        cur_p19 = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='productos';"
+        )
+        if cur_p19.fetchone() is not None:
+            cols_p19 = {
+                row[1] for row in conn.execute("PRAGMA table_info(productos);").fetchall()
+            }
+            for col_19 in (
+                "controla_stock",
+                "stock_actual",
+                "stock_minimo",
+                "fecha_stock_actualizado",
+            ):
+                if col_19 in cols_p19:
+                    problemas_19.append(f"columna '{col_19}' ya existe en 'productos'")
+
+        cur_sm = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='stock_movimientos';"
+        )
+        if cur_sm.fetchone() is not None:
+            problemas_19.append("tabla 'stock_movimientos' ya existe")
+
+        if problemas_19:
+            detalles_19 = "; ".join(problemas_19)
+            raise ErrorInconsistenciaEsquema(
+                f"Inconsistencia crítica de esquema: la versión 19 no figura registrada en _schema_migrations, "
+                f"pero se detectaron estructuras preexistentes ({detalles_19}). "
+                "Se detiene la ejecución para prevenir alteraciones destructivas o fallos de columna duplicada."
+            )
+
 
 def ejecutar_migraciones(
     conn: Any,

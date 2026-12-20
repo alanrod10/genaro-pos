@@ -1,5 +1,6 @@
 import {
   CatalogoResponse,
+  esStockControlado,
   Producto,
   ProductoDeleteResponse,
   ProductoInput,
@@ -7,6 +8,18 @@ import {
   ProductoProveedorInput,
   ProductoProveedorUpdateInput,
 } from "../types/catalog";
+import {
+  EstadoStock,
+  StockAjusteInput,
+  StockBulkConfigItemInput,
+  StockBulkConfigResponse,
+  StockConteoInput,
+  StockItem,
+  StockListResponse,
+  StockMovimiento,
+  StockMovimientoOpResponse,
+  StockMovimientosListResponse,
+} from "../types/stock";
 import {
   TicketDetalle,
   VentaPayload,
@@ -53,6 +66,7 @@ import {
   fechaHoyArgentina,
 } from "../types/receptions";
 import {
+  actualizarProductoDemoDirecto,
   agregarProveedorProductoDemo,
   actualizarProveedorProductoDemo,
   activarProveedorProductoDemo,
@@ -271,6 +285,34 @@ export interface IApiClient {
   eliminarRecepcion(id: number): Promise<ApiResponse<ReceptionDeleteResponse>>;
   listarAliasesPreventistas?(): Promise<ApiResponse<ProveedorAliasListResponse>>;
   guardarAliasPreventista?(payload: ProveedorAliasInput): Promise<ApiResponse<ProveedorAliasSaveResponse>>;
+
+  // Módulo Control de Stock Selectivo (Migración 019)
+  obtenerStock(filtros?: {
+    q?: string;
+    categoria?: string;
+    proveedor?: string;
+    solo_alertas?: boolean;
+  }): Promise<ApiResponse<StockListResponse>>;
+  configurarStockMasivo(
+    items: StockBulkConfigItemInput[]
+  ): Promise<ApiResponse<StockBulkConfigResponse>>;
+  actualizarStockMinimo(
+    productoId: number,
+    stockMinimo: number
+  ): Promise<ApiResponse<StockItem>>;
+  registrarConteoFisico(
+    productoId: number,
+    payload: StockConteoInput
+  ): Promise<ApiResponse<StockMovimientoOpResponse>>;
+  registrarAjusteStock(
+    productoId: number,
+    payload: StockAjusteInput
+  ): Promise<ApiResponse<StockMovimientoOpResponse>>;
+  obtenerMovimientosStock(
+    productoId: number,
+    limit?: number,
+    offset?: number
+  ): Promise<ApiResponse<StockMovimientosListResponse>>;
 }
 
 export const CATALOGO_DEMO: Producto[] = [
@@ -1426,6 +1468,7 @@ export class MockApiClient implements IApiClient {
     let creados = 0;
     let actualizados = 0;
     let preciosVentaActualizados = 0;
+    const stockActualizadosDemo = new Set<number>();
     let itemSeq = 1;
     const savedItems = [];
 
@@ -1517,6 +1560,21 @@ export class MockApiClient implements IApiClient {
         return syncedMain.error;
       }
 
+      if (syncedMain.pid !== null && it.sumar_stock !== false) {
+        const deltaMain = Number(((it.cantidad || 1) * (it.unidades_por_bulto || 1)).toFixed(3));
+        if (deltaMain > 0) {
+          const updatedStock = await this.aplicarMovimientoStockDemo(
+            syncedMain.pid,
+            "recepcion",
+            deltaMain,
+            `Recepción ${preventista}${payload.numero_comprobante ? ` #${payload.numero_comprobante}` : ""}`,
+            "recepcion",
+            String(id)
+          );
+          if (updatedStock) stockActualizadosDemo.add(syncedMain.pid);
+        }
+      }
+
       savedItems.push({
         id: itemSeq++,
         recepcion_id: id,
@@ -1542,6 +1600,20 @@ export class MockApiClient implements IApiClient {
           const syncedPres = await syncEntryDemo(pres, costoPres);
           if ("error" in syncedPres && syncedPres.error) {
             return syncedPres.error;
+          }
+          if (syncedPres.pid !== null && pres.sumar_stock !== false) {
+            const deltaPres = Number(((it.cantidad || 1) * bultoPres).toFixed(3));
+            if (deltaPres > 0) {
+              const updatedStockPres = await this.aplicarMovimientoStockDemo(
+                syncedPres.pid,
+                "recepcion",
+                deltaPres,
+                `Recepción ${preventista}${payload.numero_comprobante ? ` #${payload.numero_comprobante}` : ""}`,
+                "recepcion",
+                String(id)
+              );
+              if (updatedStockPres) stockActualizadosDemo.add(syncedPres.pid);
+            }
           }
           savedItems.push({
             id: itemSeq++,
@@ -1592,6 +1664,7 @@ export class MockApiClient implements IApiClient {
         productos_actualizados: actualizados,
         costos_actualizados: actualizados,
         precios_venta_actualizados: preciosVentaActualizados,
+        productos_stock_actualizados: stockActualizadosDemo.size,
         items_guardados: savedItems.length,
         posible_duplicado: false,
         mensaje: `Recepción #${id} guardada · ${actualizados} costo(s) actualizado(s) · ${creados} producto(s) creado(s).`,
@@ -1664,6 +1737,342 @@ export class MockApiClient implements IApiClient {
           palabras_clave: payload.palabras_clave ?? null,
         },
         mensaje: `Alias asociado correctamente a '${prev}'.`,
+      },
+    };
+  }
+
+  // ============================================================================
+  // CONTROL DE STOCK SELECTIVO (MODO DEMO)
+  // ============================================================================
+  private demoStockMovimientos: Map<number, StockMovimiento[]> = new Map();
+  private demoStockMovSeq: number = 1;
+
+  private formatJujuyDemo(utcIso: string): string {
+    const d = new Date(utcIso);
+    if (Number.isNaN(d.getTime())) return utcIso;
+    const ar = new Date(d.getTime() - 3 * 60 * 60 * 1000);
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${pad(ar.getUTCDate())}/${pad(ar.getUTCMonth() + 1)}/${ar.getUTCFullYear()} ${pad(
+      ar.getUTCHours()
+    )}:${pad(ar.getUTCMinutes())}:${pad(ar.getUTCSeconds())}`;
+  }
+
+  private mapProductoAStockItemDemo(p: Producto): StockItem {
+    const stockActual = Math.round(Number(p.stock_actual ?? 0) * 1000) / 1000;
+    const stockMinimo = Math.round(Number(p.stock_minimo ?? 0) * 1000) / 1000;
+    const costoVigente = Math.round(Number(p.costo ?? 0) * 100) / 100;
+    const precioVenta = Math.round(Number(p.precio_venta ?? p.precio_dia ?? 0) * 100) / 100;
+    const estado: EstadoStock =
+      stockActual <= 0 ? "sin_stock" : stockMinimo > 0 && stockActual <= stockMinimo ? "bajo" : "ok";
+    const valorizado = Math.round(Math.max(stockActual, 0) * costoVigente * 100) / 100;
+    const fechaAct = p.fecha_stock_actualizado ?? null;
+    return {
+      id: p.id_producto,
+      id_producto: p.id_producto,
+      nombre: p.nombre,
+      categoria: p.categoria,
+      proveedor: p.proveedor,
+      unidad: p.unidad || "Unidad",
+      costo_vigente: costoVigente,
+      precio_venta: precioVenta,
+      controla_stock: esStockControlado(p) ? 1 : 0,
+      stock_actual: Object.is(stockActual, -0) ? 0 : stockActual,
+      stock_minimo: Object.is(stockMinimo, -0) ? 0 : stockMinimo,
+      fecha_stock_actualizado: fechaAct,
+      fecha_stock_actualizado_jujuy: fechaAct ? this.formatJujuyDemo(fechaAct) : null,
+      estado_stock: estado,
+      valorizado: Object.is(valorizado, -0) ? 0 : valorizado,
+    };
+  }
+
+  private async aplicarMovimientoStockDemo(
+    productoId: number,
+    tipo: StockMovimiento["tipo"],
+    delta: number,
+    motivo: string,
+    referenciaTipo: string = "manual",
+    referenciaId: string | null = null
+  ): Promise<boolean> {
+    await inicializarCatalogoDemoSiVacio(CATALOGO_DEMO);
+    const nowIso = new Date().toISOString();
+    let applied = false;
+    let stockAnt = 0;
+    let stockNuevo = 0;
+    await actualizarProductoDemoDirecto(productoId, (p) => {
+      if (!esStockControlado(p)) return p;
+      applied = true;
+      stockAnt = Math.round(Number(p.stock_actual ?? 0) * 1000) / 1000;
+      stockNuevo = Math.round((stockAnt + delta) * 1000) / 1000;
+      return {
+        ...p,
+        stock_actual: Object.is(stockNuevo, -0) ? 0 : stockNuevo,
+        fecha_stock_actualizado: nowIso,
+      };
+    });
+    if (applied) {
+      const mov: StockMovimiento = {
+        id: this.demoStockMovSeq++,
+        producto_id: productoId,
+        fecha_hora_utc: nowIso,
+        fecha_hora_jujuy: this.formatJujuyDemo(nowIso),
+        tipo,
+        cantidad_delta: Math.round(delta * 1000) / 1000,
+        stock_anterior: stockAnt,
+        stock_nuevo: stockNuevo,
+        referencia_tipo: referenciaTipo,
+        referencia_id: referenciaId,
+        motivo,
+        usuario: "alan",
+      };
+      const prev = this.demoStockMovimientos.get(productoId) || [];
+      this.demoStockMovimientos.set(productoId, [mov, ...prev]);
+    }
+    return applied;
+  }
+
+  async obtenerStock(filtros?: {
+    q?: string;
+    categoria?: string;
+    proveedor?: string;
+    solo_alertas?: boolean;
+  }): Promise<ApiResponse<StockListResponse>> {
+    await inicializarCatalogoDemoSiVacio(CATALOGO_DEMO);
+    const todos = await listarProductosDemo(true);
+    let controlados = todos
+      .filter((p) => esStockControlado(p))
+      .map((p) => this.mapProductoAStockItemDemo(p))
+      .sort((a, b) => a.nombre.localeCompare(b.nombre, "es"));
+
+    if (filtros?.q && filtros.q.trim()) {
+      const q = filtros.q.trim().toLowerCase();
+      controlados = controlados.filter((i) => i.nombre.toLowerCase().includes(q));
+    }
+    if (filtros?.categoria && filtros.categoria.trim()) {
+      const c = filtros.categoria.trim().toLowerCase();
+      controlados = controlados.filter((i) => i.categoria.toLowerCase() === c);
+    }
+    if (filtros?.proveedor && filtros.proveedor.trim()) {
+      const pr = filtros.proveedor.trim().toLowerCase();
+      controlados = controlados.filter((i) => i.proveedor.toLowerCase() === pr);
+    }
+
+    const resumen = {
+      total_controlados: controlados.length,
+      sin_stock_o_negativo: controlados.filter((i) => i.estado_stock === "sin_stock").length,
+      bajo_minimo: controlados.filter((i) => i.estado_stock === "bajo").length,
+      ok: controlados.filter((i) => i.estado_stock === "ok").length,
+      valorizado_total:
+        Math.round(controlados.reduce((acc, i) => acc + i.valorizado, 0) * 100) / 100,
+    };
+
+    const items = filtros?.solo_alertas
+      ? controlados.filter((i) => i.estado_stock === "sin_stock" || i.estado_stock === "bajo")
+      : controlados;
+
+    return { status: 200, data: { items, resumen } };
+  }
+
+  async configurarStockMasivo(
+    items: StockBulkConfigItemInput[]
+  ): Promise<ApiResponse<StockBulkConfigResponse>> {
+    if (!Array.isArray(items) || items.length === 0) {
+      return { status: 400, error: "Debe seleccionar al menos un producto." };
+    }
+    await inicializarCatalogoDemoSiVacio(CATALOGO_DEMO);
+    const nowIso = new Date().toISOString();
+    let movimientosCreados = 0;
+    const outItems: StockItem[] = [];
+
+    for (const it of items) {
+      const ctrl = it.controla_stock === true || it.controla_stock === 1 ? 1 : 0;
+      const updated = await actualizarProductoDemoDirecto(it.producto_id, (p) => {
+        const stockAnt = Math.round(Number(p.stock_actual ?? 0) * 1000) / 1000;
+        const minAnt = Math.round(Number(p.stock_minimo ?? 0) * 1000) / 1000;
+        if (ctrl === 1) {
+          const nuevoMin =
+            it.stock_minimo !== undefined && it.stock_minimo !== null
+              ? Math.round(Number(it.stock_minimo) * 1000) / 1000
+              : minAnt;
+          const tieneIni = it.stock_inicial !== undefined && it.stock_inicial !== null;
+          const nuevoStock = tieneIni
+            ? Math.round(Number(it.stock_inicial) * 1000) / 1000
+            : stockAnt;
+          if (tieneIni && Math.abs(nuevoStock - stockAnt) > 1e-9) {
+            const mov: StockMovimiento = {
+              id: this.demoStockMovSeq++,
+              producto_id: it.producto_id,
+              fecha_hora_utc: nowIso,
+              fecha_hora_jujuy: this.formatJujuyDemo(nowIso),
+              tipo: "stock_inicial",
+              cantidad_delta: Math.round((nuevoStock - stockAnt) * 1000) / 1000,
+              stock_anterior: stockAnt,
+              stock_nuevo: nuevoStock,
+              referencia_tipo: "manual",
+              referencia_id: null,
+              motivo: "Stock inicial",
+              usuario: "alan",
+            };
+            const prev = this.demoStockMovimientos.get(it.producto_id) || [];
+            this.demoStockMovimientos.set(it.producto_id, [mov, ...prev]);
+            movimientosCreados++;
+          }
+          return {
+            ...p,
+            controla_stock: 1,
+            stock_actual: nuevoStock,
+            stock_minimo: nuevoMin,
+            fecha_stock_actualizado: nowIso,
+          };
+        }
+        return { ...p, controla_stock: 0 };
+      });
+      if (updated) {
+        outItems.push(this.mapProductoAStockItemDemo(updated));
+      }
+    }
+
+    return {
+      status: 200,
+      data: {
+        actualizados: outItems.length,
+        movimientos_creados: movimientosCreados,
+        items: outItems,
+        mensaje: `Configuración de stock actualizada para ${outItems.length} producto(s).`,
+      },
+    };
+  }
+
+  async actualizarStockMinimo(
+    productoId: number,
+    stockMinimo: number
+  ): Promise<ApiResponse<StockItem>> {
+    if (!Number.isFinite(stockMinimo) || stockMinimo < 0) {
+      return { status: 400, error: "El stock mínimo no puede ser negativo." };
+    }
+    await inicializarCatalogoDemoSiVacio(CATALOGO_DEMO);
+    const updated = await actualizarProductoDemoDirecto(productoId, (p) => ({
+      ...p,
+      stock_minimo: Math.round(stockMinimo * 1000) / 1000,
+    }));
+    if (!updated) return { status: 404, error: `No existe producto #${productoId}.` };
+    return { status: 200, data: this.mapProductoAStockItemDemo(updated) };
+  }
+
+  async registrarConteoFisico(
+    productoId: number,
+    payload: StockConteoInput
+  ): Promise<ApiResponse<StockMovimientoOpResponse>> {
+    await inicializarCatalogoDemoSiVacio(CATALOGO_DEMO);
+    const nowIso = new Date().toISOString();
+    let movOut: StockMovimiento | null = null;
+    const motivo = (payload.motivo || "").trim() || "Conteo físico";
+    const updated = await actualizarProductoDemoDirecto(productoId, (p) => {
+      const stockAnt = Math.round(Number(p.stock_actual ?? 0) * 1000) / 1000;
+      const stockNuevo = Math.round(Number(payload.stock_fisico) * 1000) / 1000;
+      const delta = Math.round((stockNuevo - stockAnt) * 1000) / 1000;
+      movOut = {
+        id: this.demoStockMovSeq++,
+        producto_id: productoId,
+        fecha_hora_utc: nowIso,
+        fecha_hora_jujuy: this.formatJujuyDemo(nowIso),
+        tipo: "conteo_fisico",
+        cantidad_delta: delta,
+        stock_anterior: stockAnt,
+        stock_nuevo: stockNuevo,
+        referencia_tipo: "manual",
+        referencia_id: null,
+        motivo,
+        usuario: "alan",
+      };
+      const prev = this.demoStockMovimientos.get(productoId) || [];
+      this.demoStockMovimientos.set(productoId, [movOut, ...prev]);
+      return { ...p, stock_actual: stockNuevo, fecha_stock_actualizado: nowIso };
+    });
+    if (!updated || !movOut) {
+      return { status: 404, error: `No existe producto #${productoId}.` };
+    }
+    return {
+      status: 200,
+      data: {
+        item: this.mapProductoAStockItemDemo(updated),
+        movimiento: movOut,
+        mensaje: `Conteo físico registrado para '${updated.nombre}'.`,
+      },
+    };
+  }
+
+  async registrarAjusteStock(
+    productoId: number,
+    payload: StockAjusteInput
+  ): Promise<ApiResponse<StockMovimientoOpResponse>> {
+    const rawDelta = Math.round(Number(payload.cantidad_delta) * 1000) / 1000;
+    if (!Number.isFinite(rawDelta) || Math.abs(rawDelta) <= 1e-9) {
+      return { status: 400, error: "La cantidad de ajuste no puede ser cero." };
+    }
+    const motivo = String(payload.motivo || "").trim();
+    if (!motivo) {
+      return { status: 400, error: "El motivo del ajuste es obligatorio." };
+    }
+    const delta = payload.tipo === "merma" ? -Math.abs(rawDelta) : rawDelta;
+    await inicializarCatalogoDemoSiVacio(CATALOGO_DEMO);
+    const nowIso = new Date().toISOString();
+    let movOut: StockMovimiento | null = null;
+    const updated = await actualizarProductoDemoDirecto(productoId, (p) => {
+      const stockAnt = Math.round(Number(p.stock_actual ?? 0) * 1000) / 1000;
+      const stockNuevo = Math.round((stockAnt + delta) * 1000) / 1000;
+      movOut = {
+        id: this.demoStockMovSeq++,
+        producto_id: productoId,
+        fecha_hora_utc: nowIso,
+        fecha_hora_jujuy: this.formatJujuyDemo(nowIso),
+        tipo: payload.tipo,
+        cantidad_delta: delta,
+        stock_anterior: stockAnt,
+        stock_nuevo: stockNuevo,
+        referencia_tipo: "manual",
+        referencia_id: null,
+        motivo,
+        usuario: "alan",
+      };
+      const prev = this.demoStockMovimientos.get(productoId) || [];
+      this.demoStockMovimientos.set(productoId, [movOut, ...prev]);
+      return { ...p, stock_actual: stockNuevo, fecha_stock_actualizado: nowIso };
+    });
+    if (!updated || !movOut) {
+      return { status: 404, error: `No existe producto #${productoId}.` };
+    }
+    return {
+      status: 200,
+      data: {
+        item: this.mapProductoAStockItemDemo(updated),
+        movimiento: movOut,
+        mensaje: `Ajuste de stock registrado para '${updated.nombre}'.`,
+      },
+    };
+  }
+
+  async obtenerMovimientosStock(
+    productoId: number,
+    limit: number = 50,
+    offset: number = 0
+  ): Promise<ApiResponse<StockMovimientosListResponse>> {
+    await inicializarCatalogoDemoSiVacio(CATALOGO_DEMO);
+    const todos = await listarProductosDemo(false);
+    const prod = todos.find((p) => p.id_producto === productoId);
+    if (!prod) return { status: 404, error: `No existe producto #${productoId}.` };
+    const movs = this.demoStockMovimientos.get(productoId) || [];
+    return {
+      status: 200,
+      data: {
+        producto_id: productoId,
+        producto_nombre: prod.nombre,
+        controla_stock: esStockControlado(prod) ? 1 : 0,
+        stock_actual: Number(prod.stock_actual ?? 0),
+        stock_minimo: Number(prod.stock_minimo ?? 0),
+        total: movs.length,
+        limit,
+        offset,
+        movimientos: movs.slice(offset, offset + limit),
       },
     };
   }
@@ -2153,6 +2562,22 @@ export class RealApiClient implements IApiClient {
         raw.fecha_precio_actualizado !== null &&
         String(raw.fecha_precio_actualizado).trim()
           ? String(raw.fecha_precio_actualizado).trim()
+          : null,
+      controla_stock:
+        raw.controla_stock === 1 || raw.controla_stock === true || String(raw.controla_stock) === "1"
+          ? 1
+          : 0,
+      stock_actual: Number.isFinite(Number(raw.stock_actual))
+        ? Math.round(Number(raw.stock_actual) * 1000) / 1000
+        : 0,
+      stock_minimo: Number.isFinite(Number(raw.stock_minimo))
+        ? Math.round(Number(raw.stock_minimo) * 1000) / 1000
+        : 0,
+      fecha_stock_actualizado:
+        raw.fecha_stock_actualizado !== undefined &&
+        raw.fecha_stock_actualizado !== null &&
+        String(raw.fecha_stock_actualizado).trim()
+          ? String(raw.fecha_stock_actualizado).trim()
           : null,
       proveedores,
     };
@@ -3542,6 +3967,192 @@ export class RealApiClient implements IApiClient {
       }
       const data: ProveedorAliasSaveResponse = await resp.json();
       return { status: resp.status, data };
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Error de red";
+      return { status: 0, error: `Error de conexión: ${message}` };
+    }
+  }
+
+  // ============================================================================
+  // CONTROL DE STOCK SELECTIVO (MIGRACIÓN 019)
+  // ============================================================================
+
+  async obtenerStock(filtros?: {
+    q?: string;
+    categoria?: string;
+    proveedor?: string;
+    solo_alertas?: boolean;
+  }): Promise<ApiResponse<StockListResponse>> {
+    try {
+      const q = new URLSearchParams();
+      if (filtros?.q && filtros.q.trim()) q.set("q", filtros.q.trim());
+      if (filtros?.categoria && filtros.categoria !== "TODAS") q.set("categoria", filtros.categoria);
+      if (filtros?.proveedor && filtros.proveedor !== "TODOS") q.set("proveedor", filtros.proveedor);
+      if (filtros?.solo_alertas) q.set("solo_alertas", "true");
+      const qs = q.toString() ? `?${q.toString()}` : "";
+
+      const resp = await this.fetchWithAuth(`${this.getCleanBaseUrl()}/api/stock${qs}`, {
+        method: "GET",
+        headers: { Accept: "application/json" },
+      });
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}));
+        return {
+          status: resp.status,
+          error: errData.detail || `Error HTTP ${resp.status} al consultar el stock.`,
+        };
+      }
+      const data: StockListResponse = await resp.json();
+      return { status: 200, data };
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Error de red";
+      return { status: 0, error: `Error de conexión: ${message}` };
+    }
+  }
+
+  async configurarStockMasivo(
+    items: StockBulkConfigItemInput[]
+  ): Promise<ApiResponse<StockBulkConfigResponse>> {
+    try {
+      const resp = await this.fetchWithAuth(`${this.getCleanBaseUrl()}/api/stock/config/bulk`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify({ items }),
+      });
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}));
+        return {
+          status: resp.status,
+          error: errData.detail || `Error HTTP ${resp.status} al configurar stock.`,
+        };
+      }
+      const data: StockBulkConfigResponse = await resp.json();
+      return { status: resp.status, data };
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Error de red";
+      return { status: 0, error: `Error de conexión: ${message}` };
+    }
+  }
+
+  async actualizarStockMinimo(
+    productoId: number,
+    stockMinimo: number
+  ): Promise<ApiResponse<StockItem>> {
+    try {
+      const resp = await this.fetchWithAuth(
+        `${this.getCleanBaseUrl()}/api/stock/${productoId}/minimo`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json",
+          },
+          body: JSON.stringify({ stock_minimo: stockMinimo }),
+        }
+      );
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}));
+        return {
+          status: resp.status,
+          error: errData.detail || `Error HTTP ${resp.status} al actualizar stock mínimo.`,
+        };
+      }
+      const data: StockItem = await resp.json();
+      return { status: resp.status, data };
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Error de red";
+      return { status: 0, error: `Error de conexión: ${message}` };
+    }
+  }
+
+  async registrarConteoFisico(
+    productoId: number,
+    payload: StockConteoInput
+  ): Promise<ApiResponse<StockMovimientoOpResponse>> {
+    try {
+      const resp = await this.fetchWithAuth(
+        `${this.getCleanBaseUrl()}/api/stock/${productoId}/conteo`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json",
+          },
+          body: JSON.stringify(payload),
+        }
+      );
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}));
+        return {
+          status: resp.status,
+          error: errData.detail || `Error HTTP ${resp.status} al registrar conteo físico.`,
+        };
+      }
+      const data: StockMovimientoOpResponse = await resp.json();
+      return { status: resp.status, data };
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Error de red";
+      return { status: 0, error: `Error de conexión: ${message}` };
+    }
+  }
+
+  async registrarAjusteStock(
+    productoId: number,
+    payload: StockAjusteInput
+  ): Promise<ApiResponse<StockMovimientoOpResponse>> {
+    try {
+      const resp = await this.fetchWithAuth(
+        `${this.getCleanBaseUrl()}/api/stock/${productoId}/ajuste`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json",
+          },
+          body: JSON.stringify(payload),
+        }
+      );
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}));
+        return {
+          status: resp.status,
+          error: errData.detail || `Error HTTP ${resp.status} al registrar ajuste de stock.`,
+        };
+      }
+      const data: StockMovimientoOpResponse = await resp.json();
+      return { status: resp.status, data };
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Error de red";
+      return { status: 0, error: `Error de conexión: ${message}` };
+    }
+  }
+
+  async obtenerMovimientosStock(
+    productoId: number,
+    limit: number = 50,
+    offset: number = 0
+  ): Promise<ApiResponse<StockMovimientosListResponse>> {
+    try {
+      const qs = `?limit=${encodeURIComponent(String(limit))}&offset=${encodeURIComponent(String(offset))}`;
+      const resp = await this.fetchWithAuth(
+        `${this.getCleanBaseUrl()}/api/stock/${productoId}/movimientos${qs}`,
+        {
+          method: "GET",
+          headers: { Accept: "application/json" },
+        }
+      );
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}));
+        return {
+          status: resp.status,
+          error: errData.detail || `Error HTTP ${resp.status} al consultar movimientos de stock.`,
+        };
+      }
+      const data: StockMovimientosListResponse = await resp.json();
+      return { status: 200, data };
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "Error de red";
       return { status: 0, error: `Error de conexión: ${message}` };
