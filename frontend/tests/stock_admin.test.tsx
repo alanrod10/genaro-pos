@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { ProductAdmin } from "../src/components/ProductAdmin";
+import { StockAdmin } from "../src/components/StockAdmin";
 import { ProductCatalog } from "../src/components/ProductCatalog";
 import { MerchandiseReception } from "../src/components/MerchandiseReception";
 import { aplicarDescuentoStockProductos } from "../src/services/db";
@@ -384,5 +385,144 @@ describe("Sistema de Stock Selectivo (Mig 019) — StockAdmin, Caja POS y Recepc
     expect(chkStock).toBeInTheDocument();
     expect(chkStock.checked).toBe(true);
     expect(screen.getByTestId("label-rec-sumar-stock-0")).toHaveTextContent("Sumar stock (+12 u.)");
+  });
+
+  it("4. Modales en portal (document.body), cierre con Escape/backdrop, chips de categoría bidireccionales y auto-selección al escribir en Stock inicial o mínimo", async () => {
+    const productos = makeBaseProductos();
+    const stockItems: StockItem[] = [
+      {
+        id: 101,
+        id_producto: 101,
+        nombre: "Marlboro Box 20",
+        categoria: "Cigarrillos y Tabaquería",
+        proveedor: "Massalin",
+        unidad: "Unidad",
+        costo_vigente: 3000,
+        precio_venta: 4200,
+        controla_stock: 1,
+        stock_actual: 0,
+        stock_minimo: 5,
+        estado_stock: "sin_stock",
+        valorizado: 0,
+      },
+    ];
+
+    const mockApi = new MockApiClient();
+    vi.spyOn(mockApi, "obtenerStock").mockResolvedValue({
+      status: 200,
+      data: {
+        items: stockItems,
+        resumen: {
+          total_controlados: 1,
+          sin_stock_o_negativo: 1,
+          bajo_minimo: 0,
+          ok: 0,
+          valorizado_total: 0,
+        },
+      },
+    });
+    const bulkSpy = vi.spyOn(mockApi, "configurarStockMasivo").mockResolvedValue({
+      status: 200,
+      data: { actualizados: 1, movimientos_creados: 1, items: [], mensaje: "Guardado OK" },
+    });
+    setApiClient(mockApi);
+
+    const { container } = render(
+      <StockAdmin
+        productos={productos}
+        onRefreshCatalog={vi.fn().mockResolvedValue(undefined)}
+        onAddToast={vi.fn()}
+        isDemo={true}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("stock-row-101")).toBeInTheDocument();
+    });
+
+    // 1. Abrir modal "+ Elegir productos" y verificar portal directo en document.body
+    fireEvent.click(screen.getByTestId("btn-stock-elegir-productos"));
+    const pickerModal = screen.getByTestId("stock-picker-modal");
+    expect(pickerModal.parentElement).toBe(document.body);
+    expect(container.contains(pickerModal)).toBe(false);
+    expect(pickerModal.className).toContain("z-[9999]");
+
+    // 2. Cerrar con tecla Escape
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("stock-picker-modal")).not.toBeInTheDocument();
+
+    // 3. Verificar también portal + cierre con Escape en modal de Conteo físico
+    fireEvent.click(screen.getByTestId("btn-stock-conteo-101"));
+    const conteoModal = screen.getByTestId("stock-conteo-modal");
+    expect(conteoModal.parentElement).toBe(document.body);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("stock-conteo-modal")).not.toBeInTheDocument();
+
+    // 4. Reabrir "+ Elegir productos": probar chips rápidos de categoría y sincronización con <select>
+    fireEvent.click(screen.getByTestId("btn-stock-elegir-productos"));
+    expect(screen.getByTestId("picker-item-101")).toBeInTheDocument();
+    expect(screen.getByTestId("picker-item-102")).toBeInTheDocument();
+    expect(screen.getByTestId("picker-item-103")).toBeInTheDocument();
+
+    const chipGolosinas = screen.getByTestId("picker-chip-categoria-Golosinas y Chocolates");
+    fireEvent.click(chipGolosinas);
+
+    // Solo queda visible Caramelo Suelto (103) y el <select> queda sincronizado
+    expect(screen.getByTestId("picker-item-103")).toBeInTheDocument();
+    expect(screen.queryByTestId("picker-item-101")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("picker-item-102")).not.toBeInTheDocument();
+    expect((screen.getByTestId("picker-filter-categoria") as HTMLSelectElement).value).toBe(
+      "Golosinas y Chocolates"
+    );
+
+    // Volver a "Todos" desde el chip
+    fireEvent.click(screen.getByTestId("picker-chip-categoria-TODAS"));
+    expect(screen.getByTestId("picker-item-101")).toBeInTheDocument();
+    expect((screen.getByTestId("picker-filter-categoria") as HTMLSelectElement).value).toBe(
+      "TODAS"
+    );
+
+    // Búsqueda por preventista ("Arcor") y limpieza rápida con botón interno ×
+    fireEvent.change(screen.getByTestId("picker-search-input"), { target: { value: "Arcor" } });
+    expect(screen.getByTestId("picker-item-103")).toBeInTheDocument();
+    expect(screen.queryByTestId("picker-item-101")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("btn-picker-clear-search"));
+    expect(screen.getByTestId("picker-item-101")).toBeInTheDocument();
+
+    // Acción masiva: Seleccionar filtrados (3) <-> Deseleccionar filtrados
+    const btnMasivo = screen.getByTestId("btn-picker-seleccionar-filtrados");
+    expect(btnMasivo).toHaveTextContent("✓ Seleccionar filtrados (3)");
+    fireEvent.click(btnMasivo);
+    expect(btnMasivo).toHaveTextContent("Deseleccionar filtrados");
+    expect(screen.getByTestId("picker-selected-counter")).toHaveTextContent(
+      "3 productos seleccionados"
+    );
+    fireEvent.click(btnMasivo);
+    expect(screen.getByTestId("picker-selected-counter")).toHaveTextContent(
+      "0 productos seleccionados"
+    );
+
+    // 5. Auto-selección al escribir en Stock inicial de una fila sin tildar
+    const chk103 = screen.getByTestId("picker-chk-103") as HTMLInputElement;
+    expect(chk103.checked).toBe(false);
+    fireEvent.change(screen.getByTestId("picker-ini-103"), { target: { value: "18" } });
+    expect(chk103.checked).toBe(true);
+    expect(screen.getByTestId("picker-selected-counter")).toHaveTextContent(
+      "1 productos seleccionados"
+    );
+
+    // Destildar y verificar auto-selección al escribir en Stock mínimo de una fila sin tildar
+    fireEvent.click(chk103);
+    expect(chk103.checked).toBe(false);
+    fireEvent.change(screen.getByTestId("picker-min-103"), { target: { value: "7" } });
+    expect(chk103.checked).toBe(true);
+
+    // Guardar selección generada por auto-selección
+    fireEvent.click(screen.getByTestId("btn-picker-guardar"));
+    await waitFor(() => {
+      expect(bulkSpy).toHaveBeenCalledWith([
+        { producto_id: 103, controla_stock: 1, stock_inicial: 0, stock_minimo: 7 },
+      ]);
+    });
   });
 });
