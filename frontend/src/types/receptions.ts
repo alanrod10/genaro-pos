@@ -326,9 +326,139 @@ export interface ReceptionSaveResponse {
   mensaje: string;
 }
 
+export interface ReceptionListResumen {
+  cantidad_total: number;
+  total_general: number;
+  efectivo_total: number;
+  efectivo_cantidad: number;
+  transferencia_total: number;
+  transferencia_cantidad: number;
+  mixto_total: number;
+  mixto_cantidad: number;
+  mixto_efectivo: number;
+  mixto_transferencia: number;
+  otros_total: number;
+  otros_cantidad: number;
+}
+
 export interface ReceptionListResponse {
   total: number;
   recepciones: ReceptionSummary[];
+  resumen?: ReceptionListResumen;
+}
+
+function parsearMontoArgentino(rawNum?: string | null): number {
+  if (!rawNum) return 0;
+  let s = String(rawNum).trim().replace(/[^0-9.,]/g, "");
+  if (!s) return 0;
+  if (s.includes(".") && s.includes(",")) {
+    if (s.lastIndexOf(",") > s.lastIndexOf(".")) {
+      s = s.replace(/\./g, "").replace(",", ".");
+    } else {
+      s = s.replace(/,/g, "");
+    }
+  } else if (s.includes(",")) {
+    if (/^\d{1,3}(,\d{3})+$/.test(s)) {
+      s = s.replace(/,/g, "");
+    } else {
+      s = s.replace(",", ".");
+    }
+  } else if (s.includes(".")) {
+    if (/^\d{1,3}(\.\d{3})+$/.test(s)) {
+      s = s.replace(/\./g, "");
+    }
+  }
+  const val = Number(s);
+  return Number.isFinite(val) && val > 0 ? Number(val.toFixed(2)) : 0;
+}
+
+export type CondicionPagoCategoriaResumen =
+  | "efectivo"
+  | "transferencia"
+  | "mixto"
+  | "otros";
+
+export function clasificarCondicionPagoResumen(condicionPago?: string | null): {
+  categoria: CondicionPagoCategoriaResumen;
+  mixtoEfectivo: number;
+  mixtoTransferencia: number;
+} {
+  if (!condicionPago || !String(condicionPago).trim()) {
+    return { categoria: "otros", mixtoEfectivo: 0, mixtoTransferencia: 0 };
+  }
+  const norm = stripAccentsLower(String(condicionPago)).replace(/\s+/g, " ");
+  if (norm.startsWith("efectivo") || norm.startsWith("contado")) {
+    return { categoria: "efectivo", mixtoEfectivo: 0, mixtoTransferencia: 0 };
+  }
+  if (norm.startsWith("transferencia") || norm.startsWith("transf")) {
+    return { categoria: "transferencia", mixtoEfectivo: 0, mixtoTransferencia: 0 };
+  }
+  if (norm.startsWith("mixto")) {
+    const mEf = norm.match(/(?:efectivo|efvo\.?)\s*\$?\s*([0-9]+(?:[.,][0-9]+)*)/);
+    const mTr = norm.match(/(?:transferencia|transf\.?)\s*\$?\s*([0-9]+(?:[.,][0-9]+)*)/);
+    const efVal = mEf ? parsearMontoArgentino(mEf[1]) : 0;
+    const trVal = mTr ? parsearMontoArgentino(mTr[1]) : 0;
+    return { categoria: "mixto", mixtoEfectivo: efVal, mixtoTransferencia: trVal };
+  }
+  return { categoria: "otros", mixtoEfectivo: 0, mixtoTransferencia: 0 };
+}
+
+export function calcularResumenRecepciones(
+  recepciones: ReadonlyArray<Pick<ReceptionSummary, "condicion_pago" | "total_final">>
+): ReceptionListResumen {
+  let cantidadTotal = 0;
+  let totalGeneralCents = 0;
+  let efectivoCents = 0;
+  let efectivoCantidad = 0;
+  let transferenciaCents = 0;
+  let transferenciaCantidad = 0;
+  let mixtoCents = 0;
+  let mixtoCantidad = 0;
+  let mixtoEfCents = 0;
+  let mixtoTrCents = 0;
+  let otrosCents = 0;
+  let otrosCantidad = 0;
+
+  for (const r of recepciones) {
+    const cents = Math.round(Number(r.total_final || 0) * 100);
+    cantidadTotal += 1;
+    totalGeneralCents += cents;
+
+    const { categoria, mixtoEfectivo, mixtoTransferencia } = clasificarCondicionPagoResumen(
+      r.condicion_pago
+    );
+    if (categoria === "efectivo") {
+      efectivoCantidad += 1;
+      efectivoCents += cents;
+    } else if (categoria === "transferencia") {
+      transferenciaCantidad += 1;
+      transferenciaCents += cents;
+    } else if (categoria === "mixto") {
+      mixtoCantidad += 1;
+      mixtoCents += cents;
+      if (mixtoEfectivo > 0) mixtoEfCents += Math.round(mixtoEfectivo * 100);
+      if (mixtoTransferencia > 0) mixtoTrCents += Math.round(mixtoTransferencia * 100);
+    } else {
+      otrosCantidad += 1;
+      otrosCents += cents;
+    }
+  }
+
+  const fromCents = (c: number) => Number((c / 100).toFixed(2));
+  return {
+    cantidad_total: cantidadTotal,
+    total_general: fromCents(totalGeneralCents),
+    efectivo_total: fromCents(efectivoCents),
+    efectivo_cantidad: efectivoCantidad,
+    transferencia_total: fromCents(transferenciaCents),
+    transferencia_cantidad: transferenciaCantidad,
+    mixto_total: fromCents(mixtoCents),
+    mixto_cantidad: mixtoCantidad,
+    mixto_efectivo: fromCents(mixtoEfCents),
+    mixto_transferencia: fromCents(mixtoTrCents),
+    otros_total: fromCents(otrosCents),
+    otros_cantidad: otrosCantidad,
+  };
 }
 
 export interface ReceptionDeleteResponse {

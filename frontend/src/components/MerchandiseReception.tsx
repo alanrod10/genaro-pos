@@ -9,9 +9,12 @@ import {
   ReceptionDetail,
   ReceptionExtractResponse,
   ReceptionItemInput,
+  ReceptionListResumen,
   ReceptionPresentacionInput,
   ReceptionSummary,
   calcularProrrateoLive,
+  calcularResumenRecepciones,
+  clasificarCondicionPagoResumen,
   fechaHoyArgentina,
   formatearCondicionPagoGuardar,
   normalizarCondicionPagoSelect,
@@ -121,6 +124,57 @@ function formatSignedPctAr(pct: number): string {
   if (rounded > 0) return `+${formatted}%`;
   if (rounded < 0) return `-${formatted}%`;
   return `0%`;
+}
+
+function formatRecepcionesCount(count: number): string {
+  return `${count} ${count === 1 ? "recepción" : "recepciones"}`;
+}
+
+function getPagoBadgeMeta(condicionPago?: string | null): {
+  label: string;
+  className: string;
+  tooltip: string;
+} {
+  const raw = (condicionPago || "").trim();
+  if (!raw) {
+    return {
+      label: "—",
+      className:
+        "bg-stone-200/70 dark:bg-stone-800 text-stone-500 dark:text-stone-400 border-stone-300/60 dark:border-stone-700",
+      tooltip: "Sin condición de pago especificada",
+    };
+  }
+  const { categoria } = clasificarCondicionPagoResumen(raw);
+  if (categoria === "efectivo") {
+    return {
+      label: "Efectivo",
+      className:
+        "bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 border-emerald-500/35",
+      tooltip: raw,
+    };
+  }
+  if (categoria === "transferencia") {
+    return {
+      label: "Transferencia",
+      className:
+        "bg-sky-500/15 text-sky-800 dark:text-sky-300 border-sky-500/35",
+      tooltip: raw,
+    };
+  }
+  if (categoria === "mixto") {
+    return {
+      label: "Mixto",
+      className:
+        "bg-purple-500/15 text-purple-800 dark:text-purple-300 border-purple-500/35",
+      tooltip: raw,
+    };
+  }
+  return {
+    label: raw,
+    className:
+      "bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/35",
+    tooltip: raw,
+  };
 }
 
 function computeLiveMargin(
@@ -417,6 +471,8 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
 
   // Estado de Historial de Recepciones
   const [historyList, setHistoryList] = useState<ReceptionSummary[]>([]);
+  const [historyResumenBackend, setHistoryResumenBackend] =
+    useState<ReceptionListResumen | null>(null);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyFilterProv, setHistoryFilterProv] = useState("TODOS");
   const [historySearch, setHistorySearch] = useState("");
@@ -458,19 +514,14 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
       .replace(/[\u0300-\u036f]/g, "")
       .trim()
       .toLowerCase();
-    const pool = preventistasDatalist.filter(
-      (p) => p.toLowerCase() !== PROVEEDOR_SIN_BOLETA.toLowerCase()
+    if (!q) return preventistasDatalist;
+    return preventistasDatalist.filter((p) =>
+      p
+        .normalize("NFKD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .toLowerCase()
+        .includes(q)
     );
-    if (!q) return pool.slice(0, 12);
-    return pool
-      .filter((p) =>
-        p
-          .normalize("NFKD")
-          .replace(/[\u0300-\u036f]/g, "")
-          .toLowerCase()
-          .includes(q)
-      )
-      .slice(0, 12);
   }, [preventista, preventistasDatalist]);
 
   useEffect(() => {
@@ -485,7 +536,6 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
   }, [preventistaDropdownOpen]);
 
   const handleFocusPreventistaInput = async () => {
-    if (esSinBoleta) return;
     setPreventistaDropdownOpen(true);
     if (aliasesFetchedRef.current) return;
     aliasesFetchedRef.current = true;
@@ -623,6 +673,7 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
       if (!mountedRef.current) return;
       if (res.status === 200 && res.data) {
         setHistoryList(res.data.recepciones);
+        setHistoryResumenBackend(res.data.resumen ?? null);
       } else if (res.error) {
         onAddToast(res.error, "error");
       }
@@ -630,6 +681,11 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
       if (mountedRef.current) setHistoryLoading(false);
     }
   }, [historyFilterProv, historySearch, historyDesde, historyHasta, onAddToast]);
+
+  const historyResumen = useMemo<ReceptionListResumen>(() => {
+    if (historyResumenBackend) return historyResumenBackend;
+    return calcularResumenRecepciones(historyList);
+  }, [historyResumenBackend, historyList]);
 
   useEffect(() => {
     if (viewMode === "historial") {
@@ -868,14 +924,14 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
     }
   };
 
-  // Abrir modo Carga Manual (Sin boleta -> Vendedor Ambulante, 100% offline/local)
+  // Abrir modo Carga Manual (Sin boleta -> preventista elegible, 100% offline/local)
   const handleStartManual = () => {
     setExtractError(null);
     setSaveError(null);
     setPendingFiles([]);
     setEsSinBoleta(true);
     setFechaRecepcion(fechaHoyArgentina());
-    setPreventista(PROVEEDOR_SIN_BOLETA);
+    setPreventista("");
     setEmisorRazonSocial(null);
     setEmisorCuit(null);
     setAliasEncontrado(false);
@@ -1201,7 +1257,7 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
     if (pid === null) return null;
     const prod = productosPorId.get(pid);
     if (!prod) return null;
-    const provTarget = (esSinBoleta ? PROVEEDOR_SIN_BOLETA : preventista).trim().toLowerCase();
+    const provTarget = preventista.trim().toLowerCase();
     const supMatch = (prod.proveedores || []).find(
       (s) => s.proveedor.trim().toLowerCase() === provTarget
     );
@@ -1306,7 +1362,7 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
     if (isSaving) return;
     setSaveError(null);
 
-    const provFinal = esSinBoleta ? PROVEEDOR_SIN_BOLETA : preventista.trim();
+    const provFinal = preventista.trim();
     if (!provFinal) {
       setSaveError("Ingresá o seleccioná el preventista antes de guardar.");
       return;
@@ -1845,11 +1901,11 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
                 📝 Carga Manual (Sin boleta)
               </h3>
               <p className="text-xs text-stone-500 dark:text-stone-400 mt-1 break-words">
-                Para compras rápidas a vendedores ambulantes o sin comprobante impreso. Funciona 100% local sin depender de Gemini API.
+                Para compras diarias o rápidas sin comprobante impreso. Funciona 100% local sin depender de Gemini API.
               </p>
               <ul className="mt-3 m-0 pl-5 list-disc space-y-1 text-xs text-stone-600 dark:text-stone-300 break-words">
-                <li>Asigna automáticamente proveedor <strong>{PROVEEDOR_SIN_BOLETA}</strong></li>
-                <li>Permite anotar nombre del vendedor o detalle en <em>Observaciones</em></li>
+                <li>Permite elegir cualquier preventista (ej. Panadería, Vendedor Ambulante, etc.)</li>
+                <li>Permite anotar detalle u observación en <em>Observaciones</em></li>
                 <li>Actualiza costos del catálogo y permite crear productos inline</li>
               </ul>
             </div>
@@ -1878,7 +1934,9 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
             <div className="flex items-center gap-2 flex-wrap">
               <h3 className="text-base font-bold text-[#292522] dark:text-[#F4F0EA]">
                 {esSinBoleta
-                  ? "📝 Recepción Manual — Vendedor Ambulante"
+                  ? preventista.trim()
+                    ? `📝 Recepción Manual — ${preventista.trim()}`
+                    : "📝 Recepción Manual"
                   : "🧾 Revisión y Prorrateo de Comprobante"}
               </h3>
               {esSinBoleta && (
@@ -1938,10 +1996,12 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
                   <input
                     type="text"
                     className="form-input !h-10 !py-1.5 !px-3 text-sm w-full font-semibold"
-                    value={esSinBoleta ? PROVEEDOR_SIN_BOLETA : preventista}
-                    readOnly={esSinBoleta}
-                    disabled={esSinBoleta}
-                    placeholder="Elegí o escribí preventista (ej: Secco, Coca Cola...)"
+                    value={preventista}
+                    placeholder={
+                      esSinBoleta
+                        ? "Elegir preventista (ej. Panadería, Vendedor Ambulante)..."
+                        : "Elegí o escribí preventista (ej: Secco, Coca Cola...)"
+                    }
                     onFocus={handleFocusPreventistaInput}
                     onChange={(e) => {
                       handlePreventistaChange(e.target.value);
@@ -1953,7 +2013,7 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
                     data-testid="input-rec-preventista"
                   />
 
-                  {!esSinBoleta && preventistaDropdownOpen && (
+                  {preventistaDropdownOpen && (
                     <div
                       className="absolute left-0 right-0 top-full mt-1 z-50 max-h-56 overflow-y-auto rounded-xl border border-[#E5D9CF] dark:border-[#4C5360] bg-white dark:bg-[#1D2026] shadow-2xl divide-y divide-[#E5D9CF]/60 dark:divide-[#3A3F48]/60"
                       data-testid="preventista-suggestions-list"
@@ -2151,7 +2211,7 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
                 <input
                   type="text"
                   className="form-input !h-10 !py-1.5 !px-3 text-sm w-full"
-                  placeholder={esSinBoleta ? "Nombre del vendedor / detalle" : "Notas opcionales"}
+                  placeholder={esSinBoleta ? "Detalle u observación (opcional)" : "Notas opcionales"}
                   value={observaciones}
                   onChange={(e) => setObservaciones(e.target.value)}
                   data-testid="input-rec-observaciones"
@@ -3397,10 +3457,10 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
           className="space-y-3 p-4 rounded-2xl border border-[#E5D9CF] dark:border-[#3A3F48] bg-white dark:bg-[#25282E] shadow-sm"
           data-testid="reception-history-panel"
         >
-          {/* Filtros */}
-          <div className="flex flex-wrap items-center gap-2">
+          {/* Barra compacta de filtros */}
+          <div className="flex flex-wrap items-center gap-2 p-2.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-secondary)]">
             <select
-              className="admin-filter-select text-xs"
+              className="form-input !h-8 !py-1 !px-2.5 text-xs w-full sm:w-44 shrink-0"
               value={historyFilterProv}
               onChange={(e) => setHistoryFilterProv(e.target.value)}
               data-testid="filter-rec-preventista"
@@ -3415,38 +3475,133 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
 
             <input
               type="search"
-              className="admin-search-input text-xs"
+              className="form-input !h-8 !py-1 !px-2.5 text-xs flex-1 min-w-[190px]"
               placeholder="🔍 Buscar comprobante, producto u obs..."
               value={historySearch}
               onChange={(e) => setHistorySearch(e.target.value)}
               data-testid="filter-rec-search"
             />
 
-            <input
-              type="date"
-              className="form-input !h-9 !py-1 text-xs"
-              value={historyDesde}
-              onChange={(e) => setHistoryDesde(e.target.value)}
-              aria-label="Desde"
-              data-testid="filter-rec-desde"
-            />
-            <input
-              type="date"
-              className="form-input !h-9 !py-1 text-xs"
-              value={historyHasta}
-              onChange={(e) => setHistoryHasta(e.target.value)}
-              aria-label="Hasta"
-              data-testid="filter-rec-hasta"
-            />
+            <div className="flex items-center gap-1.5 shrink-0">
+              <input
+                type="date"
+                className="form-input !h-8 !py-1 !px-2 text-xs w-36"
+                value={historyDesde}
+                onChange={(e) => setHistoryDesde(e.target.value)}
+                aria-label="Desde"
+                title="Fecha desde"
+                data-testid="filter-rec-desde"
+              />
+              <span className="text-xs text-stone-400">–</span>
+              <input
+                type="date"
+                className="form-input !h-8 !py-1 !px-2 text-xs w-36"
+                value={historyHasta}
+                onChange={(e) => setHistoryHasta(e.target.value)}
+                aria-label="Hasta"
+                title="Fecha hasta"
+                data-testid="filter-rec-hasta"
+              />
+            </div>
+
             <button
               type="button"
               onClick={loadHistory}
-              className="px-3 py-1.5 rounded-lg text-xs font-bold bg-[#F5EFE7] dark:bg-[#1D2026] border border-[#E5D9CF] dark:border-[#3A3F48] cursor-pointer"
+              className="h-8 px-3 rounded-lg text-xs font-bold bg-[var(--bg-card)] text-[var(--text-primary)] border border-[var(--border-color)] hover:border-[#C64F32] cursor-pointer shrink-0 transition-colors"
               data-testid="btn-refresh-rec-history"
             >
               🔄 Actualizar
             </button>
           </div>
+
+          {/* 4 Tarjetas KPI simples de gastos según filtros activos */}
+          <div
+            className="grid grid-cols-2 lg:grid-cols-4 gap-3"
+            data-testid="reception-history-kpi-grid"
+          >
+            <div
+              className="rounded-xl border border-[var(--terracotta-border)] bg-[var(--terracotta-soft)] p-3 shadow-sm flex flex-col justify-between"
+              data-testid="kpi-rec-total"
+            >
+              <span className="text-[11px] font-bold uppercase tracking-wide text-[var(--text-secondary)]">
+                Total Gastado
+              </span>
+              <span className="mt-1 text-xl font-extrabold font-mono tabular-nums text-[var(--text-primary)]">
+                ${formatAr(historyResumen.total_general)}
+              </span>
+              <span className="mt-0.5 text-[11px] font-medium text-[var(--text-secondary)] tabular-nums">
+                {formatRecepcionesCount(historyResumen.cantidad_total)}
+              </span>
+            </div>
+
+            <div
+              className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-card)] p-3 shadow-sm flex flex-col justify-between"
+              data-testid="kpi-rec-efectivo"
+            >
+              <span className="text-[11px] font-bold uppercase tracking-wide text-[var(--text-secondary)]">
+                En Efectivo
+              </span>
+              <span className="mt-1 text-xl font-extrabold font-mono tabular-nums text-[var(--accent-green-text)]">
+                ${formatAr(historyResumen.efectivo_total)}
+              </span>
+              <span className="mt-0.5 text-[11px] font-medium text-[var(--text-secondary)] tabular-nums">
+                {formatRecepcionesCount(historyResumen.efectivo_cantidad)}
+              </span>
+            </div>
+
+            <div
+              className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-card)] p-3 shadow-sm flex flex-col justify-between"
+              data-testid="kpi-rec-transferencia"
+            >
+              <span className="text-[11px] font-bold uppercase tracking-wide text-[var(--text-secondary)]">
+                En Transferencia
+              </span>
+              <span className="mt-1 text-xl font-extrabold font-mono tabular-nums text-[var(--accent-blue-text)]">
+                ${formatAr(historyResumen.transferencia_total)}
+              </span>
+              <span className="mt-0.5 text-[11px] font-medium text-[var(--text-secondary)] tabular-nums">
+                {formatRecepcionesCount(historyResumen.transferencia_cantidad)}
+              </span>
+            </div>
+
+            <div
+              className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-card)] p-3 shadow-sm flex flex-col justify-between"
+              data-testid="kpi-rec-mixto"
+            >
+              <span className="text-[11px] font-bold uppercase tracking-wide text-[var(--text-secondary)]">
+                Mixto
+              </span>
+              <span className="mt-1 text-xl font-extrabold font-mono tabular-nums text-[var(--text-primary)]">
+                ${formatAr(historyResumen.mixto_total)}
+              </span>
+              <div className="mt-0.5 space-y-0.5">
+                <div className="text-[11px] font-medium text-[var(--text-secondary)] tabular-nums">
+                  {formatRecepcionesCount(historyResumen.mixto_cantidad)}
+                </div>
+                {(historyResumen.mixto_efectivo > 0 ||
+                  historyResumen.mixto_transferencia > 0) && (
+                  <div
+                    className="text-[10px] font-mono font-semibold text-purple-700 dark:text-purple-300 tabular-nums"
+                    data-testid="kpi-rec-mixto-desglose"
+                  >
+                    Efvo: ${formatAr(historyResumen.mixto_efectivo)} · Transf: $
+                    {formatAr(historyResumen.mixto_transferencia)}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {historyResumen.otros_total > 0 && (
+            <div
+              className="inline-flex flex-wrap items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium bg-amber-500/10 text-amber-900 dark:text-amber-200 border border-amber-500/30 tabular-nums"
+              data-testid="kpi-rec-otros-pill"
+            >
+              <span>Otras condiciones (Cta. Cte. / Cuotas / Otro):</span>
+              <strong className="font-mono">${formatAr(historyResumen.otros_total)}</strong>
+              <span>({formatRecepcionesCount(historyResumen.otros_cantidad)})</span>
+            </div>
+          )}
 
           {historyLoading ? (
             <div className="py-8 text-center text-xs text-stone-500">Cargando historial...</div>
@@ -3466,6 +3621,7 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
                     <th className="py-2 px-2">Preventista</th>
                     <th className="py-2 px-2">Comprobante / Tipo</th>
                     <th className="py-2 px-2 text-right">Ítems</th>
+                    <th className="py-2 px-2 text-center">Pago</th>
                     <th className="py-2 px-2 text-right">Total Final</th>
                     <th className="py-2 px-2 text-right">Acciones</th>
                   </tr>
@@ -3473,6 +3629,7 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
                 <tbody>
                   {historyList.map((rec) => {
                     const isExpanded = expandedDetailId === rec.id && expandedDetail?.id === rec.id;
+                    const pagoBadge = getPagoBadgeMeta(rec.condicion_pago);
                     return (
                       <React.Fragment key={rec.id}>
                         <tr
@@ -3497,8 +3654,17 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
                             {rec.tipo_comprobante || "Comprobante"}{" "}
                             {rec.numero_comprobante ? `· ${rec.numero_comprobante}` : ""}
                           </td>
-                          <td className="py-2 px-2 text-right">{rec.cantidad_items}</td>
-                          <td className="py-2 px-2 text-right font-mono font-bold">
+                          <td className="py-2 px-2 text-right tabular-nums">{rec.cantidad_items}</td>
+                          <td className="py-2 px-2 text-center">
+                            <span
+                              title={pagoBadge.tooltip}
+                              className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-bold border whitespace-nowrap ${pagoBadge.className}`}
+                              data-testid={`history-pago-badge-${rec.id}`}
+                            >
+                              {pagoBadge.label}
+                            </span>
+                          </td>
+                          <td className="py-2 px-2 text-right font-mono font-bold tabular-nums">
                             ${formatAr(rec.total_final)}
                           </td>
                           <td className="py-2 px-2 text-right whitespace-nowrap space-x-1">
@@ -3526,7 +3692,7 @@ export const MerchandiseReception: React.FC<MerchandiseReceptionProps> = ({
                             className="bg-[#FAF7F2]/80 dark:bg-[#1D2026]/80 border-b border-[#E5D9CF] dark:border-[#3A3F48]"
                             data-testid={`history-detail-${rec.id}`}
                           >
-                            <td colSpan={6} className="p-3">
+                            <td colSpan={7} className="p-3">
                               <div className="space-y-2">
                                 <div className="flex flex-wrap gap-3 text-[11px] text-stone-600 dark:text-stone-300">
                                   <span>Subtotal raw: <strong>${formatAr(expandedDetail.subtotal_raw)}</strong></span>

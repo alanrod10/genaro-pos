@@ -554,9 +554,12 @@ export async function handleRequest(request, env, dbClient, scramServer) {
       const authErr = requireRole(["admin", "socio", "administrador"], "consultar recepciones de mercadería");
       if (authErr) return authErr;
       const preventista = url.searchParams.get("preventista");
-      const busqueda = url.searchParams.get("busqueda") || url.searchParams.get("search");
-      const desde = url.searchParams.get("desde");
-      const hasta = url.searchParams.get("hasta");
+      const busqueda =
+        url.searchParams.get("busqueda") ||
+        url.searchParams.get("search") ||
+        url.searchParams.get("q");
+      const desde = url.searchParams.get("desde") || url.searchParams.get("fecha_desde");
+      const hasta = url.searchParams.get("hasta") || url.searchParams.get("fecha_hasta");
       const limit = url.searchParams.get("limit") ? parseInt(url.searchParams.get("limit"), 10) : 50;
       const offset = url.searchParams.get("offset") ? parseInt(url.searchParams.get("offset"), 10) : 0;
       const res = await listarRecepcionesWorker(dbClient, { preventista, busqueda, desde, hasta, limit, offset });

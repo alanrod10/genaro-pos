@@ -1373,9 +1373,25 @@ class ReceptionSaveOut(BaseModel):
     mensaje: str
 
 
+class ReceptionListResumenOut(BaseModel):
+    cantidad_total: int = 0
+    total_general: Union[int, float] = 0
+    efectivo_total: Union[int, float] = 0
+    efectivo_cantidad: int = 0
+    transferencia_total: Union[int, float] = 0
+    transferencia_cantidad: int = 0
+    mixto_total: Union[int, float] = 0
+    mixto_cantidad: int = 0
+    mixto_efectivo: Union[int, float] = 0
+    mixto_transferencia: Union[int, float] = 0
+    otros_total: Union[int, float] = 0
+    otros_cantidad: int = 0
+
+
 class ReceptionListOut(BaseModel):
     total: int
     recepciones: List[ReceptionSummaryOut] = Field(default_factory=list)
+    resumen: Optional[ReceptionListResumenOut] = None
 
 
 class ReceptionDeleteOut(BaseModel):

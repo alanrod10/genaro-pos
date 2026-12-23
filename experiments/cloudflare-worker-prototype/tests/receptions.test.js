@@ -269,16 +269,35 @@ test("Worker Paridad Mig 018: Aliases, extracción mockeada, prorrateo exacto, d
   assert.equal(extNorte2.data.items[0].unidades_por_bulto, 12);
   assert.equal(extNorte2.data.items[0].costo_unitario_final, 1600);
 
-  // 7. Carga manual sin boleta -> Vendedor Ambulante
-  const manualRes = await dispatch("POST", "/api/receptions", {
+  // 7. Carga manual sin boleta -> preventista elegible (ej. "Panadería") y rechazo de preventista vacío
+  const emptyManualRes = await dispatch("POST", "/api/receptions", {
     fecha_recepcion: "2026-12-03",
-    preventista: "Ignorado",
+    preventista: "   ",
     es_sin_boleta: true,
     total_final: 9000,
-    observaciones: "Vendedor de churros",
     items: [
       {
-        descripcion_comprobante: "Churros x docena",
+        descripcion_comprobante: "Pan francés",
+        cantidad: 3,
+        unidades_por_bulto: 1,
+        importe_linea_raw: 9000,
+        tipo_costo: "normal",
+        actualizar_catalogo: false,
+      },
+    ],
+  });
+  assert.equal(emptyManualRes.status, 400);
+
+  const manualRes = await dispatch("POST", "/api/receptions", {
+    fecha_recepcion: "2026-12-03",
+    preventista: "Panadería",
+    es_sin_boleta: true,
+    condicion_pago: "Efectivo",
+    total_final: 9000,
+    observaciones: "Panadería diaria mañana",
+    items: [
+      {
+        descripcion_comprobante: "Facturas x docena",
         cantidad: 3,
         unidades_por_bulto: 1,
         importe_linea_raw: 9000,
@@ -288,13 +307,18 @@ test("Worker Paridad Mig 018: Aliases, extracción mockeada, prorrateo exacto, d
     ],
   });
   assert.equal(manualRes.status, 201);
-  assert.equal(manualRes.data.recepcion.preventista, "Vendedor Ambulante");
+  assert.equal(manualRes.data.recepcion.preventista, "Panadería");
   assert.equal(manualRes.data.recepcion.es_sin_boleta, true);
+  assert.equal(manualRes.data.recepcion.condicion_pago, "Efectivo");
 
-  // 8. Listado, detalle y eliminación en cascada
+  // 8. Listado con resumen, detalle y eliminación en cascada
   const listRes = await dispatch("GET", "/api/receptions");
   assert.equal(listRes.status, 200);
   assert.equal(listRes.data.total, 2);
+  assert.ok(listRes.data.resumen);
+  assert.equal(listRes.data.resumen.cantidad_total, 2);
+  assert.equal(listRes.data.resumen.efectivo_total, 9000);
+  assert.equal(listRes.data.resumen.otros_total, 21000);
 
   const recId = saveRes.data.recepcion.id;
   const detRes = await dispatch("GET", `/api/receptions/${recId}`);
@@ -1092,4 +1116,70 @@ test("Worker Regresión Subrequests O(1): POST /api/receptions y POST /api/recep
       assert.ok(extBig.data.items[i].presentaciones_sugeridas[0].costo_unitario_final > 0);
     }
   }
+
+  // 5. Paridad exacta de resumen en GET /api/receptions y consumo de 1 solo subrequest batch ("read")
+  const resumenSamples = [
+    { fecha: "2026-12-10", prev: "Panadería", cond: "Efectivo", total: 50000, sinBoleta: true },
+    { fecha: "2026-12-11", prev: "Coca Cola", cond: "CONTADO", total: 30000, sinBoleta: false },
+    { fecha: "2026-12-12", prev: "Arcor", cond: "Transferencia", total: 63494.85, sinBoleta: false },
+    { fecha: "2026-12-13", prev: "Lays", cond: "Transf. Bancaria", total: 40000, sinBoleta: false },
+    {
+      fecha: "2026-12-14",
+      prev: "Secco",
+      cond: "Mixto (Efectivo $20.000 + Transf. $10.000)",
+      total: 30000,
+      sinBoleta: false,
+    },
+    { fecha: "2026-12-15", prev: "Norte", cond: "Cuenta Corriente", total: 25000, sinBoleta: false },
+  ];
+  for (const s of resumenSamples) {
+    const r = await dispatchCounted("POST", "/api/receptions", {
+      fecha_recepcion: s.fecha,
+      preventista: s.prev,
+      es_sin_boleta: s.sinBoleta,
+      condicion_pago: s.cond,
+      total_final: s.total,
+      items: [
+        {
+          descripcion_comprobante: `Item ${s.prev}`,
+          cantidad: 1,
+          unidades_por_bulto: 1,
+          importe_linea_raw: s.total,
+          actualizar_catalogo: false,
+        },
+      ],
+    });
+    assert.equal(r.status, 201);
+  }
+
+  resetCounter();
+  const listSummaryRes = await dispatchCounted(
+    "GET",
+    "/api/receptions?desde=2026-12-10&hasta=2026-12-20&limit=2"
+  );
+  assert.equal(listSummaryRes.status, 200);
+  assert.equal(
+    counter.total,
+    1,
+    `GET /api/receptions debe ejecutar listado + resumen en 1 solo subrequest batch (consumió ${counter.total})`
+  );
+  assert.equal(counter.batch, 1);
+  assert.equal(counter.execute, 0);
+  assert.equal(listSummaryRes.data.total, 6);
+  assert.equal(listSummaryRes.data.recepciones.length, 2);
+  assert.ok(listSummaryRes.data.recepciones.every((row) => typeof row.condicion_pago === "string"));
+  assert.deepEqual(listSummaryRes.data.resumen, {
+    cantidad_total: 6,
+    total_general: 238494.85,
+    efectivo_total: 80000,
+    efectivo_cantidad: 2,
+    transferencia_total: 103494.85,
+    transferencia_cantidad: 2,
+    mixto_total: 30000,
+    mixto_cantidad: 1,
+    mixto_efectivo: 20000,
+    mixto_transferencia: 10000,
+    otros_total: 25000,
+    otros_cantidad: 1,
+  });
 });

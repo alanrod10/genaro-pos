@@ -358,22 +358,22 @@ def test_3_desglose_combo_promo_ulev_y_memoria_preventista(db_y_cliente, monkeyp
     assert item0["costo_unitario_final"] == 1600  # 19200 / 12
 
 
-def test_4_carga_manual_sin_boleta_vendedor_ambulante(db_y_cliente):
-    """Carga manual sin boleta fuerza Vendedor Ambulante sin depender de GEMINI_API_KEY."""
+def test_4_carga_manual_sin_boleta_preventista_elegible(db_y_cliente):
+    """Carga manual sin boleta respeta cualquier preventista elegido (ej. Panadería), actualiza catálogo/stock sin guardar alias/códigos y rechaza preventista vacío."""
     conn, client = db_y_cliente
 
-    res = client.post(
+    # Rechaza preventista vacío o solo espacios con HTTP 400
+    res_empty = client.post(
         "/api/receptions/",
         json={
             "fecha_recepcion": "2026-12-03",
-            "preventista": "Cualquier Texto Ignorado",
+            "preventista": "   ",
             "es_sin_boleta": True,
             "total_final": 12000,
-            "observaciones": "Don Carlos - facturas y pan casero",
             "items": [
                 {
                     "incluido": True,
-                    "descripcion_comprobante": "Medialunas docena",
+                    "descripcion_comprobante": "Pan francés kg",
                     "cantidad": 4,
                     "unidades_por_bulto": 1,
                     "importe_linea_raw": 12000,
@@ -383,13 +383,71 @@ def test_4_carga_manual_sin_boleta_vendedor_ambulante(db_y_cliente):
             ],
         },
     )
+    assert res_empty.status_code == 400
+
+    # Crear producto controlado de stock para verificar sincronización con preventista "Panadería"
+    p_pan = client.post(
+        "/api/catalog",
+        json={
+            "nombre": "Tortilla Jujeña Unidad",
+            "categoria": "Panadería",
+            "proveedor": "General",
+            "unidad": "Unidad",
+            "costo_normal": 180,
+            "precio_venta": 300,
+        },
+    ).json()
+    pan_id = p_pan["id_producto"]
+    client.post(
+        "/api/stock/config/bulk",
+        json=[{"producto_id": pan_id, "controla_stock": 1, "stock_inicial": 5, "stock_minimo": 10}],
+    )
+
+    # Guardar recepción manual con preventista = "Panadería" (NO debe sobrescribirse por "Vendedor Ambulante")
+    res = client.post(
+        "/api/receptions/",
+        json={
+            "fecha_recepcion": "2026-12-03",
+            "preventista": "Panadería",
+            "es_sin_boleta": True,
+            "condicion_pago": "Efectivo",
+            "total_final": 12000,
+            "observaciones": "Entrega diaria mañana",
+            "items": [
+                {
+                    "incluido": True,
+                    "codigo_proveedor": "PAN-01",
+                    "descripcion_comprobante": "Tortilla x docena",
+                    "producto_id": pan_id,
+                    "cantidad": 5,
+                    "unidades_por_bulto": 12,
+                    "importe_linea_raw": 12000,
+                    "tipo_costo": "normal",
+                    "precio_venta": 350,
+                    "actualizar_catalogo": True,
+                    "activar_como_actual": True,
+                    "sumar_stock": True,
+                }
+            ],
+        },
+    )
     assert res.status_code == 201
     data = res.json()
-    assert data["recepcion"]["preventista"] == "Vendedor Ambulante"
+    assert data["recepcion"]["preventista"] == "Panadería"
     assert data["recepcion"]["es_sin_boleta"] is True
-    assert data["recepcion"]["observaciones"] == "Don Carlos - facturas y pan casero"
-    assert data["recepcion"]["items"][0]["costo_unitario_final"] == 3000
-    assert data["recepcion"]["items"][0]["actualizo_catalogo"] is False
+    assert data["recepcion"]["observaciones"] == "Entrega diaria mañana"
+    assert data["recepcion"]["items"][0]["costo_unitario_final"] == 200
+    assert data["recepcion"]["items"][0]["actualizo_catalogo"] is True
+
+    # Verifica actualización de proveedor activo, costo, PVP y stock, pero 0 memoria de códigos de boleta
+    pan_after = client.get(f"/api/catalog/{pan_id}").json()
+    assert pan_after["proveedor"] == "Panadería"
+    assert pan_after["costo"] == 200
+    assert pan_after["precio_venta"] == 350
+    mem_cnt = conn.execute(
+        "SELECT COUNT(*) FROM producto_proveedor_codigos WHERE LOWER(preventista) = 'panadería';"
+    ).fetchone()[0]
+    assert mem_cnt == 0
 
 
 def test_5_sincronizacion_catalogo_normal_promo_inline_y_rollback(db_y_cliente):
@@ -1195,6 +1253,90 @@ def test_10_pvp_manual_fechas_presentaciones_bonafide_memoria_y_validaciones(db_
     p121_intacto = conn.execute("SELECT costo, precio_dia FROM productos WHERE id = 121;").fetchone()
     assert float(p121_intacto[0]) == 3900.0
     assert float(p121_intacto[1]) == 5200.0
+
+
+def test_11_resumen_gastos_por_medio_pago_en_listado_recepciones(db_y_cliente):
+    """Verifica resumen agregado en GET /api/receptions sobre universo filtrado sin LIMIT (Efectivo, Contado, Transferencia, Mixto con desglose y Otros)."""
+    conn, client = db_y_cliente
+
+    muestras = [
+        # Fuera de rango de fechas (no debe entrar al filtrar desde 2026-12-10)
+        ("2026-12-01", "Coca Cola", "Efectivo", 99999.0, "Fuera de rango"),
+        # Dentro del rango 2026-12-10 .. 2026-12-20
+        ("2026-12-10", "Panadería", "Efectivo", 50000.0, "Pan mañana"),
+        ("2026-12-11", "Coca Cola", "CONTADO", 30000.0, "Bebidas contado"),
+        ("2026-12-12", "Arcor", "Transferencia", 63494.85, "Golosinas MP"),
+        ("2026-12-13", "Lays", "Transf. Bancaria", 40000.0, "Snacks banco"),
+        (
+            "2026-12-14",
+            "Secco",
+            "Mixto (Efectivo $20.000 + Transf. $10.000)",
+            30000.0,
+            "Gaseosas pago mixto",
+        ),
+        ("2026-12-15", "Norte", "Cuenta Corriente", 25000.0, "Cervezas cta cte"),
+    ]
+
+    for fecha, prev, cond, total, obs in muestras:
+        r = client.post(
+            "/api/receptions",
+            json={
+                "fecha_recepcion": fecha,
+                "preventista": prev,
+                "es_sin_boleta": prev == "Panadería",
+                "condicion_pago": cond,
+                "total_final": total,
+                "observaciones": obs,
+                "items": [
+                    {
+                        "descripcion_comprobante": f"Item {prev}",
+                        "cantidad": 1,
+                        "unidades_por_bulto": 1,
+                        "importe_linea_raw": total,
+                        "actualizar_catalogo": False,
+                    }
+                ],
+            },
+        )
+        assert r.status_code == 201, r.text
+
+    # Consultar con rango de fechas y LIMIT=2: recepciones devuelve 2 filas pero resumen cubre las 6 del rango
+    resp = client.get("/api/receptions?desde=2026-12-10&hasta=2026-12-20&limit=2")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["total"] == 6
+    assert len(body["recepciones"]) == 2
+    assert all("condicion_pago" in row and row["condicion_pago"] for row in body["recepciones"])
+
+    resumen = body["resumen"]
+    assert resumen == {
+        "cantidad_total": 6,
+        "total_general": 238494.85,
+        "efectivo_total": 80000,
+        "efectivo_cantidad": 2,
+        "transferencia_total": 103494.85,
+        "transferencia_cantidad": 2,
+        "mixto_total": 30000,
+        "mixto_cantidad": 1,
+        "mixto_efectivo": 20000,
+        "mixto_transferencia": 10000,
+        "otros_total": 25000,
+        "otros_cantidad": 1,
+    }
+
+    # Filtrar por preventista específico y alias de query params (fecha_desde / fecha_hasta / q)
+    resp_secco = client.get(
+        "/api/receptions?fecha_desde=2026-12-10&fecha_hasta=2026-12-20&preventista=Secco&q=mixto"
+    )
+    assert resp_secco.status_code == 200
+    res_secco = resp_secco.json()["resumen"]
+    assert res_secco["cantidad_total"] == 1
+    assert res_secco["total_general"] == 30000
+    assert res_secco["mixto_total"] == 30000
+    assert res_secco["mixto_efectivo"] == 20000
+    assert res_secco["mixto_transferencia"] == 10000
+    assert res_secco["efectivo_total"] == 0
+    assert res_secco["otros_total"] == 0
 
 
 

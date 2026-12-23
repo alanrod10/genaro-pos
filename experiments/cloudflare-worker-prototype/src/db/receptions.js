@@ -170,6 +170,133 @@ function sinAcentosUpper(texto) {
     .toUpperCase();
 }
 
+function sinAcentosLowerWorker(texto) {
+  return sinAcentosUpper(texto).toLowerCase();
+}
+
+function parsearMontoArgentinoWorker(rawNum) {
+  if (!rawNum) return 0;
+  let s = String(rawNum).trim().replace(/[^0-9.,]/g, "");
+  if (!s) return 0;
+  if (s.includes(".") && s.includes(",")) {
+    if (s.lastIndexOf(",") > s.lastIndexOf(".")) {
+      s = s.replace(/\./g, "").replace(",", ".");
+    } else {
+      s = s.replace(/,/g, "");
+    }
+  } else if (s.includes(",")) {
+    if (/^\d{1,3}(,\d{3})+$/.test(s)) {
+      s = s.replace(/,/g, "");
+    } else {
+      s = s.replace(",", ".");
+    }
+  } else if (s.includes(".")) {
+    if (/^\d{1,3}(\.\d{3})+$/.test(s)) {
+      s = s.replace(/\./g, "");
+    }
+  }
+  const val = Number(s);
+  return Number.isFinite(val) && val > 0 ? round2(val) : 0;
+}
+
+export function clasificarCondicionPagoResumenWorker(condicionPago) {
+  const norm = sinAcentosLowerWorker(condicionPago);
+  if (!norm) return { categoria: "otros", mixtoEfectivo: 0, mixtoTransferencia: 0 };
+  if (norm.startsWith("efectivo") || norm.startsWith("contado")) {
+    return { categoria: "efectivo", mixtoEfectivo: 0, mixtoTransferencia: 0 };
+  }
+  if (norm.startsWith("transferencia") || norm.startsWith("transf")) {
+    return { categoria: "transferencia", mixtoEfectivo: 0, mixtoTransferencia: 0 };
+  }
+  if (norm.startsWith("mixto")) {
+    const mEf = norm.match(/(?:efectivo|efvo\.?)\s*\$?\s*([0-9]+(?:[.,][0-9]+)*)/);
+    const mTr = norm.match(/(?:transferencia|transf\.?)\s*\$?\s*([0-9]+(?:[.,][0-9]+)*)/);
+    const efVal = mEf ? parsearMontoArgentinoWorker(mEf[1]) : 0;
+    const trVal = mTr ? parsearMontoArgentinoWorker(mTr[1]) : 0;
+    return { categoria: "mixto", mixtoEfectivo: efVal, mixtoTransferencia: trVal };
+  }
+  return { categoria: "otros", mixtoEfectivo: 0, mixtoTransferencia: 0 };
+}
+
+function crearResumenRecepcionesVacioWorker() {
+  return {
+    cantidad_total: 0,
+    total_general: 0,
+    efectivo_total: 0,
+    efectivo_cantidad: 0,
+    transferencia_total: 0,
+    transferencia_cantidad: 0,
+    mixto_total: 0,
+    mixto_cantidad: 0,
+    mixto_efectivo: 0,
+    mixto_transferencia: 0,
+    otros_total: 0,
+    otros_cantidad: 0,
+  };
+}
+
+function calcularResumenDesdeGruposWorker(grupos) {
+  let cantidadTotal = 0;
+  let totalGeneralCents = 0;
+  let efectivoCents = 0;
+  let efectivoCantidad = 0;
+  let transferenciaCents = 0;
+  let transferenciaCantidad = 0;
+  let mixtoCents = 0;
+  let mixtoCantidad = 0;
+  let mixtoEfCents = 0;
+  let mixtoTrCents = 0;
+  let otrosCents = 0;
+  let otrosCantidad = 0;
+
+  for (const row of grupos || []) {
+    const condRaw = row.condicion_pago ?? "";
+    const cant = Number(row.cantidad || 0);
+    const cents = Math.round(Number(row.total_cents || 0));
+    if (cant <= 0) continue;
+
+    cantidadTotal += cant;
+    totalGeneralCents += cents;
+
+    const { categoria, mixtoEfectivo, mixtoTransferencia } =
+      clasificarCondicionPagoResumenWorker(condRaw);
+    if (categoria === "efectivo") {
+      efectivoCantidad += cant;
+      efectivoCents += cents;
+    } else if (categoria === "transferencia") {
+      transferenciaCantidad += cant;
+      transferenciaCents += cents;
+    } else if (categoria === "mixto") {
+      mixtoCantidad += cant;
+      mixtoCents += cents;
+      if (mixtoEfectivo > 0) {
+        mixtoEfCents += Math.round(mixtoEfectivo * 100) * cant;
+      }
+      if (mixtoTransferencia > 0) {
+        mixtoTrCents += Math.round(mixtoTransferencia * 100) * cant;
+      }
+    } else {
+      otrosCantidad += cant;
+      otrosCents += cents;
+    }
+  }
+
+  return {
+    cantidad_total: cantidadTotal,
+    total_general: round2(totalGeneralCents / 100),
+    efectivo_total: round2(efectivoCents / 100),
+    efectivo_cantidad: efectivoCantidad,
+    transferencia_total: round2(transferenciaCents / 100),
+    transferencia_cantidad: transferenciaCantidad,
+    mixto_total: round2(mixtoCents / 100),
+    mixto_cantidad: mixtoCantidad,
+    mixto_efectivo: round2(mixtoEfCents / 100),
+    mixto_transferencia: round2(mixtoTrCents / 100),
+    otros_total: round2(otrosCents / 100),
+    otros_cantidad: otrosCantidad,
+  };
+}
+
 function limpiarCodigoProveedor(codigo) {
   if (codigo === null || codigo === undefined) return null;
   const s = String(codigo).trim();
@@ -1554,9 +1681,7 @@ function pushInsertReceptionItemStmtWorker(statements, insertedItemsMeta, {
 
 export async function guardarRecepcionWorker(client, body, usuario = "sistema") {
   const esSinBoleta = Boolean(body?.es_sin_boleta);
-  const preventista = esSinBoleta
-    ? PROVEEDOR_SIN_BOLETA
-    : String(body?.preventista || "").trim();
+  const preventista = String(body?.preventista || "").trim();
   if (!preventista) {
     throw new Error("INVALID_INPUT: El campo 'preventista' es obligatorio.");
   }
@@ -2397,13 +2522,6 @@ export async function listarRecepcionesWorker(
   client,
   { preventista = null, busqueda = null, desde = null, hasta = null, limit = 50, offset = 0 } = {}
 ) {
-  const chk = await client.execute(
-    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='compras_recepciones';"
-  );
-  if (chk.rows.length === 0) {
-    return { total: 0, recepciones: [] };
-  }
-
   const conds = ["1=1"];
   const args = [];
 
@@ -2432,32 +2550,60 @@ export async function listarRecepcionesWorker(
   }
 
   const whereSql = conds.join(" AND ");
-  const cntRs = await client.execute({
-    sql: `SELECT COUNT(*) as total FROM compras_recepciones r WHERE ${whereSql};`,
-    args,
-  });
-  const total = Number(cntRs.rows[0]?.total || 0);
-
   const lim = Math.max(1, Math.min(Number(limit || 50), 200));
   const off = Math.max(0, Number(offset || 0));
 
-  const rowsRs = await client.execute({
-    sql: `SELECT
-            r.id, r.fecha_recepcion, r.preventista, r.es_sin_boleta,
-            r.emisor_razon_social, r.emisor_cuit, r.tipo_comprobante,
-            r.numero_comprobante, r.condicion_pago, r.subtotal_raw,
-            r.impuestos_percepciones, r.total_final, r.observaciones,
-            r.usuario, r.created_at,
-            (SELECT COUNT(*) FROM compras_recepciones_items ri WHERE ri.recepcion_id = r.id) AS cantidad_items
-          FROM compras_recepciones r
-          WHERE ${whereSql}
-          ORDER BY r.fecha_recepcion DESC, r.id DESC
-          LIMIT ? OFFSET ?;`,
-    args: [...args, lim, off],
-  });
+  let batchRes;
+  try {
+    batchRes = await client.batch(
+      [
+        {
+          sql: `SELECT
+                  r.id, r.fecha_recepcion, r.preventista, r.es_sin_boleta,
+                  r.emisor_razon_social, r.emisor_cuit, r.tipo_comprobante,
+                  r.numero_comprobante, r.condicion_pago, r.subtotal_raw,
+                  r.impuestos_percepciones, r.total_final, r.observaciones,
+                  r.usuario, r.created_at,
+                  (SELECT COUNT(*) FROM compras_recepciones_items ri WHERE ri.recepcion_id = r.id) AS cantidad_items
+                FROM compras_recepciones r
+                WHERE ${whereSql}
+                ORDER BY r.fecha_recepcion DESC, r.id DESC
+                LIMIT ? OFFSET ?;`,
+          args: [...args, lim, off],
+        },
+        {
+          sql: `SELECT
+                  COALESCE(r.condicion_pago, '') AS condicion_pago,
+                  COUNT(*) AS cantidad,
+                  COALESCE(SUM(ROUND(COALESCE(r.total_final, 0) * 100)), 0) AS total_cents
+                FROM compras_recepciones r
+                WHERE ${whereSql}
+                GROUP BY COALESCE(r.condicion_pago, '');`,
+          args: [...args],
+        },
+      ],
+      "read"
+    );
+  } catch (err) {
+    if (/no such table.*compras_recepciones/i.test(String(err?.message || err || ""))) {
+      return {
+        total: 0,
+        recepciones: [],
+        resumen: crearResumenRecepcionesVacioWorker(),
+      };
+    }
+    throw err;
+  }
 
-  const recepciones = rowsRs.rows.map((r) => mapearFilaRecepcionWorker(r, r.cantidad_items));
-  return { total, recepciones };
+  const recepciones = (batchRes[0]?.rows || []).map((r) =>
+    mapearFilaRecepcionWorker(r, r.cantidad_items)
+  );
+  const resumen = calcularResumenDesdeGruposWorker(batchRes[1]?.rows || []);
+  return {
+    total: resumen.cantidad_total,
+    recepciones,
+    resumen,
+  };
 }
 
 export async function obtenerRecepcionPorIdWorker(client, recepcionId) {

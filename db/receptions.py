@@ -6,7 +6,7 @@ Implementa:
 3. Memoria por preventista de vínculos producto/bulto y desgloses de combos (`producto_proveedor_codigos`).
 4. Prorrateo exacto al centavo de impuestos y percepciones excluyendo líneas informativas en $0.
 5. Guardado transaccional atómico con sincronización de catálogo (Mig 015/016/017) y carga manual
-   sin boleta (`Vendedor Ambulante`).
+   sin boleta con preventista elegible.
 """
 
 from datetime import datetime, timedelta, timezone
@@ -189,6 +189,131 @@ def _sin_acentos_upper(texto: Optional[str]) -> str:
     nfkd = unicodedata.normalize("NFKD", str(texto))
     sin_diac = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
     return re.sub(r"\s+", " ", sin_diac).strip().upper()
+
+
+def _sin_acentos_lower(texto: Optional[str]) -> str:
+    return _sin_acentos_upper(texto).lower()
+
+
+def _parsear_monto_argentino(raw_num: Optional[str]) -> float:
+    """Parsea montos en formato argentino ('20.000', '20.000,50') o estándar ('20000.50')."""
+    if not raw_num:
+        return 0.0
+    s = re.sub(r"[^0-9.,]", "", str(raw_num).strip())
+    if not s:
+        return 0.0
+    if "." in s and "," in s:
+        if s.rfind(",") > s.rfind("."):
+            s = s.replace(".", "").replace(",", ".")
+        else:
+            s = s.replace(",", "")
+    elif "," in s:
+        if re.match(r"^\d{1,3}(,\d{3})+$", s):
+            s = s.replace(",", "")
+        else:
+            s = s.replace(",", ".")
+    elif "." in s:
+        if re.match(r"^\d{1,3}(\.\d{3})+$", s):
+            s = s.replace(".", "")
+    try:
+        val = float(s)
+        return round(val, 2) if val > 0 else 0.0
+    except ValueError:
+        return 0.0
+
+
+def clasificar_condicion_pago_resumen(
+    condicion_pago: Optional[str],
+) -> Tuple[str, float, float]:
+    """Clasifica condicion_pago en ('efectivo'|'transferencia'|'mixto'|'otros', mixto_ef, mixto_tr)."""
+    norm = _sin_acentos_lower(condicion_pago)
+    if not norm:
+        return ("otros", 0.0, 0.0)
+    if norm.startswith("efectivo") or norm.startswith("contado"):
+        return ("efectivo", 0.0, 0.0)
+    if norm.startswith("transferencia") or norm.startswith("transf"):
+        return ("transferencia", 0.0, 0.0)
+    if norm.startswith("mixto"):
+        m_ef = re.search(r"(?:efectivo|efvo\.?)\s*\$?\s*([0-9]+(?:[.,][0-9]+)*)", norm)
+        m_tr = re.search(r"(?:transferencia|transf\.?)\s*\$?\s*([0-9]+(?:[.,][0-9]+)*)", norm)
+        ef_val = _parsear_monto_argentino(m_ef.group(1)) if m_ef else 0.0
+        tr_val = _parsear_monto_argentino(m_tr.group(1)) if m_tr else 0.0
+        return ("mixto", ef_val, tr_val)
+    return ("otros", 0.0, 0.0)
+
+
+def _crear_resumen_recepciones_vacio() -> Dict[str, Any]:
+    return {
+        "cantidad_total": 0,
+        "total_general": 0,
+        "efectivo_total": 0,
+        "efectivo_cantidad": 0,
+        "transferencia_total": 0,
+        "transferencia_cantidad": 0,
+        "mixto_total": 0,
+        "mixto_cantidad": 0,
+        "mixto_efectivo": 0,
+        "mixto_transferencia": 0,
+        "otros_total": 0,
+        "otros_cantidad": 0,
+    }
+
+
+def _calcular_resumen_desde_grupos(grupos: List[Any]) -> Dict[str, Any]:
+    cantidad_total = 0
+    total_general_cents = 0
+    efectivo_cents = 0
+    efectivo_cantidad = 0
+    transferencia_cents = 0
+    transferencia_cantidad = 0
+    mixto_cents = 0
+    mixto_cantidad = 0
+    mixto_ef_cents = 0
+    mixto_tr_cents = 0
+    otros_cents = 0
+    otros_cantidad = 0
+
+    for row in grupos:
+        cond_raw = row[0]
+        cant = int(row[1] or 0)
+        cents = int(round(float(row[2] or 0)))
+        if cant <= 0:
+            continue
+        cantidad_total += cant
+        total_general_cents += cents
+
+        cat, ef_unit, tr_unit = clasificar_condicion_pago_resumen(cond_raw)
+        if cat == "efectivo":
+            efectivo_cantidad += cant
+            efectivo_cents += cents
+        elif cat == "transferencia":
+            transferencia_cantidad += cant
+            transferencia_cents += cents
+        elif cat == "mixto":
+            mixto_cantidad += cant
+            mixto_cents += cents
+            if ef_unit > 0:
+                mixto_ef_cents += int(round(ef_unit * 100)) * cant
+            if tr_unit > 0:
+                mixto_tr_cents += int(round(tr_unit * 100)) * cant
+        else:
+            otros_cantidad += cant
+            otros_cents += cents
+
+    return {
+        "cantidad_total": cantidad_total,
+        "total_general": _normalizar_monto(total_general_cents / 100.0),
+        "efectivo_total": _normalizar_monto(efectivo_cents / 100.0),
+        "efectivo_cantidad": efectivo_cantidad,
+        "transferencia_total": _normalizar_monto(transferencia_cents / 100.0),
+        "transferencia_cantidad": transferencia_cantidad,
+        "mixto_total": _normalizar_monto(mixto_cents / 100.0),
+        "mixto_cantidad": mixto_cantidad,
+        "mixto_efectivo": _normalizar_monto(mixto_ef_cents / 100.0),
+        "mixto_transferencia": _normalizar_monto(mixto_tr_cents / 100.0),
+        "otros_total": _normalizar_monto(otros_cents / 100.0),
+        "otros_cantidad": otros_cantidad,
+    }
 
 
 def _limpiar_codigo_proveedor(codigo: Optional[str]) -> Optional[str]:
@@ -1732,7 +1857,7 @@ def guardar_recepcion_turso(
 ) -> Dict[str, Any]:
     """Persiste una recepción de mercadería y sincroniza catálogo + memoria en una única transacción."""
     es_sin_boleta = bool(payload.get("es_sin_boleta", False))
-    preventista = PROVEEDOR_SIN_BOLETA if es_sin_boleta else str(payload.get("preventista") or "").strip()
+    preventista = str(payload.get("preventista") or "").strip()
     if not preventista:
         raise ErrorValidacionRecepcion("El campo 'preventista' es obligatorio.")
 
@@ -2302,7 +2427,11 @@ def listar_recepciones_turso(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='compras_recepciones';"
         ).fetchone()
         if not existe:
-            return {"total": 0, "recepciones": []}
+            return {
+                "total": 0,
+                "recepciones": [],
+                "resumen": _crear_resumen_recepciones_vacio(),
+            }
 
         condiciones = ["1=1"]
         params: List[Any] = []
@@ -2332,11 +2461,20 @@ def listar_recepciones_turso(
 
         where_sql = " AND ".join(condiciones)
 
-        total_row = conn.execute(
-            f"SELECT COUNT(*) FROM compras_recepciones r WHERE {where_sql};",
+        grupos_resumen = conn.execute(
+            f"""
+            SELECT
+                COALESCE(r.condicion_pago, '') AS condicion_pago,
+                COUNT(*) AS cantidad,
+                COALESCE(SUM(ROUND(COALESCE(r.total_final, 0) * 100)), 0) AS total_cents
+            FROM compras_recepciones r
+            WHERE {where_sql}
+            GROUP BY COALESCE(r.condicion_pago, '');
+            """,
             tuple(params),
-        ).fetchone()
-        total = int(total_row[0]) if total_row else 0
+        ).fetchall()
+        resumen = _calcular_resumen_desde_grupos(grupos_resumen)
+        total = int(resumen["cantidad_total"])
 
         lim = max(1, min(int(limit or 50), 200))
         off = max(0, int(offset or 0))
@@ -2359,7 +2497,7 @@ def listar_recepciones_turso(
         ).fetchall()
 
         recepciones = [_mapear_fila_recepcion(r, cantidad_items=int(r[15] or 0)) for r in rows]
-        return {"total": total, "recepciones": recepciones}
+        return {"total": total, "recepciones": recepciones, "resumen": resumen}
     finally:
         if cerrar:
             try:

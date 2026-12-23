@@ -61,8 +61,8 @@ import {
   ReceptionExtractResponse,
   ReceptionListResponse,
   ReceptionSaveResponse,
-  PROVEEDOR_SIN_BOLETA,
   calcularProrrateoLive,
+  calcularResumenRecepciones,
   fechaHoyArgentina,
 } from "../types/receptions";
 import {
@@ -1457,9 +1457,7 @@ export class MockApiClient implements IApiClient {
     if (activos.length === 0) {
       return { status: 400, error: "La recepción debe incluir al menos un ítem activo." };
     }
-    const preventista = payload.es_sin_boleta
-      ? PROVEEDOR_SIN_BOLETA
-      : (payload.preventista || "").trim();
+    const preventista = (payload.preventista || "").trim();
     if (!preventista) {
       return { status: 400, error: "El preventista es obligatorio." };
     }
@@ -1686,20 +1684,37 @@ export class MockApiClient implements IApiClient {
       const target = filtros.preventista.trim().toLowerCase();
       lista = lista.filter((r) => r.preventista.trim().toLowerCase() === target);
     }
+    if (filtros?.desde && filtros.desde.trim()) {
+      lista = lista.filter((r) => r.fecha_recepcion >= filtros.desde!.trim());
+    }
+    if (filtros?.hasta && filtros.hasta.trim()) {
+      lista = lista.filter((r) => r.fecha_recepcion <= filtros.hasta!.trim());
+    }
     if (filtros?.busqueda && filtros.busqueda.trim()) {
       const q = filtros.busqueda.trim().toLowerCase();
       lista = lista.filter(
         (r) =>
           r.preventista.toLowerCase().includes(q) ||
           (r.numero_comprobante || "").toLowerCase().includes(q) ||
-          (r.observaciones || "").toLowerCase().includes(q)
+          (r.emisor_razon_social || "").toLowerCase().includes(q) ||
+          (r.observaciones || "").toLowerCase().includes(q) ||
+          (r.items || []).some(
+            (it) =>
+              it.descripcion_comprobante.toLowerCase().includes(q) ||
+              (it.producto_nombre || "").toLowerCase().includes(q)
+          )
       );
     }
+    const summaries = lista.map(({ items: _items, ...summary }) => summary);
+    const resumen = calcularResumenRecepciones(summaries);
+    const off = Math.max(0, filtros?.offset ?? 0);
+    const lim = filtros?.limit && filtros.limit > 0 ? filtros.limit : summaries.length || 50;
     return {
       status: 200,
       data: {
-        total: lista.length,
-        recepciones: lista.map(({ items: _items, ...summary }) => summary),
+        total: summaries.length,
+        recepciones: summaries.slice(off, off + lim),
+        resumen,
       },
     };
   }

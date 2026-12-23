@@ -323,9 +323,33 @@ describe("ProductAdmin + MerchandiseReception — Sub-pestañas, Gemini multipar
     });
   });
 
-  it("2. Flujo Carga Manual (Sin boleta) fija Vendedor Ambulante y guarda sin depender de Gemini", async () => {
+  it("2. Flujo Carga Manual (Sin boleta) arranca con Preventista vacío, permite elegir Panadería del selector y guarda sin depender de Gemini", async () => {
+    const productosConPanaderia: Producto[] = [
+      ...PRODUCTOS_BASE,
+      {
+        id_producto: 45,
+        nombre: "Tortilla Jujeña",
+        categoria: "Panadería",
+        proveedor: "Panadería",
+        unidad: "Unidad",
+        costo: 180,
+        costo_normal: 180,
+        costo_promo: null,
+        margen_porcentaje: 0.6,
+        precio_venta: 300,
+        precio_dia: 300,
+        activo: true,
+        fecha_act: "2026-12-01",
+        proveedores: [],
+      },
+    ];
+
     const mockApi = {
       isDemo: () => false,
+      listarAliasesPreventistas: vi.fn(async () => ({
+        status: 200,
+        data: { aliases: [] },
+      })),
       guardarRecepcion: vi.fn(async (payload) => ({
         status: 201,
         data: {
@@ -334,6 +358,7 @@ describe("ProductAdmin + MerchandiseReception — Sub-pestañas, Gemini multipar
             fecha_recepcion: payload.fecha_recepcion,
             preventista: payload.preventista,
             es_sin_boleta: true,
+            condicion_pago: payload.condicion_pago,
             subtotal_raw: 6000,
             impuestos_percepciones: 0,
             total_final: 6000,
@@ -359,7 +384,7 @@ describe("ProductAdmin + MerchandiseReception — Sub-pestañas, Gemini multipar
 
     render(
       <ProductAdmin
-        productos={PRODUCTOS_BASE}
+        productos={productosConPanaderia}
         onRefresh={onRefresh}
         onAddToast={onAddToast}
         isDemo={false}
@@ -367,14 +392,25 @@ describe("ProductAdmin + MerchandiseReception — Sub-pestañas, Gemini multipar
     );
 
     await userEvent.click(screen.getByTestId("subtab-recepcion"));
+    expect(screen.getByTestId("card-manual-reception")).toHaveTextContent(
+      "Permite elegir cualquier preventista (ej. Panadería, Vendedor Ambulante, etc.)"
+    );
+
     await userEvent.click(screen.getByTestId("btn-start-manual-reception"));
 
     const provInput = screen.getByTestId("input-rec-preventista") as HTMLInputElement;
-    expect(provInput.value).toBe("Vendedor Ambulante");
-    expect(provInput.disabled).toBe(true);
+    expect(provInput.value).toBe("");
+    expect(provInput.disabled).toBe(false);
+    expect(provInput.placeholder).toBe(
+      "Elegir preventista (ej. Panadería, Vendedor Ambulante)..."
+    );
+    expect(screen.getByTestId("reception-review-panel")).toHaveTextContent("Recepción Manual");
 
-    fireEvent.change(screen.getByTestId("input-rec-observaciones"), {
-      target: { value: "Pedro - Panadería artesanal" },
+    const obsInput = screen.getByTestId("input-rec-observaciones") as HTMLInputElement;
+    expect(obsInput.placeholder).toBe("Detalle u observación (opcional)");
+
+    fireEvent.change(obsInput, {
+      target: { value: "Reparto mañana sin boleta" },
     });
     fireEvent.change(screen.getByTestId("input-rec-desc-0"), {
       target: { value: "Facturas surtidas x docena" },
@@ -385,14 +421,33 @@ describe("ProductAdmin + MerchandiseReception — Sub-pestañas, Gemini multipar
     expect(screen.getByTestId("cell-costo-final-0")).toHaveTextContent("$3.000");
     expect((screen.getByTestId("chk-rec-activar-0") as HTMLInputElement).checked).toBe(true);
 
+    // Si intenta guardar con preventista vacío, bloquea y muestra aviso claro
+    await userEvent.click(screen.getByTestId("btn-save-reception"));
+    expect(screen.getByTestId("reception-save-error")).toHaveTextContent(
+      "Ingresá o seleccioná el preventista antes de guardar."
+    );
+    expect(mockApi.guardarRecepcion).not.toHaveBeenCalled();
+
+    // Abrir selector de preventista: muestra tanto "Panadería" como "Vendedor Ambulante"
+    await userEvent.click(provInput);
+    const suggestions = await screen.findByTestId("preventista-suggestions-list");
+    expect(suggestions).toHaveTextContent("Panadería");
+    expect(suggestions).toHaveTextContent("Vendedor Ambulante");
+
+    fireEvent.mouseDown(screen.getByTestId("preventista-option-Panadería"));
+    expect(provInput.value).toBe("Panadería");
+    expect(screen.getByTestId("reception-review-panel")).toHaveTextContent(
+      "Recepción Manual — Panadería"
+    );
+
     await userEvent.click(screen.getByTestId("btn-save-reception"));
     await waitFor(() => {
       expect(mockApi.guardarRecepcion).toHaveBeenCalledTimes(1);
     });
     const sent = (mockApi.guardarRecepcion as any).mock.calls[0][0];
     expect(sent.es_sin_boleta).toBe(true);
-    expect(sent.preventista).toBe("Vendedor Ambulante");
-    expect(sent.observaciones).toBe("Pedro - Panadería artesanal");
+    expect(sent.preventista).toBe("Panadería");
+    expect(sent.observaciones).toBe("Reparto mañana sin boleta");
     expect(sent.total_final).toBe(6000);
   });
 
@@ -645,6 +700,9 @@ describe("ProductAdmin + MerchandiseReception — Sub-pestañas, Gemini multipar
     await userEvent.click(screen.getByTestId("subtab-recepcion"));
     await userEvent.click(screen.getByTestId("btn-start-manual-reception"));
 
+    fireEvent.change(screen.getByTestId("input-rec-preventista"), {
+      target: { value: "Condar" },
+    });
     fireEvent.change(screen.getByTestId("input-rec-desc-0"), {
       target: { value: "CAFE BONAFIDE CAJA X18" },
     });
@@ -1067,5 +1125,140 @@ describe("ProductAdmin + MerchandiseReception — Sub-pestañas, Gemini multipar
     expect((screen.getByTestId("input-pres-bulto-0-0") as HTMLInputElement).value).toBe("18");
     expect(screen.getByTestId("cell-pres-costo-final-0-0")).toHaveTextContent("$216,67");
     expect((screen.getByTestId("input-pres-pvp-0-0") as HTMLInputElement).value).toBe("300");
+  });
+
+  it("6. Historial de Recepciones: renderiza las 4 tarjetas KPI de resumen (Total Gastado, En Efectivo, En Transferencia, Mixto con desglose), línea de Otras condiciones y badge de pago por fila", async () => {
+    const mockApi = {
+      isDemo: () => false,
+      listarRecepciones: vi.fn(async () => ({
+        status: 200,
+        data: {
+          total: 5,
+          resumen: {
+            cantidad_total: 6,
+            total_general: 238494.85,
+            efectivo_total: 80000,
+            efectivo_cantidad: 2,
+            transferencia_total: 103494.85,
+            transferencia_cantidad: 2,
+            mixto_total: 30000,
+            mixto_cantidad: 1,
+            mixto_efectivo: 20000,
+            mixto_transferencia: 10000,
+            otros_total: 25000,
+            otros_cantidad: 1,
+          },
+          recepciones: [
+            {
+              id: 501,
+              fecha_recepcion: "2026-12-14",
+              preventista: "Panadería",
+              es_sin_boleta: true,
+              tipo_comprobante: "SIN BOLETA",
+              numero_comprobante: null,
+              condicion_pago: "Efectivo",
+              subtotal_raw: 50000,
+              impuestos_percepciones: 0,
+              total_final: 50000,
+              cantidad_items: 3,
+            },
+            {
+              id: 502,
+              fecha_recepcion: "2026-12-14",
+              preventista: "Arcor",
+              es_sin_boleta: false,
+              tipo_comprobante: "FACTURA A",
+              numero_comprobante: "0003-00012345",
+              condicion_pago: "Transferencia",
+              subtotal_raw: 63494.85,
+              impuestos_percepciones: 0,
+              total_final: 63494.85,
+              cantidad_items: 5,
+            },
+            {
+              id: 503,
+              fecha_recepcion: "2026-12-14",
+              preventista: "Secco",
+              es_sin_boleta: false,
+              tipo_comprobante: "FACTURA B",
+              numero_comprobante: "0002-00019999",
+              condicion_pago: "Mixto (Efectivo $20.000 + Transf. $10.000)",
+              subtotal_raw: 30000,
+              impuestos_percepciones: 0,
+              total_final: 30000,
+              cantidad_items: 2,
+            },
+            {
+              id: 504,
+              fecha_recepcion: "2026-12-13",
+              preventista: "Norte",
+              es_sin_boleta: false,
+              tipo_comprobante: "FACTURA B",
+              numero_comprobante: "0001-00055511",
+              condicion_pago: "Cuenta Corriente",
+              subtotal_raw: 25000,
+              impuestos_percepciones: 0,
+              total_final: 25000,
+              cantidad_items: 1,
+            },
+          ],
+        },
+      })),
+    } as unknown as IApiClient;
+
+    setApiClient(mockApi);
+    const onRefresh = vi.fn(async () => {});
+    const onAddToast = vi.fn();
+
+    render(
+      <ProductAdmin
+        productos={PRODUCTOS_BASE}
+        onRefresh={onRefresh}
+        onAddToast={onAddToast}
+        isDemo={false}
+      />
+    );
+
+    await userEvent.click(screen.getByTestId("subtab-recepcion"));
+    await userEvent.click(screen.getByTestId("reception-mode-history"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("history-row-501")).toBeInTheDocument();
+    });
+
+    // 4 tarjetas KPI
+    const kpiTotal = screen.getByTestId("kpi-rec-total");
+    expect(kpiTotal).toHaveTextContent("Total Gastado");
+    expect(kpiTotal).toHaveTextContent("$238.494,85");
+    expect(kpiTotal).toHaveTextContent("6 recepciones");
+
+    const kpiEfvo = screen.getByTestId("kpi-rec-efectivo");
+    expect(kpiEfvo).toHaveTextContent("En Efectivo");
+    expect(kpiEfvo).toHaveTextContent("$80.000");
+    expect(kpiEfvo).toHaveTextContent("2 recepciones");
+
+    const kpiTransf = screen.getByTestId("kpi-rec-transferencia");
+    expect(kpiTransf).toHaveTextContent("En Transferencia");
+    expect(kpiTransf).toHaveTextContent("$103.494,85");
+    expect(kpiTransf).toHaveTextContent("2 recepciones");
+
+    const kpiMixto = screen.getByTestId("kpi-rec-mixto");
+    expect(kpiMixto).toHaveTextContent("Mixto");
+    expect(kpiMixto).toHaveTextContent("$30.000");
+    expect(kpiMixto).toHaveTextContent("1 recepción");
+    expect(screen.getByTestId("kpi-rec-mixto-desglose")).toHaveTextContent(
+      "Efvo: $20.000 · Transf: $10.000"
+    );
+
+    // Pill discreto de otras condiciones para que la suma cierre visualmente
+    expect(screen.getByTestId("kpi-rec-otros-pill")).toHaveTextContent(
+      "Otras condiciones (Cta. Cte. / Cuotas / Otro):$25.000(1 recepción)"
+    );
+
+    // Badges de pago por fila en la tabla
+    expect(screen.getByTestId("history-pago-badge-501")).toHaveTextContent("Efectivo");
+    expect(screen.getByTestId("history-pago-badge-502")).toHaveTextContent("Transferencia");
+    expect(screen.getByTestId("history-pago-badge-503")).toHaveTextContent("Mixto");
+    expect(screen.getByTestId("history-pago-badge-504")).toHaveTextContent("Cuenta Corriente");
   });
 });
