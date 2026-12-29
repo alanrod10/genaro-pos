@@ -4,7 +4,12 @@ from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
 
-from api.dependencies import AuthenticatedUser, get_current_user, get_db_connection
+from api.dependencies import (
+    AuthenticatedUser,
+    get_current_user,
+    get_db_connection,
+    require_admin_or_socio,
+)
 from db.readiness import ErrorEsquemaNoPreparado
 from api.schemas import (
     ArqueoDiarioOut,
@@ -100,38 +105,21 @@ def resumen_gastos(
 @router.get("/arqueo", response_model=ArqueoDiarioOut)
 def arqueo_diario(
     fecha: Optional[str] = Query(None, description="Fecha a conciliar (predeterminado: hoy)"),
+    current_user: AuthenticatedUser = Depends(require_admin_or_socio),
     conn: Optional[Any] = Depends(get_db_connection),
 ):
-    """Devuelve el arqueo consolidado del día (Ventas, Servicios y Gastos)."""
+    """Devuelve el arqueo diario 100% Drugstore (Caja Diaria, Caja General y Transferencias)."""
     try:
         if not fecha:
             fecha = datetime.now(_ZONA_AR).strftime("%Y-%m-%d")
 
         arqueo = calcular_arqueo_diario_turso(fecha_objetivo=fecha, conn=conn)
         return ArqueoDiarioOut(**arqueo)
+    except ErrorGastosTurso as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         if "no such table" in str(e).lower():
-            return ArqueoDiarioOut(
-                fecha=fecha,
-                total_ventas=0,
-                ventas_efvo=0,
-                ventas_transf=0,
-                ganancia_estimada_ventas=0,
-                servicios_efvo=0,
-                servicios_transf=0,
-                total_servicios=0,
-                capital_prepay=0,
-                capital_claro=0,
-                capital_sube_mp=0,
-                adicionales_ganancia=0,
-                d_recargas=0,
-                gastos_efvo=0,
-                gastos_transf=0,
-                gastos_total=0,
-                efectivo_disponible_drugstore=0,
-                efectivo_esperado=0,
-                total_banco=0,
-            )
+            return ArqueoDiarioOut(fecha=fecha or datetime.now(_ZONA_AR).strftime("%Y-%m-%d"))
         raise HTTPException(status_code=500, detail=f"Error al calcular arqueo diario: {str(e)}")
 
 
@@ -157,11 +145,14 @@ def get_expenses_dashboard_metrics(
 
 @router.get("/cierres", response_model=List[CierreDiarioOut])
 def listar_cierres(
+    limit: int = Query(30, ge=1, le=500, description="Cantidad máxima de cierres a devolver"),
+    offset: int = Query(0, ge=0, description="Desplazamiento para paginación"),
+    current_user: AuthenticatedUser = Depends(require_admin_or_socio),
     conn: Optional[Any] = Depends(get_db_connection),
 ):
-    """Lista todos los cierres diarios registrados."""
+    """Lista los cierres diarios registrados ordenados por fecha DESC, id DESC."""
     try:
-        cierres = listar_cierres_turso(conn=conn)
+        cierres = listar_cierres_turso(conn=conn, limit=limit, offset=offset)
         return [CierreDiarioOut(**c) for c in cierres]
     except Exception as e:
         if "no such table" in str(e).lower():
@@ -172,6 +163,7 @@ def listar_cierres(
 @router.get("/cierres/{fecha}", response_model=CierreDiarioOut)
 def obtener_cierre(
     fecha: str,
+    current_user: AuthenticatedUser = Depends(require_admin_or_socio),
     conn: Optional[Any] = Depends(get_db_connection),
 ):
     """Obtiene el cierre registrado para una fecha."""
@@ -182,20 +174,24 @@ def obtener_cierre(
         return CierreDiarioOut(**cierre)
     except HTTPException:
         raise
+    except ErrorGastosTurso as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error al obtener cierre: {str(e)}")
 
 
+@router.post("/cierre", response_model=CierreDiarioOut, status_code=status.HTTP_201_CREATED)
 @router.post("/cierres", response_model=CierreDiarioOut, status_code=status.HTTP_201_CREATED)
 def registrar_cierre(
     payload: CierreDiarioIn,
-    current_user: AuthenticatedUser = Depends(get_current_user),
+    current_user: AuthenticatedUser = Depends(require_admin_or_socio),
     conn: Optional[Any] = Depends(get_db_connection),
 ):
-    """Registra o actualiza el cierre formal del día con atribución de usuario."""
+    """Registra o actualiza el cierre formal 100% Drugstore recalculando totales en servidor."""
     try:
+        data_dict = payload.model_dump(exclude_none=False)
         guardado = registrar_cierre_diario_turso(
-            payload.model_dump(),
+            data_dict,
             cerrado_por=current_user.username,
             conn=conn,
         )
@@ -323,13 +319,29 @@ def editar_gasto(
         if existente.get("ANULADO", 0) == 1:
             raise HTTPException(status_code=400, detail="No se puede editar un gasto anulado.")
 
+        nuevo_metodo = (
+            payload.metodo_pago.strip().upper()
+            if payload.metodo_pago is not None
+            else str(existente["METODO_PAGO"]).strip().upper()
+        )
+        if nuevo_metodo == "TRANSFERENCIA":
+            nuevo_origen = "Banco / Transferencia"
+        elif payload.origen_fondos is not None:
+            nuevo_origen = payload.origen_fondos
+        else:
+            prev_origen = str(existente["ORIGEN_FONDOS"] or "").strip()
+            if prev_origen.lower().startswith("banco"):
+                nuevo_origen = "Caja general"
+            else:
+                nuevo_origen = prev_origen or "Caja general"
+
         registro_editado = {
             "FECHA": payload.fecha or existente["FECHA"],
             "TIPO": payload.tipo.strip() if payload.tipo is not None else existente["TIPO"],
             "DETALLE": payload.detalle.strip() if payload.detalle is not None else existente["DETALLE"],
             "MONTO_SALIDA": payload.monto_salida if payload.monto_salida is not None else existente["MONTO_SALIDA"],
-            "ORIGEN_FONDOS": payload.origen_fondos if payload.origen_fondos is not None else existente["ORIGEN_FONDOS"],
-            "METODO_PAGO": payload.metodo_pago.strip().upper() if payload.metodo_pago is not None else existente["METODO_PAGO"],
+            "ORIGEN_FONDOS": nuevo_origen,
+            "METODO_PAGO": nuevo_metodo,
         }
 
         actualizado = editar_gasto_turso(

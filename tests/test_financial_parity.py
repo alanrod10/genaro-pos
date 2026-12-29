@@ -385,32 +385,13 @@ def test_paridad_financiera_cruzada_completa():
         # Claro capital: 2000 | SUBE_MP capital: 3000 + 1000 = 4000 | Prepay capital: 1500
         # Adicionales: 200 + 100 + 100 + 100 = 500
         # Servicios efvo: 2200 + 1100 = 3300 | Servicios transf (d_recargas): 3100 + 1600 = 4700
-        assert res_servicios["capital_claro"] == 2000
-        assert res_servicios["capital_sube_mp"] == 4000
-        assert res_servicios["capital_prepay"] == 1500
-        assert res_servicios["total_adicional"] == 500
-        assert res_servicios["total_efectivo"] == 3300
-        assert res_servicios["total_transferencia"] == 4700
+        assert res_servicios["capital_claro"] == 2000 == dashboard["caja_e"]["capital_total"]
+        assert res_servicios["capital_sube_mp"] == 4000 == dashboard["caja_d"]["sube_mp_capital"]
+        assert res_servicios["capital_prepay"] == 1500 == dashboard["caja_b"]["capital_total"]
+        assert res_servicios["total_adicional"] == 500 == dashboard["caja_c"]["ganancia_adicional_total"]
+        assert res_servicios["total_efectivo"] == 3300 == dashboard["conciliacion_cajon"]["servicios_efvo"]
+        assert res_servicios["total_transferencia"] == 4700 == dashboard["caja_d"]["recargas_transf"]
         assert res_servicios["total_cobrado"] == 8000
-
-        assert arqueo["capital_claro"] == res_servicios["capital_claro"] == dashboard["caja_e"]["capital_total"]
-        assert arqueo["capital_sube_mp"] == res_servicios["capital_sube_mp"] == dashboard["caja_d"]["sube_mp_capital"]
-        assert arqueo["capital_prepay"] == res_servicios["capital_prepay"] == dashboard["caja_b"]["capital_total"]
-        assert (
-            arqueo["adicionales_ganancia"]
-            == res_servicios["total_adicional"]
-            == dashboard["caja_c"]["ganancia_adicional_total"]
-        )
-        assert (
-            arqueo["servicios_efvo"]
-            == res_servicios["total_efectivo"]
-            == dashboard["conciliacion_cajon"]["servicios_efvo"]
-        )
-        assert (
-            arqueo["d_recargas"]
-            == res_servicios["total_transferencia"]
-            == dashboard["caja_d"]["recargas_transf"]
-        )
 
         # 3. Paridad de Gastos (Efectivo: 1200 | Transferencia: 800 | Total: 2000)
         assert res_gastos["gastos_efvo"] == 1200
@@ -421,13 +402,16 @@ def test_paridad_financiera_cruzada_completa():
         assert arqueo["gastos_transf"] == res_gastos["gastos_transf"] == dashboard["gastos"]["gastos_transf"]
         assert arqueo["gastos_total"] == res_gastos["gastos_total"] == dashboard["gastos"]["gastos_total"]
 
-        # 4. Paridad de Cajón Físico y Banco Neto
-        # Efectivo esperado = 8000 (ventas_efvo) + 3300 (servicios_efvo) - 1200 (gastos_efvo) = 10100
-        assert arqueo["efectivo_esperado"] == 10100
-        assert dashboard["conciliacion_cajon"]["efectivo_esperado_cajon"] == 10100
+        # 4. Arqueo 100% Drugstore (ignora servicios) vs Dashboard consolidado (incluye Cajas B-E)
+        # Arqueo Drugstore: 8000 (ventas_efvo) - 1200 (gastos_caja_diaria) = 6800
+        assert arqueo["efectivo_esperado_cajon"] == 6800
+        assert arqueo["efectivo_esperado"] == 6800
+        # Neto digital Drugstore: 6000 (ventas_transf) - 800 (gastos_transf) = 5200
+        assert arqueo["neto_digital_dia"] == 5200
+        assert arqueo["total_banco"] == 5200
 
-        # Total banco = 6000 (ventas_transf) + 4700 (d_recargas) - 4000 (sube_mp_capital) - 800 (gastos_transf) = 5900
-        assert arqueo["total_banco"] == 5900
+        # Dashboard consolidado mantiene Cajas A-E: 8000 + 3300 - 1200 = 10100 y Banco 5900
+        assert dashboard["conciliacion_cajon"]["efectivo_esperado_cajon"] == 10100
         assert dashboard["caja_d"]["total_banco_neto"] == 5900
     finally:
         conn.close()
@@ -723,37 +707,31 @@ def test_independencia_caja_a_vs_efectivo_esperado_cajon_ante_gastos_y_anulacion
         assert dashboard["caja_a"]["efectivo_disponible_drugstore"] == 4600
         assert dashboard["conciliacion_cajon"]["ventas_efvo"] == 4600
 
-        # INVARIANTE 2: Efectivo esperado del cajón físico
-        # Fórmula: ventas_efvo ($4.600) + servicios_efvo ($4.300) - gastos_efvo ($1.500) = $7.400
+        # INVARIANTE 2: Arqueo 100% Drugstore vs Dashboard consolidado
         assert res_servicios["total_efectivo"] == 4300
         assert res_gastos["gastos_efvo"] == 1500
-        assert arqueo["servicios_efvo"] == 4300
         assert arqueo["gastos_efvo"] == 1500
-        assert arqueo["efectivo_esperado"] == 7400
+        # Arqueo Drugstore: 4.600 ventas efvo - 1.500 gastos caja diaria = 3.100 (ignora servicios)
+        assert arqueo["efectivo_esperado_cajon"] == 3100
+        assert arqueo["efectivo_esperado"] == 3100
+        # Dashboard consolidado mantiene Cajas A-E: 4.600 + 4.300 - 1.500 = 7.400
         assert dashboard["conciliacion_cajon"]["servicios_efvo"] == 4300
         assert dashboard["conciliacion_cajon"]["gastos_efvo"] == 1500
         assert dashboard["conciliacion_cajon"]["efectivo_esperado_cajon"] == 7400
 
-        # INVARIANTE 3: Coherencia del resto de cajas (B, C, D, E) y exclusión de anulados
+        # INVARIANTE 3: Coherencia de ventas, gastos y cajas B-E en Dashboard
         assert arqueo["ventas_transf"] == 3400 == dashboard["caja_a"]["ventas_transf"]
         assert arqueo["total_ventas"] == 8000 == dashboard["caja_a"]["total_ventas"]
-        assert arqueo["capital_prepay"] == 4000 == dashboard["caja_b"]["capital_total"]
-        assert arqueo["adicionales_ganancia"] == 450 == dashboard["caja_c"]["ganancia_adicional_total"]
-        assert arqueo["d_recargas"] == 5150 == dashboard["caja_d"]["recargas_transf"]
-        assert arqueo["capital_sube_mp"] == 3000 == dashboard["caja_d"]["sube_mp_capital"]
+        assert dashboard["caja_b"]["capital_total"] == 4000
+        assert dashboard["caja_c"]["ganancia_adicional_total"] == 450
+        assert dashboard["caja_d"]["recargas_transf"] == 5150
+        assert dashboard["caja_d"]["sube_mp_capital"] == 3000
         assert arqueo["gastos_transf"] == 800 == dashboard["gastos"]["gastos_transf"]
 
-        # Verificación explícita de la fórmula contable de Caja D (Banco Neto):
-        # total_banco = ventas_transf (3.400) + d_recargas (5.150) - capital_sube_mp (3.000) - gastos_transf (800) = 4.750
-        calculo_esperado_caja_d = (
-            arqueo["ventas_transf"]
-            + arqueo["d_recargas"]
-            - arqueo["capital_sube_mp"]
-            - arqueo["gastos_transf"]
-        )
-        assert calculo_esperado_caja_d == 4750
-        assert arqueo["total_banco"] == 4750 == dashboard["caja_d"]["total_banco_neto"]
-        assert arqueo["capital_claro"] == 2000 == dashboard["caja_e"]["capital_total"]
+        # Arqueo digital Drugstore = 3.400 - 800 = 2.600; Dashboard Caja D = 4.750
+        assert arqueo["neto_digital_dia"] == 2600
+        assert dashboard["caja_d"]["total_banco_neto"] == 4750
+        assert dashboard["caja_e"]["capital_total"] == 2000
     finally:
         conn.close()
 

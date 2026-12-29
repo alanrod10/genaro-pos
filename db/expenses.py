@@ -9,7 +9,7 @@ from decimal import Decimal, InvalidOperation
 import json
 import os
 import sqlite3
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 import pandas as pd
@@ -85,16 +85,51 @@ def _conexion(conn=None):
             actual.close()
 
 
-def _rango_utc_dia_local(fecha_objetivo: str) -> Tuple[str, str]:
-    """Calcula el intervalo UTC semiabierto [inicio_utc, fin_utc) para una fecha local en Argentina."""
+def _normalizar_monto_cierre(valor: Any) -> Union[int, float]:
+    """Redondea a 2 decimales devolviendo int si es entero exacto."""
+    if valor is None:
+        return 0
+    num = round(float(valor), 2)
+    if abs(num) < 1e-9:
+        return 0
+    return int(num) if num.is_integer() else num
+
+
+def _normalizar_fecha_iso(fecha_objetivo: str) -> str:
+    """Convierte YYYY-MM-DD o DD/MM/YYYY (con o sin hora) a YYYY-MM-DD."""
     texto = str(fecha_objetivo or "").strip()
     if not texto:
         raise ErrorGastosTurso("La fecha objetivo es obligatoria.")
-    parte_fecha = texto.split(" ")[0]
-    if "/" in parte_fecha:
-        d, m, y = [int(p) for p in parte_fecha.split("/")[:3]]
-    else:
-        y, m, d = [int(p) for p in parte_fecha[:10].split("-")[:3]]
+    parte_fecha = texto.split(" ")[0].split("T")[0]
+    try:
+        if "/" in parte_fecha:
+            d, m, y = [int(p) for p in parte_fecha.split("/")[:3]]
+        else:
+            y, m, d = [int(p) for p in parte_fecha[:10].split("-")[:3]]
+        return date(y, m, d).strftime("%Y-%m-%d")
+    except Exception as exc:
+        raise ErrorGastosTurso(f"Fecha inválida: {fecha_objetivo!r}.") from exc
+
+
+def _normalizar_origen_fondos(origen_raw: Any, metodo: str) -> str:
+    """Normaliza origen_fondos según el método de pago manteniendo retrocompatibilidad."""
+    if metodo == "TRANSFERENCIA":
+        return "Banco / Transferencia"
+    raw = str(origen_raw or "").strip()
+    if not raw:
+        return "Caja general"
+    low = raw.lower()
+    if low == "caja general":
+        return "Caja general"
+    if low == "caja diaria":
+        return "Caja diaria"
+    return raw
+
+
+def _rango_utc_dia_local(fecha_objetivo: str) -> Tuple[str, str]:
+    """Calcula el intervalo UTC semiabierto [inicio_utc, fin_utc) para una fecha local en Argentina."""
+    fecha_iso = _normalizar_fecha_iso(fecha_objetivo)
+    y, m, d = [int(p) for p in fecha_iso.split("-")]
 
     inicio_local = datetime(y, m, d, 0, 0, 0, tzinfo=_ZONA_AR)
     fin_local = inicio_local + timedelta(days=1)
@@ -203,15 +238,16 @@ def _normalizar_registro_gasto(registro):
     if monto <= 0:
         raise ErrorGastosTurso("El importe del gasto debe ser mayor que cero.")
 
-    origen = str(
-        registro.get("ORIGEN_FONDOS") or registro.get("origen_fondos") or "Caja diaria"
-    ).strip() or "Caja diaria"
-
     metodo = str(
         registro.get("METODO_PAGO") or registro.get("metodo_pago") or "EFECTIVO"
     ).strip().upper()
     if metodo not in ("EFECTIVO", "TRANSFERENCIA"):
         raise ErrorGastosTurso("El método de pago debe ser EFECTIVO o TRANSFERENCIA.")
+
+    origen_raw = registro.get("ORIGEN_FONDOS")
+    if origen_raw is None:
+        origen_raw = registro.get("origen_fondos")
+    origen = _normalizar_origen_fondos(origen_raw, metodo)
 
     idempotency_key = registro.get("idempotency_key") or registro.get("IDEMPOTENCY_KEY")
     if idempotency_key is not None:
@@ -723,53 +759,181 @@ def calcular_resumen_gastos_turso(fecha_filtro: Optional[str] = None, conn=None)
     }
 
 
+def _columnas_cierres_diarios(conn) -> Set[str]:
+    """Obtiene el conjunto de columnas existentes en cierres_diarios (o vacío si no existe)."""
+    try:
+        rows = conn.execute("PRAGMA table_info(cierres_diarios)").fetchall()
+        return {str(r[1]) for r in rows}
+    except Exception:
+        return set()
+
+
+def _mapear_fila_cierre(row_dict: Dict[str, Any]) -> Dict[str, Any]:
+    """Mapea una fila de cierres_diarios a la estructura unificada v2 + compatibilidad legacy."""
+    es_v2 = int(row_dict.get("es_cierre_v2") or 0)
+
+    efvo_esp_legacy = _normalizar_monto_cierre(row_dict.get("efectivo_esperado", 0))
+    efvo_cont_legacy = _normalizar_monto_cierre(row_dict.get("efectivo_contado", 0))
+    dif_legacy = _normalizar_monto_cierre(row_dict.get("diferencia", 0))
+    v_efvo_legacy = _normalizar_monto_cierre(row_dict.get("total_ventas_efvo", 0))
+    v_transf_legacy = _normalizar_monto_cierre(row_dict.get("total_ventas_transf", 0))
+    g_efvo_legacy = _normalizar_monto_cierre(row_dict.get("total_gastos_efvo", 0))
+    g_transf_legacy = _normalizar_monto_cierre(row_dict.get("total_gastos_transf", 0))
+    banco_legacy = _normalizar_monto_cierre(row_dict.get("total_banco", 0))
+
+    if es_v2 == 1:
+        cambio_inicial = _normalizar_monto_cierre(row_dict.get("cambio_inicial", 0))
+        ventas_efvo_dr = _normalizar_monto_cierre(row_dict.get("ventas_efectivo_drugstore", 0))
+        ventas_transf_dr = _normalizar_monto_cierre(row_dict.get("ventas_transferencia_drugstore", 0))
+        gastos_cd = _normalizar_monto_cierre(row_dict.get("gastos_caja_diaria", 0))
+        gastos_cg = _normalizar_monto_cierre(row_dict.get("gastos_caja_general", 0))
+        gastos_tr = _normalizar_monto_cierre(row_dict.get("gastos_transferencia", 0))
+        compras_ef = _normalizar_monto_cierre(row_dict.get("compras_efectivo", 0))
+        compras_tr = _normalizar_monto_cierre(row_dict.get("compras_transferencia", 0))
+        efvo_esp_cajon = _normalizar_monto_cierre(row_dict.get("efectivo_esperado_cajon", efvo_esp_legacy))
+        efvo_cont_cajon = _normalizar_monto_cierre(row_dict.get("efectivo_contado_cajon", efvo_cont_legacy))
+        dif_cajon = _normalizar_monto_cierre(row_dict.get("diferencia_cajon", dif_legacy))
+        cambio_dejado = _normalizar_monto_cierre(row_dict.get("cambio_dejado_cajon", 0))
+        pase_cg = _normalizar_monto_cierre(row_dict.get("pase_caja_general", 0))
+        cg_ant = _normalizar_monto_cierre(row_dict.get("caja_general_anterior", 0))
+        cg_esp = _normalizar_monto_cierre(row_dict.get("caja_general_esperada", 0))
+        cg_real = _normalizar_monto_cierre(row_dict.get("caja_general_real", 0))
+        dif_cg = _normalizar_monto_cierre(row_dict.get("diferencia_caja_general", 0))
+        transf_reales = _normalizar_monto_cierre(row_dict.get("transferencias_reales", 0))
+        dif_transf = _normalizar_monto_cierre(row_dict.get("diferencia_transferencias", 0))
+        neto_digital = _normalizar_monto_cierre(row_dict.get("neto_digital_dia", banco_legacy))
+        dif_total = _normalizar_monto_cierre(dif_cajon + dif_cg + dif_transf)
+    else:
+        cambio_inicial = 0
+        ventas_efvo_dr = v_efvo_legacy
+        ventas_transf_dr = v_transf_legacy
+        gastos_cd = g_efvo_legacy
+        gastos_cg = 0
+        gastos_tr = g_transf_legacy
+        compras_ef = 0
+        compras_tr = 0
+        efvo_esp_cajon = efvo_esp_legacy
+        efvo_cont_cajon = efvo_cont_legacy
+        dif_cajon = dif_legacy
+        cambio_dejado = 0
+        pase_cg = 0
+        cg_ant = 0
+        cg_esp = 0
+        cg_real = 0
+        dif_cg = 0
+        transf_reales = 0
+        dif_transf = 0
+        neto_digital = banco_legacy
+        dif_total = dif_legacy
+
+    total_ventas_dr = _normalizar_monto_cierre(ventas_efvo_dr + ventas_transf_dr)
+    actor = str(row_dict.get("cerrado_por") or "sistema")
+
+    return {
+        "id": int(row_dict["id"]),
+        "fecha": str(row_dict["fecha"]),
+        # Campos v2 100% Drugstore
+        "cambio_inicial": cambio_inicial,
+        "ventas_efectivo_drugstore": ventas_efvo_dr,
+        "ventas_transferencia_drugstore": ventas_transf_dr,
+        "total_ventas_drugstore": total_ventas_dr,
+        "gastos_caja_diaria": gastos_cd,
+        "gastos_caja_general": gastos_cg,
+        "gastos_transferencia": gastos_tr,
+        "compras_efectivo": compras_ef,
+        "compras_transferencia": compras_tr,
+        "efectivo_esperado_cajon": efvo_esp_cajon,
+        "efectivo_contado_cajon": efvo_cont_cajon,
+        "diferencia_cajon": dif_cajon,
+        "cambio_dejado_cajon": cambio_dejado,
+        "pase_caja_general": pase_cg,
+        "caja_general_anterior": cg_ant,
+        "caja_general_esperada": cg_esp,
+        "caja_general_real": cg_real,
+        "diferencia_caja_general": dif_cg,
+        "transferencias_reales": transf_reales,
+        "diferencia_transferencias": dif_transf,
+        "neto_digital_dia": neto_digital,
+        "diferencia_total": dif_total,
+        "es_cierre_v2": es_v2,
+        "responsable": actor,
+        # Campos de compatibilidad legacy
+        "efectivo_esperado": int(round(efvo_esp_legacy)),
+        "efectivo_contado": int(round(efvo_cont_legacy)),
+        "diferencia": int(round(dif_legacy)),
+        "total_ventas_efvo": int(round(v_efvo_legacy)),
+        "total_ventas_transf": int(round(v_transf_legacy)),
+        "total_servicios_efvo": int(round(float(row_dict.get("total_servicios_efvo") or 0))),
+        "total_servicios_transf": int(round(float(row_dict.get("total_servicios_transf") or 0))),
+        "total_gastos_efvo": int(round(g_efvo_legacy)),
+        "total_gastos_transf": int(round(g_transf_legacy)),
+        "total_banco": int(round(banco_legacy)),
+        "observaciones": str(row_dict.get("observaciones") or ""),
+        "cerrado_por": actor,
+        "cerrado_en_utc": row_dict.get("cerrado_en_utc") or "",
+        "actualizado_en_utc": row_dict.get("actualizado_en_utc"),
+    }
+
+
 def calcular_arqueo_diario_turso(fecha_objetivo: str, conn=None) -> dict:
-    """Calcula el arqueo consolidado del día conforme a las reglas reales de mostrar_visor en app.py.
+    """Calcula el arqueo diario 100% exclusivo del Drugstore (Caja Diaria, Caja General y Transferencias).
 
-    Combina:
-    - Ventas de productos (Caja A): monto_efvo, monto_transf, total_ventas
-    - Servicios y cargas (Cajas B, C, D, E): capital Claro, prepay, sube mp, recargos y d_recargas
-    - Gastos del día: salidas efectivo y salidas transferencia
-    - Efectivo disponible y esperado en caja física
-    - Total neto en banco
+    Reglas:
+    - NO mezcla Prepay, Claro ni Adicionales/Comisiones (ni ganancia estimada 10%).
+    - Usa ventana horaria exacta de Jujuy (America/Argentina/Jujuy) con normalización UTC 'T' / ' '.
+    - Resta automáticamente recepciones pagadas de esa fecha_recepcion (Efectivo/Contado,
+      Transferencia y desglose de Mixto; excluye Cuenta Corriente / Microcrédito).
+    - Separa gastos en efectivo por origen: 'Caja general' vs 'Caja diaria' (legacy -> Caja diaria).
+    - Arrastra cambio_inicial (cambio_dejado_cajon) y caja_general_anterior (caja_general_real)
+      del último cierre v2 anterior.
     """
-    # 1. Gastos del día
-    resumen_gastos = calcular_resumen_gastos_turso(fecha_filtro=fecha_objetivo, conn=conn)
-    gastos_efvo = resumen_gastos["gastos_efvo"]
-    gastos_transf = resumen_gastos["gastos_transf"]
+    from db.receptions import clasificar_condicion_pago_resumen
 
-    # 2. Servicios del día (usando db.services)
-    from db.services import calcular_resumen_cargas_turso
-    res_cargas = calcular_resumen_cargas_turso(fecha_filtro=fecha_objetivo, conn=conn)
+    fecha_iso = _normalizar_fecha_iso(fecha_objetivo)
+    inicio_utc, fin_utc = _rango_utc_dia_local(fecha_iso)
 
-    sube_mp_capital = res_cargas["capital_sube_mp"]
-    d_recargas = res_cargas["total_transferencia"]
-    servicios_efvo = res_cargas["total_efectivo"]
-    servicios_transf = res_cargas["total_transferencia"]
-
-    # 3. Ventas del día desde la tabla tickets (excluyendo anuladas y aplicando rango local AR)
     ventas_efvo = 0
     ventas_transf = 0
     total_ventas = 0
+    cant_tickets = 0
 
-    inicio_utc, fin_utc = _rango_utc_dia_local(fecha_objetivo)
+    gastos_caja_diaria = 0
+    gastos_caja_general = 0
+    gastos_transf = 0
+
+    compras_efvo_cents = 0
+    compras_transf_cents = 0
+
+    tiene_cierre_anterior = False
+    fecha_cierre_anterior: Optional[str] = None
+    cambio_inicial: Union[int, float] = 0
+    caja_general_anterior: Union[int, float] = 0
+    cierre_existente: Optional[dict] = None
 
     with _conexion(conn) as conexion:
+        # 1. Ventas Drugstore (tickets activos del día local Jujuy)
         try:
-            filas_ventas = conexion.execute(
+            row_v = conexion.execute(
                 """
-                SELECT monto_efectivo, monto_transferencia, total_venta
+                SELECT
+                    COALESCE(COUNT(*), 0),
+                    COALESCE(SUM(monto_efectivo), 0),
+                    COALESCE(SUM(monto_transferencia), 0),
+                    COALESCE(SUM(total_venta), 0)
                 FROM tickets
                 WHERE anulado = 0
                   AND replace(substr(fecha_hora_utc, 1, 19), 'T', ' ') >= ?
                   AND replace(substr(fecha_hora_utc, 1, 19), 'T', ' ') < ?
                 """,
                 (inicio_utc, fin_utc),
-            ).fetchall()
-            for row in filas_ventas:
-                ventas_efvo += int(row[0] or 0)
-                ventas_transf += int(row[1] or 0)
-                total_ventas += int(row[2] or 0)
+            ).fetchone()
+            if row_v:
+                cant_tickets = int(row_v[0] or 0)
+                ventas_efvo = int(row_v[1] or 0)
+                ventas_transf = int(row_v[2] or 0)
+                total_ventas = int(row_v[3] or 0)
+                if total_ventas == 0 and (ventas_efvo + ventas_transf) > 0:
+                    total_ventas = ventas_efvo + ventas_transf
         except sqlite3.OperationalError as exc:
             msg = str(exc).lower()
             if "no such table" in msg and "tickets" in msg:
@@ -777,229 +941,541 @@ def calcular_arqueo_diario_turso(fecha_objetivo: str, conn=None) -> dict:
             else:
                 raise
 
-    # 4. Fórmulas de conciliación idénticas a app.py (mostrar_visor)
-    # d_ventas_drugstore = a_transf
-    # d_total_banco = d_ventas_drugstore + d_recargas - sube_mp_capital - gastos_transf
-    total_banco = ventas_transf + d_recargas - sube_mp_capital - gastos_transf
+        # 2. Gastos y Retiros activos del día local Jujuy (separados por Caja diaria vs Caja general vs Transf)
+        try:
+            row_g = conexion.execute(
+                """
+                SELECT
+                    COALESCE(SUM(CASE WHEN metodo_pago = 'EFECTIVO' AND LOWER(TRIM(COALESCE(origen_fondos, ''))) != 'caja general' THEN monto_salida ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN metodo_pago = 'EFECTIVO' AND LOWER(TRIM(COALESCE(origen_fondos, ''))) = 'caja general' THEN monto_salida ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN metodo_pago = 'TRANSFERENCIA' THEN monto_salida ELSE 0 END), 0)
+                FROM gastos_retiros
+                WHERE anulado = 0
+                  AND replace(substr(fecha_hora_utc, 1, 19), 'T', ' ') >= ?
+                  AND replace(substr(fecha_hora_utc, 1, 19), 'T', ' ') < ?
+                """,
+                (inicio_utc, fin_utc),
+            ).fetchone()
+            if row_g:
+                gastos_caja_diaria = int(row_g[0] or 0)
+                gastos_caja_general = int(row_g[1] or 0)
+                gastos_transf = int(row_g[2] or 0)
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if "no such table" in msg and "gastos_retiros" in msg:
+                pass
+            else:
+                raise
 
-    # Caja A: Efectivo disponible atribuible a ventas drugstore (sin mezclar transferencias)
-    efectivo_disponible_drugstore = ventas_efvo
+        # 3. Compras a Preventistas (compras_recepciones de fecha_recepcion)
+        try:
+            filas_rec = conexion.execute(
+                """
+                SELECT condicion_pago, total_final
+                FROM compras_recepciones
+                WHERE fecha_recepcion = ?
+                """,
+                (fecha_iso,),
+            ).fetchall()
+            for cond_raw, total_final in filas_rec:
+                cat, ef_unit, tr_unit = clasificar_condicion_pago_resumen(cond_raw)
+                total_cents = int(round(float(total_final or 0) * 100))
+                if cat == "efectivo":
+                    compras_efvo_cents += total_cents
+                elif cat == "transferencia":
+                    compras_transf_cents += total_cents
+                elif cat == "mixto":
+                    if ef_unit > 0:
+                        compras_efvo_cents += int(round(ef_unit * 100))
+                    if tr_unit > 0:
+                        compras_transf_cents += int(round(tr_unit * 100))
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if "no such table" in msg and "compras_recepciones" in msg:
+                pass
+            else:
+                raise
 
-    # Efectivo esperado físico en cajón:
-    # Exclusivamente movimientos físicos reales (sin restar d_recargas ni enmascarar con max(0, ...))
-    efectivo_esperado = ventas_efvo + servicios_efvo - gastos_efvo
+        # 4. Último cierre v2 previo y cierre existente de la fecha consultada
+        cols_cierres = _columnas_cierres_diarios(conexion)
+        if cols_cierres:
+            if "es_cierre_v2" in cols_cierres:
+                prev_row = conexion.execute(
+                    """
+                    SELECT fecha, cambio_dejado_cajon, caja_general_real
+                    FROM cierres_diarios
+                    WHERE fecha < ? AND es_cierre_v2 = 1
+                    ORDER BY fecha DESC, id DESC
+                    LIMIT 1
+                    """,
+                    (fecha_iso,),
+                ).fetchone()
+                if prev_row:
+                    tiene_cierre_anterior = True
+                    fecha_cierre_anterior = str(prev_row[0])
+                    cambio_inicial = _normalizar_monto_cierre(prev_row[1])
+                    caja_general_anterior = _normalizar_monto_cierre(prev_row[2])
+
+            cierre_existente = obtener_cierre_diario_turso(fecha_iso, conn=conexion)
+
+    if not tiene_cierre_anterior and cierre_existente and cierre_existente.get("es_cierre_v2") == 1:
+        cambio_inicial = _normalizar_monto_cierre(cierre_existente.get("cambio_inicial", 0))
+        caja_general_anterior = _normalizar_monto_cierre(cierre_existente.get("caja_general_anterior", 0))
+
+    compras_efectivo = _normalizar_monto_cierre(compras_efvo_cents / 100.0)
+    compras_transferencia = _normalizar_monto_cierre(compras_transf_cents / 100.0)
+    gastos_efvo_total = _normalizar_monto_cierre(gastos_caja_diaria + gastos_caja_general)
+    gastos_total = _normalizar_monto_cierre(gastos_efvo_total + gastos_transf)
+
+    efectivo_esperado_cajon = _normalizar_monto_cierre(
+        cambio_inicial + ventas_efvo - gastos_caja_diaria
+    )
+    pase_ref = (
+        cierre_existente["pase_caja_general"]
+        if (cierre_existente and cierre_existente.get("es_cierre_v2") == 1)
+        else 0
+    )
+    caja_general_esperada = _normalizar_monto_cierre(
+        caja_general_anterior + pase_ref - compras_efectivo - gastos_caja_general
+    )
+    neto_digital_dia = _normalizar_monto_cierre(
+        ventas_transf - compras_transferencia - gastos_transf
+    )
 
     return {
-        "fecha": fecha_objetivo,
-        # Ventas (Caja A)
+        "fecha": fecha_iso,
+        # Ventas 100% Drugstore
+        "cant_tickets": cant_tickets,
+        "ventas_efectivo_drugstore": ventas_efvo,
+        "ventas_transferencia_drugstore": ventas_transf,
+        "total_ventas_drugstore": total_ventas,
+        # Gastos y Retiros separados por origen
+        "gastos_caja_diaria": gastos_caja_diaria,
+        "gastos_caja_general": gastos_caja_general,
+        "gastos_transferencia": gastos_transf,
+        # Compras a Preventistas (Recepciones pagadas del día)
+        "compras_efectivo": compras_efectivo,
+        "compras_transferencia": compras_transferencia,
+        # Arrastre entre días
+        "cambio_inicial": cambio_inicial,
+        "caja_general_anterior": caja_general_anterior,
+        "tiene_cierre_anterior": tiene_cierre_anterior,
+        "fecha_cierre_anterior": fecha_cierre_anterior,
+        # Totales base calculados
+        "efectivo_esperado_cajon": efectivo_esperado_cajon,
+        "caja_general_esperada": caja_general_esperada,
+        "neto_digital_dia": neto_digital_dia,
+        "cierre_existente": cierre_existente,
+        # Aliases de compatibilidad
         "ventas_efvo": ventas_efvo,
+        "ventas_efectivo": ventas_efvo,
         "ventas_transf": ventas_transf,
         "total_ventas": total_ventas,
-        "ganancia_estimada_ventas": int(round(total_ventas * 0.10)),
-        # Servicios (Cajas B, C, D, E)
-        "servicios_efvo": servicios_efvo,
-        "servicios_transf": servicios_transf,
-        "total_servicios": res_cargas["total_cobrado"],
-        "capital_prepay": res_cargas["capital_prepay"],
-        "capital_claro": res_cargas["capital_claro"],
-        "capital_sube_mp": res_cargas["capital_sube_mp"],
-        "adicionales_ganancia": res_cargas["total_adicional"],
-        "d_recargas": d_recargas,
-        # Gastos
-        "gastos_efvo": gastos_efvo,
+        "gastos_efvo": gastos_efvo_total,
+        "gastos_efectivo": gastos_efvo_total,
         "gastos_transf": gastos_transf,
-        "gastos_total": gastos_efvo + gastos_transf,
-        # Totales conciliados
-        "efectivo_disponible_drugstore": efectivo_disponible_drugstore,
-        "efectivo_esperado": efectivo_esperado,
-        "total_banco": total_banco,
+        "gastos_total": gastos_total,
+        "efectivo_disponible_drugstore": ventas_efvo,
+        "efectivo_esperado": efectivo_esperado_cajon,
+        "total_banco": neto_digital_dia,
     }
 
 
-def registrar_cierre_diario_turso(cierre: dict, cerrado_por: str = "sistema", conn=None) -> dict:
-    """Registra o actualiza el cierre formal del día para auditoría."""
-    fecha = str(cierre.get("fecha", "")).strip()
-    if not fecha:
-        raise ErrorGastosTurso("La fecha del cierre es obligatoria.")
+def _parse_monto_no_negativo(valor: Any, campo: str) -> Union[int, float]:
+    if valor is None:
+        raise ErrorGastosTurso(f"{campo} es obligatorio.")
+    try:
+        num = float(valor)
+    except (TypeError, ValueError) as exc:
+        raise ErrorGastosTurso(f"{campo} debe ser un número válido.") from exc
+    if num != num or num in (float("inf"), float("-inf")):
+        raise ErrorGastosTurso(f"{campo} debe ser un número finito.")
+    if num < 0:
+        raise ErrorGastosTurso(f"{campo} no puede ser negativo.")
+    return _normalizar_monto_cierre(num)
 
-    esperado = int(cierre.get("efectivo_esperado", 0))
-    contado = int(cierre.get("efectivo_contado", 0))
-    diferencia = contado - esperado
-    actor_cierre = cerrado_por if cerrado_por != "sistema" else cierre.get("cerrado_por", "sistema")
+
+def registrar_cierre_diario_turso(cierre: dict, cerrado_por: str = "sistema", conn=None) -> dict:
+    """Registra o actualiza el cierre formal 100% Drugstore recalculando métricas del lado del servidor."""
+    fecha_raw = str(cierre.get("fecha", "")).strip()
+    if not fecha_raw:
+        raise ErrorGastosTurso("La fecha del cierre es obligatoria.")
+    fecha_iso = _normalizar_fecha_iso(fecha_raw)
+
+    contado_raw = cierre.get("efectivo_contado_cajon")
+    if contado_raw is None:
+        contado_raw = cierre.get("efectivo_contado")
+    if contado_raw is None:
+        contado_raw = cierre.get("efectivo_real")
+    if contado_raw is None:
+        raise ErrorGastosTurso("efectivo_contado_cajon es obligatorio.")
+    efectivo_contado_cajon = _parse_monto_no_negativo(contado_raw, "efectivo_contado_cajon")
+
+    cambio_dejado_raw = cierre.get("cambio_dejado_cajon")
+    cambio_dejado_cajon = (
+        _parse_monto_no_negativo(cambio_dejado_raw, "cambio_dejado_cajon")
+        if cambio_dejado_raw is not None
+        else 0
+    )
+
+    responsable_raw = cierre.get("responsable")
+    if responsable_raw is not None and str(responsable_raw).strip():
+        actor_cierre = str(responsable_raw).strip()
+    elif cerrado_por and cerrado_por != "sistema":
+        actor_cierre = str(cerrado_por).strip()
+    else:
+        actor_cierre = str(cierre.get("cerrado_por") or "sistema").strip() or "sistema"
+
+    observaciones = str(cierre.get("observaciones") or "").strip()
 
     with _conexion(conn) as conexion:
         try:
             conexion.execute("BEGIN IMMEDIATE")
+
+            arqueo = calcular_arqueo_diario_turso(fecha_iso, conn=conexion)
+            tiene_cierre_anterior = bool(arqueo["tiene_cierre_anterior"])
+
+            if tiene_cierre_anterior:
+                cambio_inicial = _normalizar_monto_cierre(arqueo["cambio_inicial"])
+                caja_general_anterior = _normalizar_monto_cierre(arqueo["caja_general_anterior"])
+            else:
+                ci_manual = cierre.get("cambio_inicial_manual")
+                cg_manual = cierre.get("caja_general_anterior_manual")
+                cambio_inicial = (
+                    _parse_monto_no_negativo(ci_manual, "cambio_inicial_manual")
+                    if ci_manual is not None
+                    else _normalizar_monto_cierre(arqueo["cambio_inicial"])
+                )
+                caja_general_anterior = (
+                    _parse_monto_no_negativo(cg_manual, "caja_general_anterior_manual")
+                    if cg_manual is not None
+                    else _normalizar_monto_cierre(arqueo["caja_general_anterior"])
+                )
+
+            ventas_efvo = _normalizar_monto_cierre(arqueo["ventas_efectivo_drugstore"])
+            ventas_transf = _normalizar_monto_cierre(arqueo["ventas_transferencia_drugstore"])
+            gastos_cd = _normalizar_monto_cierre(arqueo["gastos_caja_diaria"])
+            gastos_cg = _normalizar_monto_cierre(arqueo["gastos_caja_general"])
+            gastos_tr = _normalizar_monto_cierre(arqueo["gastos_transferencia"])
+            compras_ef = _normalizar_monto_cierre(arqueo["compras_efectivo"])
+            compras_tr = _normalizar_monto_cierre(arqueo["compras_transferencia"])
+
+            efectivo_esperado_cajon = _normalizar_monto_cierre(
+                cambio_inicial + ventas_efvo - gastos_cd
+            )
+            # Retrocompatibilidad: si es una llamada legacy que pasó efectivo_esperado explícito sin v2 y no hay datos en tickets
+            es_llamada_v2 = (
+                cierre.get("efectivo_contado_cajon") is not None
+                or cierre.get("cambio_dejado_cajon") is not None
+                or cierre.get("caja_general_real") is not None
+                or cierre.get("transferencias_reales") is not None
+                or cierre.get("cambio_inicial_manual") is not None
+                or cierre.get("caja_general_anterior_manual") is not None
+            )
+            if (
+                not es_llamada_v2
+                and cierre.get("efectivo_esperado") is not None
+                and ventas_efvo == 0
+                and gastos_cd == 0
+                and cambio_inicial == 0
+            ):
+                efectivo_esperado_cajon = _normalizar_monto_cierre(cierre.get("efectivo_esperado"))
+
+            diferencia_cajon = _normalizar_monto_cierre(
+                efectivo_contado_cajon - efectivo_esperado_cajon
+            )
+            pase_caja_general = _normalizar_monto_cierre(
+                efectivo_contado_cajon - cambio_dejado_cajon
+            )
+            caja_general_esperada = _normalizar_monto_cierre(
+                caja_general_anterior + pase_caja_general - compras_ef - gastos_cg
+            )
+
+            cg_real_raw = cierre.get("caja_general_real")
+            caja_general_real = (
+                _parse_monto_no_negativo(cg_real_raw, "caja_general_real")
+                if cg_real_raw is not None
+                else caja_general_esperada
+            )
+            diferencia_caja_general = _normalizar_monto_cierre(
+                caja_general_real - caja_general_esperada
+            )
+
+            neto_digital_dia = _normalizar_monto_cierre(
+                ventas_transf - compras_tr - gastos_tr
+            )
+            tr_real_raw = cierre.get("transferencias_reales")
+            transferencias_reales = (
+                _parse_monto_no_negativo(tr_real_raw, "transferencias_reales")
+                if tr_real_raw is not None
+                else ventas_transf
+            )
+            diferencia_transferencias = _normalizar_monto_cierre(
+                transferencias_reales - ventas_transf
+            )
+
+            gastos_efvo_total = _normalizar_monto_cierre(gastos_cd + gastos_cg)
+            cols_cierres = _columnas_cierres_diarios(conexion)
+            tiene_v2_cols = "es_cierre_v2" in cols_cierres
+
             existente = conexion.execute(
                 "SELECT id FROM cierres_diarios WHERE fecha = ?",
-                (fecha,),
+                (fecha_iso,),
             ).fetchone()
 
             if existente:
-                conexion.execute(
-                    """
-                    UPDATE cierres_diarios
-                    SET efectivo_esperado = ?, efectivo_contado = ?, diferencia = ?,
-                        total_ventas_efvo = ?, total_ventas_transf = ?,
-                        total_servicios_efvo = ?, total_servicios_transf = ?,
-                        total_gastos_efvo = ?, total_gastos_transf = ?,
-                        total_banco = ?, observaciones = ?, cerrado_por = ?,
-                        actualizado_en_utc = datetime('now')
-                    WHERE id = ?
-                    """,
-                    (
-                        esperado,
-                        contado,
-                        diferencia,
-                        int(cierre.get("total_ventas_efvo", 0)),
-                        int(cierre.get("total_ventas_transf", 0)),
-                        int(cierre.get("total_servicios_efvo", 0)),
-                        int(cierre.get("total_servicios_transf", 0)),
-                        int(cierre.get("total_gastos_efvo", 0)),
-                        int(cierre.get("total_gastos_transf", 0)),
-                        int(cierre.get("total_banco", 0)),
-                        cierre.get("observaciones", ""),
-                        actor_cierre,
-                        existente[0],
-                    ),
-                )
-                cierre_id = existente[0]
-            else:
-                cursor = conexion.execute(
-                    """
-                    INSERT INTO cierres_diarios (
-                        fecha, efectivo_esperado, efectivo_contado, diferencia,
-                        total_ventas_efvo, total_ventas_transf,
-                        total_servicios_efvo, total_servicios_transf,
-                        total_gastos_efvo, total_gastos_transf,
-                        total_banco, observaciones, cerrado_por, cerrado_en_utc
+                cierre_id = int(existente[0])
+                if tiene_v2_cols:
+                    conexion.execute(
+                        """
+                        UPDATE cierres_diarios
+                        SET efectivo_esperado = ?, efectivo_contado = ?, diferencia = ?,
+                            total_ventas_efvo = ?, total_ventas_transf = ?,
+                            total_servicios_efvo = 0, total_servicios_transf = 0,
+                            total_gastos_efvo = ?, total_gastos_transf = ?,
+                            total_banco = ?, observaciones = ?, cerrado_por = ?,
+                            actualizado_en_utc = datetime('now'),
+                            cambio_inicial = ?, ventas_efectivo_drugstore = ?,
+                            ventas_transferencia_drugstore = ?, gastos_caja_diaria = ?,
+                            gastos_caja_general = ?, gastos_transferencia = ?,
+                            compras_efectivo = ?, compras_transferencia = ?,
+                            efectivo_esperado_cajon = ?, efectivo_contado_cajon = ?,
+                            diferencia_cajon = ?, cambio_dejado_cajon = ?,
+                            pase_caja_general = ?, caja_general_anterior = ?,
+                            caja_general_esperada = ?, caja_general_real = ?,
+                            diferencia_caja_general = ?, transferencias_reales = ?,
+                            diferencia_transferencias = ?, neto_digital_dia = ?,
+                            es_cierre_v2 = 1
+                        WHERE id = ?
+                        """,
+                        (
+                            int(round(efectivo_esperado_cajon)),
+                            int(round(efectivo_contado_cajon)),
+                            int(round(diferencia_cajon)),
+                            int(round(ventas_efvo)),
+                            int(round(ventas_transf)),
+                            int(round(gastos_efvo_total)),
+                            int(round(gastos_tr)),
+                            int(round(neto_digital_dia)),
+                            observaciones,
+                            actor_cierre,
+                            float(cambio_inicial),
+                            float(ventas_efvo),
+                            float(ventas_transf),
+                            float(gastos_cd),
+                            float(gastos_cg),
+                            float(gastos_tr),
+                            float(compras_ef),
+                            float(compras_tr),
+                            float(efectivo_esperado_cajon),
+                            float(efectivo_contado_cajon),
+                            float(diferencia_cajon),
+                            float(cambio_dejado_cajon),
+                            float(pase_caja_general),
+                            float(caja_general_anterior),
+                            float(caja_general_esperada),
+                            float(caja_general_real),
+                            float(diferencia_caja_general),
+                            float(transferencias_reales),
+                            float(diferencia_transferencias),
+                            float(neto_digital_dia),
+                            cierre_id,
+                        ),
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
-                    """,
-                    (
-                        fecha,
-                        esperado,
-                        contado,
-                        diferencia,
-                        int(cierre.get("total_ventas_efvo", 0)),
-                        int(cierre.get("total_ventas_transf", 0)),
-                        int(cierre.get("total_servicios_efvo", 0)),
-                        int(cierre.get("total_servicios_transf", 0)),
-                        int(cierre.get("total_gastos_efvo", 0)),
-                        int(cierre.get("total_gastos_transf", 0)),
-                        int(cierre.get("total_banco", 0)),
-                        cierre.get("observaciones", ""),
-                        actor_cierre,
-                    ),
-                )
+                else:
+                    conexion.execute(
+                        """
+                        UPDATE cierres_diarios
+                        SET efectivo_esperado = ?, efectivo_contado = ?, diferencia = ?,
+                            total_ventas_efvo = ?, total_ventas_transf = ?,
+                            total_servicios_efvo = 0, total_servicios_transf = 0,
+                            total_gastos_efvo = ?, total_gastos_transf = ?,
+                            total_banco = ?, observaciones = ?, cerrado_por = ?,
+                            actualizado_en_utc = datetime('now')
+                        WHERE id = ?
+                        """,
+                        (
+                            int(round(efectivo_esperado_cajon)),
+                            int(round(efectivo_contado_cajon)),
+                            int(round(diferencia_cajon)),
+                            int(round(ventas_efvo)),
+                            int(round(ventas_transf)),
+                            int(round(gastos_efvo_total)),
+                            int(round(gastos_tr)),
+                            int(round(neto_digital_dia)),
+                            observaciones,
+                            actor_cierre,
+                            cierre_id,
+                        ),
+                    )
+            else:
+                if tiene_v2_cols:
+                    cursor = conexion.execute(
+                        """
+                        INSERT INTO cierres_diarios (
+                            fecha, efectivo_esperado, efectivo_contado, diferencia,
+                            total_ventas_efvo, total_ventas_transf,
+                            total_servicios_efvo, total_servicios_transf,
+                            total_gastos_efvo, total_gastos_transf,
+                            total_banco, observaciones, cerrado_por, cerrado_en_utc,
+                            cambio_inicial, ventas_efectivo_drugstore,
+                            ventas_transferencia_drugstore, gastos_caja_diaria,
+                            gastos_caja_general, gastos_transferencia,
+                            compras_efectivo, compras_transferencia,
+                            efectivo_esperado_cajon, efectivo_contado_cajon,
+                            diferencia_cajon, cambio_dejado_cajon,
+                            pase_caja_general, caja_general_anterior,
+                            caja_general_esperada, caja_general_real,
+                            diferencia_caja_general, transferencias_reales,
+                            diferencia_transferencias, neto_digital_dia,
+                            es_cierre_v2
+                        )
+                        VALUES (
+                            ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, datetime('now'),
+                            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1
+                        )
+                        """,
+                        (
+                            fecha_iso,
+                            int(round(efectivo_esperado_cajon)),
+                            int(round(efectivo_contado_cajon)),
+                            int(round(diferencia_cajon)),
+                            int(round(ventas_efvo)),
+                            int(round(ventas_transf)),
+                            int(round(gastos_efvo_total)),
+                            int(round(gastos_tr)),
+                            int(round(neto_digital_dia)),
+                            observaciones,
+                            actor_cierre,
+                            float(cambio_inicial),
+                            float(ventas_efvo),
+                            float(ventas_transf),
+                            float(gastos_cd),
+                            float(gastos_cg),
+                            float(gastos_tr),
+                            float(compras_ef),
+                            float(compras_tr),
+                            float(efectivo_esperado_cajon),
+                            float(efectivo_contado_cajon),
+                            float(diferencia_cajon),
+                            float(cambio_dejado_cajon),
+                            float(pase_caja_general),
+                            float(caja_general_anterior),
+                            float(caja_general_esperada),
+                            float(caja_general_real),
+                            float(diferencia_caja_general),
+                            float(transferencias_reales),
+                            float(diferencia_transferencias),
+                            float(neto_digital_dia),
+                        ),
+                    )
+                else:
+                    cursor = conexion.execute(
+                        """
+                        INSERT INTO cierres_diarios (
+                            fecha, efectivo_esperado, efectivo_contado, diferencia,
+                            total_ventas_efvo, total_ventas_transf,
+                            total_servicios_efvo, total_servicios_transf,
+                            total_gastos_efvo, total_gastos_transf,
+                            total_banco, observaciones, cerrado_por, cerrado_en_utc
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, datetime('now'))
+                        """,
+                        (
+                            fecha_iso,
+                            int(round(efectivo_esperado_cajon)),
+                            int(round(efectivo_contado_cajon)),
+                            int(round(diferencia_cajon)),
+                            int(round(ventas_efvo)),
+                            int(round(ventas_transf)),
+                            int(round(gastos_efvo_total)),
+                            int(round(gastos_tr)),
+                            int(round(neto_digital_dia)),
+                            observaciones,
+                            actor_cierre,
+                        ),
+                    )
                 rowid = getattr(cursor, "lastrowid", None)
                 if rowid is None:
                     rowid = conexion.execute("SELECT last_insert_rowid()").fetchone()[0]
                 cierre_id = int(rowid)
 
-            # Arqueo informativo de adicionales por turno (estrictamente de control, sin asientos ni traslados automáticos)
+            # Registro informativo de adicionales por turno (solo si existe la tabla de lab/etapa 3)
             try:
-                calc_cur = conexion.execute(
-                    """
-                    SELECT COALESCE(SUM(monto_adicional), 0)
-                    FROM cargas_servicios
-                    WHERE anulado = 0 AND pago_efectivo > 0;
-                    """
-                )
-                calc_row = calc_cur.fetchone()
-                total_adic_calc_pesos = calc_row[0] if calc_row else 0
+                has_adic_tbl = conexion.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='commercial_adicionales_arqueo_turno';"
+                ).fetchone()
+                if has_adic_tbl is not None:
+                    try:
+                        calc_row = conexion.execute(
+                            """
+                            SELECT COALESCE(SUM(monto_adicional), 0)
+                            FROM cargas_servicios
+                            WHERE anulado = 0 AND pago_efectivo > 0;
+                            """
+                        ).fetchone()
+                        total_adic_calc_pesos = calc_row[0] if calc_row else 0
+                    except Exception:
+                        total_adic_calc_pesos = 0
+
+                    declarado_pesos = cierre.get("adicionales_efectivo_declarado")
+                    total_adic_decl_cents = to_amount_cents(declarado_pesos) if declarado_pesos is not None else None
+                    total_adic_calc_cents = to_amount_cents(total_adic_calc_pesos)
+                    dif_cents = (total_adic_decl_cents - total_adic_calc_cents) if total_adic_decl_cents is not None else None
+
+                    registrar_arqueo_adicionales_turno_db(
+                        conn=conexion,
+                        cierre_turno_id=str(cierre_id),
+                        fecha_operativa=fecha_iso,
+                        turno=str(cierre.get("turno", "DIARIO")),
+                        responsable_caja=actor_cierre,
+                        total_adicionales_efectivo_calculado_cents=total_adic_calc_cents,
+                        total_adicionales_efectivo_declarado_cents=total_adic_decl_cents,
+                        diferencia_cents=dif_cents,
+                        observaciones=cierre.get("observaciones_adicionales", "Arqueo informativo de adicionales registrado al cierre de turno"),
+                    )
             except Exception:
-                total_adic_calc_pesos = 0
-
-            declarado_pesos = cierre.get("adicionales_efectivo_declarado")
-            total_adic_decl_cents = to_amount_cents(declarado_pesos) if declarado_pesos is not None else None
-            total_adic_calc_cents = to_amount_cents(total_adic_calc_pesos)
-            dif_cents = (total_adic_decl_cents - total_adic_calc_cents) if total_adic_decl_cents is not None else None
-
-            registrar_arqueo_adicionales_turno_db(
-                conn=conexion,
-                cierre_turno_id=str(cierre_id),
-                fecha_operativa=fecha,
-                turno=str(cierre.get("turno", "DIARIO")),
-                responsable_caja=actor_cierre,
-                total_adicionales_efectivo_calculado_cents=total_adic_calc_cents,
-                total_adicionales_efectivo_declarado_cents=total_adic_decl_cents,
-                diferencia_cents=dif_cents,
-                observaciones=cierre.get("observaciones_adicionales", "Arqueo informativo de adicionales registrado al cierre de turno"),
-            )
+                pass
 
             conexion.commit()
-            return obtener_cierre_diario_turso(fecha, conn=conexion)
+            return obtener_cierre_diario_turso(fecha_iso, conn=conexion)
         except Exception:
             conexion.rollback()
             raise
 
 
 def obtener_cierre_diario_turso(fecha: str, conn=None) -> Optional[dict]:
-    """Obtiene un cierre registrado por fecha."""
-    query = """
-        SELECT id, fecha, efectivo_esperado, efectivo_contado, diferencia,
-               total_ventas_efvo, total_ventas_transf,
-               total_servicios_efvo, total_servicios_transf,
-               total_gastos_efvo, total_gastos_transf,
-               total_banco, observaciones, cerrado_por, cerrado_en_utc
-        FROM cierres_diarios
-        WHERE fecha = ?
-    """
+    """Obtiene un cierre registrado por fecha (incluyendo columnas v2 si existen)."""
+    fecha_iso = _normalizar_fecha_iso(fecha)
     with _conexion(conn) as conexion:
-        fila = conexion.execute(query, (fecha.strip(),)).fetchone()
+        cursor = conexion.execute(
+            "SELECT * FROM cierres_diarios WHERE fecha = ? LIMIT 1",
+            (fecha_iso,),
+        )
+        fila = cursor.fetchone()
         if not fila:
             return None
-        return {
-            "id": int(fila[0]),
-            "fecha": fila[1],
-            "efectivo_esperado": int(fila[2]),
-            "efectivo_contado": int(fila[3]),
-            "diferencia": int(fila[4]),
-            "total_ventas_efvo": int(fila[5]),
-            "total_ventas_transf": int(fila[6]),
-            "total_servicios_efvo": int(fila[7]),
-            "total_servicios_transf": int(fila[8]),
-            "total_gastos_efvo": int(fila[9]),
-            "total_gastos_transf": int(fila[10]),
-            "total_banco": int(fila[11]),
-            "observaciones": fila[12] or "",
-            "cerrado_por": fila[13],
-            "cerrado_en_utc": fila[14],
-        }
+        col_names = [desc[0] for desc in cursor.description]
+        row_dict = dict(zip(col_names, fila))
+        return _mapear_fila_cierre(row_dict)
 
 
-def listar_cierres_turso(conn=None) -> List[dict]:
-    """Lista todos los cierres registrados en orden cronológico descendente."""
-    query = """
-        SELECT id, fecha, efectivo_esperado, efectivo_contado, diferencia,
-               total_ventas_efvo, total_ventas_transf,
-               total_servicios_efvo, total_servicios_transf,
-               total_gastos_efvo, total_gastos_transf,
-               total_banco, observaciones, cerrado_por, cerrado_en_utc
-        FROM cierres_diarios
-        ORDER BY fecha DESC, id DESC
-    """
+def listar_cierres_turso(conn=None, limit: int = 30, offset: int = 0) -> List[dict]:
+    """Lista los cierres diarios registrados en orden fecha DESC, id DESC con paginación."""
+    lim = max(1, min(int(limit or 30), 500))
+    off = max(0, int(offset or 0))
     with _conexion(conn) as conexion:
-        filas = conexion.execute(query).fetchall()
-
-    return [
-        {
-            "id": int(f[0]),
-            "fecha": f[1],
-            "efectivo_esperado": int(f[2]),
-            "efectivo_contado": int(f[3]),
-            "diferencia": int(f[4]),
-            "total_ventas_efvo": int(f[5]),
-            "total_ventas_transf": int(f[6]),
-            "total_servicios_efvo": int(f[7]),
-            "total_servicios_transf": int(f[8]),
-            "total_gastos_efvo": int(f[9]),
-            "total_gastos_transf": int(f[10]),
-            "total_banco": int(f[11]),
-            "observaciones": f[12] or "",
-            "cerrado_por": f[13],
-            "cerrado_en_utc": f[14],
-        }
-        for f in filas
-    ]
+        cursor = conexion.execute(
+            """
+            SELECT *
+            FROM cierres_diarios
+            ORDER BY fecha DESC, id DESC
+            LIMIT ? OFFSET ?
+            """,
+            (lim, off),
+        )
+        filas = cursor.fetchall()
+        if not filas:
+            return []
+        col_names = [desc[0] for desc in cursor.description]
+        return [_mapear_fila_cierre(dict(zip(col_names, f))) for f in filas]

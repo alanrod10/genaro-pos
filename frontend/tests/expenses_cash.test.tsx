@@ -226,16 +226,24 @@ describe("GenaroPOS — Módulo de Gastos, Arqueo y Cierre Diario (Frontend / In
     });
   });
 
-  // 7. Cálculo de arqueo según la fórmula de mostrar_visor()
-  it("7. Calcula el efectivo esperado siguiendo rigurosamente la fórmula de mostrar_visor()", async () => {
-    // Sembrar venta de drugstore en efectivo ($10.000)
+  // 7. Cálculo de arqueo 100% Drugstore (ignora servicios/comisiones, separa Caja diaria vs Caja general)
+  it("7. Calcula el efectivo esperado en cajón 100% Drugstore ignorando recargas de servicios", async () => {
+    const db = await openDB();
+    const tx = db.transaction(["ventas_demo", "ventas_queue", "servicios_demo", "gastos_demo", "cierres_demo"], "readwrite");
+    tx.objectStore("ventas_demo").clear();
+    tx.objectStore("ventas_queue").clear();
+    tx.objectStore("servicios_demo").clear();
+    tx.objectStore("gastos_demo").clear();
+    tx.objectStore("cierres_demo").clear();
+    await new Promise((resolve) => { tx.oncomplete = resolve; });
+
     await guardarVentaDemo({
       ticket_id: "T-TEST-ARQUEO-1",
-      creado_en: "2026-10-24 10:00:00",
+      creado_en: "2026-10-24T13:00:00Z",
       payload: {
         ticket: {
           ticket_id: "T-TEST-ARQUEO-1",
-          fecha: "2026-10-24 10:00:00",
+          fecha: "24/10/2026 10:00:00",
           total_venta: 10000,
           monto_efectivo: 10000,
           monto_transf: 0,
@@ -255,8 +263,9 @@ describe("GenaroPOS — Módulo de Gastos, Arqueo y Cierre Diario (Frontend / In
       intentos: 0,
     });
 
-    // Sembrar servicio en efectivo: Carga de $2.000 + $100 recargo = $2.100 total cobrado en efectivo
+    // Servicio en efectivo -> NO debe contaminar el Arqueo 100% Drugstore
     await guardarCargaDemo({
+      fecha: "24/10/2026 10:30:00",
       servicio: "Personal",
       monto_carga: 2000,
       monto_adicional: 100,
@@ -265,8 +274,8 @@ describe("GenaroPOS — Módulo de Gastos, Arqueo y Cierre Diario (Frontend / In
       pago_transf: 0,
     });
 
-    // Sembrar gasto en efectivo: $1.500
     await guardarGastoDemo({
+      fecha: "24/10/2026 11:00:00",
       tipo: "Limpieza",
       detalle: "Lavandina",
       monto_salida: 1500,
@@ -274,34 +283,36 @@ describe("GenaroPOS — Módulo de Gastos, Arqueo y Cierre Diario (Frontend / In
       origen_fondos: "Caja diaria",
     });
 
-    // Calcular Arqueo
-    const arqueo = await calcularArqueoDemo();
+    const arqueo = await calcularArqueoDemo("2026-10-24");
 
-    // Comprobar fórmula rigurosa:
-    // efectivo_esperado = ventas_efvo + servicios_efvo - gastos_efvo (sin restar transferencias bancarias)
-    expect(arqueo.ventas_efvo).toBeGreaterThanOrEqual(10000);
-    expect(arqueo.servicios_efvo).toBeGreaterThanOrEqual(2100);
-    expect(arqueo.gastos_efvo).toBeGreaterThanOrEqual(1500);
-    expect(arqueo.efectivo_esperado).toBe(
-      arqueo.ventas_efvo + arqueo.servicios_efvo - arqueo.gastos_efvo
-    );
+    expect(arqueo.ventas_efectivo_drugstore).toBe(10000);
+    expect(arqueo.gastos_caja_diaria).toBe(1500);
+    expect(arqueo.efectivo_esperado_cajon).toBe(8500); // 10000 - 1500 (sin los $2.100 de Personal)
   });
 
-  // 8. Conciliación de efectivo contado vs esperado: cálculo de sobrante, faltante o exacto ($0)
-  it("8. Muestra correctamente la diferencia de caja: cuadrada ($0), sobrante o faltante", async () => {
+  // 8. Conciliación de efectivo contado vs esperado en vivo: cuadrada ($0), sobrante y faltante
+  it("8. Muestra correctamente las 3 diferencias en vivo y Pase a Caja General en el Arqueo 100% Drugstore", async () => {
+    const db = await openDB();
+    const tx = db.transaction(["ventas_demo", "ventas_queue", "servicios_demo", "gastos_demo", "cierres_demo"], "readwrite");
+    tx.objectStore("ventas_demo").clear();
+    tx.objectStore("ventas_queue").clear();
+    tx.objectStore("servicios_demo").clear();
+    tx.objectStore("gastos_demo").clear();
+    tx.objectStore("cierres_demo").clear();
+    await new Promise((resolve) => { tx.oncomplete = resolve; });
+
     const hoyTxt = fechaArgentinaTexto();
-    // Sembrar venta para tener un monto positivo esperado en la fecha actual de arqueo
     await guardarVentaDemo({
       ticket_id: "T-TEST-ARQUEO-DIF",
-      creado_en: hoyTxt,
+      creado_en: new Date().toISOString(),
       payload: {
         ticket: {
           ticket_id: "T-TEST-ARQUEO-DIF",
           fecha: hoyTxt,
-          total_venta: 10000,
+          total_venta: 15000,
           monto_efectivo: 10000,
-          monto_transf: 0,
-          metodo_pago: "EFECTIVO",
+          monto_transf: 5000,
+          metodo_pago: "MIXTO",
         },
         items: [],
       },
@@ -312,60 +323,76 @@ describe("GenaroPOS — Módulo de Gastos, Arqueo y Cierre Diario (Frontend / In
     render(<App />);
     fireEvent.click(screen.getByTestId("nav-btn-gastos"));
 
-    // Cambiar a pestaña Arqueo
     await waitFor(() => {
       expect(screen.getByTestId("tab-btn-arqueo")).toBeInTheDocument();
     });
     fireEvent.click(screen.getByTestId("tab-btn-arqueo"));
 
     await waitFor(() => {
-      expect(screen.getByTestId("input-cash-counted")).toBeInTheDocument();
-    });
-
-    const valEsperadoEl = screen.getByTestId("val-efectivo-esperado");
-    expect(valEsperadoEl).toBeInTheDocument();
-
-    await waitFor(() => {
+      expect(screen.getByTestId("input-efectivo-contado-cajon")).toBeInTheDocument();
       expect(screen.getByTestId("btn-refresh-arqueo")).not.toBeDisabled();
     });
 
-    // Leer el valor esperado directamente tras el arqueo calculado
-    const valText = screen.getByTestId("val-efectivo-esperado").textContent || "";
-    const parseado = Number(valText.replace(/[^0-9-]/g, "")) || 0;
-    const esperado = parseado;
+    // Verificar ausencia total de Prepay, Claro, Adicionales y Ganancia Estimada (10%)
+    const layoutText = screen.getByTestId("arqueo-layout").textContent || "";
+    expect(layoutText).not.toMatch(/PREPAY/i);
+    expect(layoutText).not.toMatch(/CLARO/i);
+    expect(layoutText).not.toMatch(/Adicionales/i);
+    expect(layoutText).not.toMatch(/Ganancia Estimada/i);
 
-    const inputContado = screen.getByTestId("input-cash-counted");
+    const valText = screen.getByTestId("val-efectivo-esperado-cajon").textContent || "";
+    const esperado = Number(valText.replace(/[^0-9-]/g, "")) || 0;
 
-    // Caso A: Cuadrada ($0)
+    const inputContado = screen.getByTestId("input-efectivo-contado-cajon");
+    const inputCambio = screen.getByTestId("input-cambio-dejado-cajon");
+    const inputCajaGral = screen.getByTestId("input-caja-general-real");
+    const inputTransf = screen.getByTestId("input-transferencias-reales");
+
+    // Caso A: Cuadrada ($0) + cambio $2.000 -> Pase a Caja General = esperado - 2000
     fireEvent.change(inputContado, { target: { value: String(esperado) } });
+    fireEvent.change(inputCambio, { target: { value: "2000" } });
     await waitFor(() => {
-      expect(screen.getByTestId("box-difference")).toHaveTextContent("Caja Cuadrada ($0)");
+      expect(screen.getByTestId("badge-dif-cajon")).toHaveTextContent("Dif. Cajón: $0 (OK)");
+      expect(screen.getByTestId("badge-pase-caja-general")).toHaveTextContent(
+        `Pase a Caja General: $${(esperado - 2000).toLocaleString("es-AR")}`
+      );
     });
 
-    // Caso B: Sobrante (+1000)
+    // Caja General Real y Transferencias Reales en vivo
+    fireEvent.change(inputCajaGral, { target: { value: String(esperado - 2000) } });
+    fireEvent.change(inputTransf, { target: { value: "5000" } });
+    await waitFor(() => {
+      expect(screen.getByTestId("badge-dif-caja-general")).toHaveTextContent(
+        "Dif. Caja Gral: $0 (OK)"
+      );
+      expect(screen.getByTestId("badge-dif-transferencias")).toHaveTextContent(
+        "Dif. Digital: $0 (OK)"
+      );
+    });
+
+    // Caso B: Sobrante (+1000) en Cajón
     fireEvent.change(inputContado, { target: { value: String(esperado + 1000) } });
     await waitFor(() => {
-      expect(screen.getByTestId("box-difference")).toHaveTextContent("Sobrante");
-      expect(screen.getByTestId("box-difference")).toHaveTextContent("+$1.000");
+      expect(screen.getByTestId("badge-dif-cajon")).toHaveTextContent("Sobrante");
+      expect(screen.getByTestId("badge-dif-cajon")).toHaveTextContent("+$1.000");
     });
 
-    // Caso C: Faltante (-1000)
-    fireEvent.change(inputContado, { target: { value: String(Math.max(0, esperado - 1000)) } });
+    // Caso C: Faltante (-500) en Cajón
+    fireEvent.change(inputContado, { target: { value: String(Math.max(0, esperado - 500)) } });
     await waitFor(() => {
-      expect(screen.getByTestId("box-difference")).toHaveTextContent("Faltante");
+      expect(screen.getByTestId("badge-dif-cajon")).toHaveTextContent("Faltante");
     });
   });
 
-  // 9. Segregación de medios de pago (Efectivo vs Transferencia) en banco
-  it("9. Segrega correctamente las ventas y gastos por transferencia afectando Caja D (Banco)", async () => {
-    // Venta con transferencia
+  // 9. Segregación de medios de pago (Efectivo vs Transferencia) en Neto Digital Drugstore
+  it("9. Segrega correctamente las ventas y gastos por transferencia afectando Neto Digital del Día", async () => {
     await guardarVentaDemo({
       ticket_id: "T-TEST-TRANSF-1",
-      creado_en: "2026-10-24 11:00:00",
+      creado_en: "2026-10-24T14:00:00Z",
       payload: {
         ticket: {
           ticket_id: "T-TEST-TRANSF-1",
-          fecha: "2026-10-24 11:00:00",
+          fecha: "24/10/2026 11:00:00",
           total_venta: 8000,
           monto_efectivo: 0,
           monto_transf: 8000,
@@ -377,26 +404,39 @@ describe("GenaroPOS — Módulo de Gastos, Arqueo y Cierre Diario (Frontend / In
       intentos: 0,
     });
 
-    // Gasto pagado con transferencia
     await guardarGastoDemo({
+      fecha: "24/10/2026 12:00:00",
       tipo: "Proveedores",
       detalle: "Pago proveedor lácteos por MP",
       monto_salida: 3000,
       metodo_pago: "TRANSFERENCIA",
-      origen_fondos: "Banco / MP",
+      origen_fondos: "Banco / Transferencia",
     });
 
-    const arqueo = await calcularArqueoDemo();
+    const arqueo = await calcularArqueoDemo("2026-10-24");
 
-    // total_banco = ventas_transf + d_recargas - sube_mp_capital - gastos_transf
-    expect(arqueo.ventas_transf).toBeGreaterThanOrEqual(8000);
-    expect(arqueo.gastos_transf).toBeGreaterThanOrEqual(3000);
+    expect(arqueo.ventas_transferencia_drugstore).toBeGreaterThanOrEqual(8000);
+    expect(arqueo.gastos_transferencia).toBeGreaterThanOrEqual(3000);
+    expect(arqueo.neto_digital_dia).toBe(
+      arqueo.ventas_transferencia_drugstore -
+        arqueo.compras_transferencia -
+        arqueo.gastos_transferencia
+    );
   });
 
-  // 10. Preservación de cajas de servicios (B, C, D, E) en el arqueo diario
-  it("10. Preserva la segregación contable de servicios (Prepay, Claro, SUBE MP) en el arqueo", async () => {
-    // Carga de Claro ($1500 + $100 comision)
+  // 10. Aislamiento total de servicios: cargas de Claro y SUBE MP NO contaminan el arqueo Drugstore
+  it("10. Ignora completamente cargas de servicios (Claro, SUBE MP, Prepay) en el Arqueo 100% Drugstore", async () => {
+    const db = await openDB();
+    const tx = db.transaction(["ventas_demo", "ventas_queue", "servicios_demo", "gastos_demo", "cierres_demo"], "readwrite");
+    tx.objectStore("ventas_demo").clear();
+    tx.objectStore("ventas_queue").clear();
+    tx.objectStore("servicios_demo").clear();
+    tx.objectStore("gastos_demo").clear();
+    tx.objectStore("cierres_demo").clear();
+    await new Promise((resolve) => { tx.oncomplete = resolve; });
+
     await guardarCargaDemo({
+      fecha: "24/10/2026 10:00:00",
       servicio: "Claro",
       monto_carga: 1500,
       monto_adicional: 100,
@@ -405,8 +445,8 @@ describe("GenaroPOS — Módulo de Gastos, Arqueo y Cierre Diario (Frontend / In
       pago_transf: 0,
     });
 
-    // Carga de SUBE MP ($2000 + $100 comision con transferencia)
     await guardarCargaDemo({
+      fecha: "24/10/2026 11:00:00",
       servicio: "SUBE (MP)",
       monto_carga: 2000,
       monto_adicional: 100,
@@ -415,10 +455,9 @@ describe("GenaroPOS — Módulo de Gastos, Arqueo y Cierre Diario (Frontend / In
       pago_transf: 2100,
     });
 
-    const arqueo = await calcularArqueoDemo();
-    expect(arqueo.capital_claro).toBeGreaterThanOrEqual(1500);
-    expect(arqueo.capital_sube_mp).toBeGreaterThanOrEqual(2000);
-    expect(arqueo.adicionales_ganancia).toBeGreaterThanOrEqual(200);
+    const arqueo = await calcularArqueoDemo("2026-10-24");
+    expect(arqueo.efectivo_esperado_cajon).toBe(0);
+    expect(arqueo.neto_digital_dia).toBe(0);
   });
 
   // 11. Registro de cierre diario y listado de cierres
@@ -664,10 +703,10 @@ describe("GenaroPOS — Módulo de Gastos, Arqueo y Cierre Diario (Frontend / In
     expect(a.ventas_efvo).toBe(1000);
     expect(a.ventas_transf).toBe(2000);
     expect(a.efectivo_disponible_drugstore).toBe(1000);
-    expect(a.total_banco).toBe(12500); // 2000 + 10500
-    expect(a.efectivo_esperado).toBe(124601); // 1000 + 123601 - 0
+    expect(a.neto_digital_dia).toBe(2000); // 100% Drugstore: ignora recargas
+    expect(a.efectivo_esperado_cajon).toBe(1000); // 100% Drugstore: ignora Prepay/Claro
 
-    // Agregar gasto efvo $4.600
+    // Agregar gasto efvo $4.600 desde Caja diaria
     await guardarGastoDemo({
       fecha: hoyTxt,
       detalle: "Bolsas",
@@ -677,11 +716,11 @@ describe("GenaroPOS — Módulo de Gastos, Arqueo y Cierre Diario (Frontend / In
       origen_fondos: "Caja diaria",
     });
     const aEfvo = await calcularArqueoDemo();
-    expect(aEfvo.gastos_efvo).toBe(4600);
+    expect(aEfvo.gastos_caja_diaria).toBe(4600);
     expect(aEfvo.ventas_efvo).toBe(1000);
     expect(aEfvo.efectivo_disponible_drugstore).toBe(1000);
-    expect(aEfvo.efectivo_esperado).toBe(120001);
-    expect(aEfvo.total_banco).toBe(12500);
+    expect(aEfvo.efectivo_esperado_cajon).toBe(-3600);
+    expect(aEfvo.neto_digital_dia).toBe(2000);
 
     // Agregar gasto transf $2.500
     await guardarGastoDemo({
@@ -690,12 +729,12 @@ describe("GenaroPOS — Módulo de Gastos, Arqueo y Cierre Diario (Frontend / In
       tipo: "Servicios",
       monto_salida: 2500,
       metodo_pago: "TRANSFERENCIA",
-      origen_fondos: "Banco / MP",
+      origen_fondos: "Banco / Transferencia",
     });
     const aTransf = await calcularArqueoDemo();
-    expect(aTransf.gastos_transf).toBe(2500);
-    expect(aTransf.total_banco).toBe(10000);
-    expect(aTransf.efectivo_esperado).toBe(120001);
+    expect(aTransf.gastos_transferencia).toBe(2500);
+    expect(aTransf.neto_digital_dia).toBe(-500);
+    expect(aTransf.efectivo_esperado_cajon).toBe(-3600);
   });
 
   // 18. Regresión P2-04: calcularArqueoDemo filtra ventas por fechaFiltro y excluye ventas de otros días
@@ -947,9 +986,132 @@ describe("GenaroPOS — Módulo de Gastos, Arqueo y Cierre Diario (Frontend / In
 
     const arqueo = await calcularArqueoDemo("2026-10-25");
     expect(arqueo.ventas_efvo).toBe(4600);
-    expect(arqueo.efectivo_disponible_drugstore).toBe(4600); // NUNCA $3.100
-    expect(arqueo.servicios_efvo).toBe(4300);
-    expect(arqueo.gastos_efvo).toBe(1500);
-    expect(arqueo.efectivo_esperado).toBe(7400); // 4600 + 4300 - 1500
+    expect(arqueo.efectivo_disponible_drugstore).toBe(4600);
+    expect(arqueo.gastos_caja_diaria).toBe(1500);
+    expect(arqueo.efectivo_esperado_cajon).toBe(3100); // 4600 - 1500 (100% Drugstore, ignora servicios)
+  });
+
+  // 21. Selector Caja general (default) / Caja diaria en Gastos y Retiros + cambio a Banco / Transferencia
+  it("21. Muestra selector Caja general (por defecto) / Caja diaria en Efectivo y fija Banco / Transferencia al cambiar método", async () => {
+    render(<App />);
+    fireEvent.click(screen.getByTestId("nav-btn-gastos"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("select-expense-origin")).toBeInTheDocument();
+    });
+
+    const selectOrigin = screen.getByTestId("select-expense-origin") as HTMLSelectElement;
+    expect(selectOrigin.value).toBe("Caja general");
+
+    // Cambiar a Caja diaria y registrar gasto
+    fireEvent.change(selectOrigin, { target: { value: "Caja diaria" } });
+    expect(selectOrigin.value).toBe("Caja diaria");
+
+    // Cambiar a Transferencia -> muestra campo fijo Banco / Transferencia
+    fireEvent.click(screen.getByTestId("radio-expense-payment-transferencia"));
+    await waitFor(() => {
+      expect(screen.getByTestId("input-expense-origin-fixed")).toHaveValue("Banco / Transferencia");
+    });
+
+    // Volver a Efectivo -> regresa al selector con Caja general por defecto
+    fireEvent.click(screen.getByTestId("radio-expense-payment-efectivo"));
+    await waitFor(() => {
+      expect(screen.getByTestId("select-expense-origin")).toHaveValue("Caja general");
+    });
+  });
+
+  // 22. Guardado completo de cierre v2, tabla de Historial de Cierres y modal en portal Ver detalle
+  it("22. Guarda un cierre diario 100% Drugstore, renderiza la tabla de Historial y abre el modal Ver detalle en portal", async () => {
+    const db = await openDB();
+    const tx = db.transaction(["ventas_demo", "ventas_queue", "servicios_demo", "gastos_demo", "cierres_demo"], "readwrite");
+    tx.objectStore("ventas_demo").clear();
+    tx.objectStore("ventas_queue").clear();
+    tx.objectStore("servicios_demo").clear();
+    tx.objectStore("gastos_demo").clear();
+    tx.objectStore("cierres_demo").clear();
+    await new Promise((resolve) => { tx.oncomplete = resolve; });
+
+    const hoyTxt = fechaArgentinaTexto();
+    await guardarVentaDemo({
+      ticket_id: "T-HIST-UI-1",
+      creado_en: new Date().toISOString(),
+      payload: {
+        ticket: {
+          ticket_id: "T-HIST-UI-1",
+          fecha: hoyTxt,
+          total_venta: 22000,
+          monto_efectivo: 14000,
+          monto_transf: 8000,
+          metodo_pago: "MIXTO",
+        },
+        items: [],
+      },
+      estado: "pendiente",
+      intentos: 0,
+    });
+
+    render(<App />);
+    fireEvent.click(screen.getByTestId("nav-btn-gastos"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("tab-btn-arqueo")).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByTestId("tab-btn-arqueo"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("card-caja-diaria")).toBeInTheDocument();
+      expect(screen.getByTestId("card-caja-general")).toBeInTheDocument();
+      expect(screen.getByTestId("card-transferencias-drugstore")).toBeInTheDocument();
+      expect(screen.getByTestId("btn-refresh-arqueo")).not.toBeDisabled();
+    });
+
+    // Completar saldos iniciales (1° cierre) y declaración real
+    fireEvent.change(screen.getByTestId("input-cambio-inicial-manual"), {
+      target: { value: "5000" },
+    });
+    fireEvent.change(screen.getByTestId("input-caja-general-anterior-manual"), {
+      target: { value: "50000" },
+    });
+    // Esperado cajón = 5000 + 14000 = 19000; Contado = 19000; Cambio dejado = 6000 -> Pase = 13000
+    // Esperado Caja Gral = 50000 + 13000 = 63000; Real = 63000; Transf reales = 8000
+    fireEvent.change(screen.getByTestId("input-efectivo-contado-cajon"), {
+      target: { value: "19000" },
+    });
+    fireEvent.change(screen.getByTestId("input-cambio-dejado-cajon"), {
+      target: { value: "6000" },
+    });
+    fireEvent.change(screen.getByTestId("input-caja-general-real"), {
+      target: { value: "63000" },
+    });
+    fireEvent.change(screen.getByTestId("input-transferencias-reales"), {
+      target: { value: "8000" },
+    });
+    fireEvent.change(screen.getByTestId("input-close-notes"), {
+      target: { value: "Cierre completo UI OK" },
+    });
+
+    fireEvent.click(screen.getByTestId("btn-confirm-day-close"));
+
+    // Verificar badge de día cerrado y fila en la tabla de historial
+    await waitFor(() => {
+      expect(screen.getByTestId("badge-closed-notice")).toHaveTextContent("✓ Día cerrado");
+      expect(screen.getByTestId("table-cierres")).toBeInTheDocument();
+    });
+
+    const fechaInput = (screen.getByTestId("input-arqueo-date") as HTMLInputElement).value;
+    const btnVerDetalle = screen.getByTestId(`btn-ver-detalle-cierre-${fechaInput}`);
+    fireEvent.click(btnVerDetalle);
+
+    await waitFor(() => {
+      const modal = screen.getByTestId("modal-detalle-cierre");
+      expect(modal).toBeInTheDocument();
+      expect(modal.parentElement).toBe(document.body);
+      expect(modal).toHaveTextContent("Cierre completo UI OK");
+    });
+
+    fireEvent.click(screen.getByTestId("btn-close-detalle-cierre"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("modal-detalle-cierre")).not.toBeInTheDocument();
+    });
   });
 });

@@ -21,6 +21,30 @@ logger = logging.getLogger("genaro_pos.migrations")
 
 RUTA_MIGRACIONES_DEFAULT = Path(__file__).resolve().parent / "migrations"
 
+COLUMNAS_MIG_020_CIERRES: Tuple[Tuple[str, str], ...] = (
+    ("cambio_inicial", "REAL NOT NULL DEFAULT 0"),
+    ("ventas_efectivo_drugstore", "REAL NOT NULL DEFAULT 0"),
+    ("ventas_transferencia_drugstore", "REAL NOT NULL DEFAULT 0"),
+    ("gastos_caja_diaria", "REAL NOT NULL DEFAULT 0"),
+    ("gastos_caja_general", "REAL NOT NULL DEFAULT 0"),
+    ("gastos_transferencia", "REAL NOT NULL DEFAULT 0"),
+    ("compras_efectivo", "REAL NOT NULL DEFAULT 0"),
+    ("compras_transferencia", "REAL NOT NULL DEFAULT 0"),
+    ("efectivo_esperado_cajon", "REAL NOT NULL DEFAULT 0"),
+    ("efectivo_contado_cajon", "REAL NOT NULL DEFAULT 0"),
+    ("diferencia_cajon", "REAL NOT NULL DEFAULT 0"),
+    ("cambio_dejado_cajon", "REAL NOT NULL DEFAULT 0"),
+    ("pase_caja_general", "REAL NOT NULL DEFAULT 0"),
+    ("caja_general_anterior", "REAL NOT NULL DEFAULT 0"),
+    ("caja_general_esperada", "REAL NOT NULL DEFAULT 0"),
+    ("caja_general_real", "REAL NOT NULL DEFAULT 0"),
+    ("diferencia_caja_general", "REAL NOT NULL DEFAULT 0"),
+    ("transferencias_reales", "REAL NOT NULL DEFAULT 0"),
+    ("diferencia_transferencias", "REAL NOT NULL DEFAULT 0"),
+    ("neto_digital_dia", "REAL NOT NULL DEFAULT 0"),
+    ("es_cierre_v2", "INTEGER NOT NULL DEFAULT 0"),
+)
+
 
 class ErrorMigraciones(Exception):
     """Excepción base para fallos del sistema de migraciones."""
@@ -328,6 +352,67 @@ def _verificar_consistencia_previa(conn: Any, version: int, path_archivo: Path, 
                 f"pero se detectaron estructuras preexistentes ({detalles_19}). "
                 "Se detiene la ejecución para prevenir alteraciones destructivas o fallos de columna duplicada."
             )
+
+    if version == 20 and 20 not in versiones_aplicadas:
+        problemas_20 = []
+        cur_c20 = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cierres_diarios';"
+        )
+        if cur_c20.fetchone() is not None:
+            cols_c20 = {
+                row[1] for row in conn.execute("PRAGMA table_info(cierres_diarios);").fetchall()
+            }
+            for col_20, _ in COLUMNAS_MIG_020_CIERRES:
+                if col_20 in cols_c20:
+                    problemas_20.append(f"columna '{col_20}' ya existe en 'cierres_diarios'")
+
+        if problemas_20:
+            detalles_20 = "; ".join(problemas_20)
+            raise ErrorInconsistenciaEsquema(
+                f"Inconsistencia crítica de esquema: la versión 20 no figura registrada en _schema_migrations, "
+                f"pero se detectaron estructuras preexistentes ({detalles_20}). "
+                "Se detiene la ejecución para prevenir alteraciones destructivas o fallos de columna duplicada."
+            )
+
+
+def aplicar_migracion_020_idempotente(conn: Any) -> Dict[str, Any]:
+    """Aplica la migración 020 en cierres_diarios agregando únicamente las columnas faltantes.
+
+    Es 100% idempotente incluso si alguna columna fue agregada previamente o si ya se aplicó.
+    """
+    _asegurar_tabla_schema_migrations(conn)
+    cur_tbl = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cierres_diarios';"
+    )
+    if cur_tbl.fetchone() is None:
+        raise ErrorMigraciones(
+            "No existe la tabla 'cierres_diarios'. Aplique primero la migración 006."
+        )
+
+    existentes = {
+        row[1] for row in conn.execute("PRAGMA table_info(cierres_diarios);").fetchall()
+    }
+    agregadas: List[str] = []
+    for col_nombre, col_def in COLUMNAS_MIG_020_CIERRES:
+        if col_nombre not in existentes:
+            conn.execute(f"ALTER TABLE cierres_diarios ADD COLUMN {col_nombre} {col_def};")
+            agregadas.append(col_nombre)
+
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_cierres_v2_fecha ON cierres_diarios(es_cierre_v2, fecha DESC);"
+    )
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO _schema_migrations (version, nombre, aplicado_en)
+        VALUES (20, '020_cierre_diario_drugstore', datetime('now'));
+        """
+    )
+    conn.commit()
+    return {
+        "version": 20,
+        "columnas_agregadas": agregadas,
+        "ya_estaba_completa": len(agregadas) == 0,
+    }
 
 
 def ejecutar_migraciones(

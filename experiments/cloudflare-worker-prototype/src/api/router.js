@@ -831,7 +831,7 @@ export async function handleRequest(request, env, dbClient, scramServer) {
 
     // 23. GET /api/expenses/arqueo
     if (method === "GET" && path === "/api/expenses/arqueo") {
-      const authErr = requireRole(["admin"], "consultar el arqueo de caja");
+      const authErr = requireRole(["admin", "socio", "administrador"], "consultar el arqueo de caja");
       if (authErr) return authErr;
       const fecha = url.searchParams.get("fecha");
       const arqueo = await calcularArqueoDiario(dbClient, fecha);
@@ -840,7 +840,7 @@ export async function handleRequest(request, env, dbClient, scramServer) {
 
     // 24. GET /api/expenses/dashboard
     if (method === "GET" && path === "/api/expenses/dashboard") {
-      const authErr = requireRole(["admin"], "consultar el dashboard financiero");
+      const authErr = requireRole(["admin", "socio", "administrador"], "consultar el dashboard financiero");
       if (authErr) return authErr;
       const desde = url.searchParams.get("desde");
       const hasta = url.searchParams.get("hasta");
@@ -850,16 +850,23 @@ export async function handleRequest(request, env, dbClient, scramServer) {
 
     // 25. GET /api/expenses/cierres
     if (method === "GET" && path === "/api/expenses/cierres") {
-      const authErr = requireRole(["admin"], "consultar el historial de cierres de caja");
+      const authErr = requireRole(["admin", "socio", "administrador"], "consultar el historial de cierres de caja");
       if (authErr) return authErr;
-      const cierres = await listarCierres(dbClient);
+      const rawLimit = url.searchParams.get("limit");
+      const rawOffset = url.searchParams.get("offset");
+      const limit = rawLimit !== null && rawLimit !== "" ? parseInt(rawLimit, 10) : 30;
+      const offset = rawOffset !== null && rawOffset !== "" ? parseInt(rawOffset, 10) : 0;
+      const cierres = await listarCierres(dbClient, {
+        limit: Number.isFinite(limit) && limit > 0 ? limit : 30,
+        offset: Number.isFinite(offset) && offset >= 0 ? offset : 0,
+      });
       return jsonResponse(cierres);
     }
 
     // 26. GET /api/expenses/cierres/:fecha
     const matchCierreFecha = path.match(/^\/api\/expenses\/cierres\/([^/]+)$/);
     if (method === "GET" && matchCierreFecha) {
-      const authErr = requireRole(["admin"], "consultar detalles de cierres de caja");
+      const authErr = requireRole(["admin", "socio", "administrador"], "consultar detalles de cierres de caja");
       if (authErr) return authErr;
       const fecha = decodeURIComponent(matchCierreFecha[1]);
       const cierre = await obtenerCierrePorFecha(dbClient, fecha);
@@ -867,14 +874,16 @@ export async function handleRequest(request, env, dbClient, scramServer) {
       return jsonResponse(cierre);
     }
 
-    // 27. POST /api/expenses/cierres
-    if (method === "POST" && path === "/api/expenses/cierres") {
-      const authErr = requireRole(["admin"], "ejecutar el cierre formal de caja");
+    // 27. POST /api/expenses/cierre y alias legado POST /api/expenses/cierres
+    if (method === "POST" && (path === "/api/expenses/cierre" || path === "/api/expenses/cierres")) {
+      const authErr = requireRole(["admin", "socio", "administrador"], "ejecutar el cierre formal de caja");
       if (authErr) return authErr;
       const body = await request.json();
+      const actor = body.responsable || body.cerrado_por || currentUser;
       const res = await registrarCierreDiario(dbClient, {
         ...body,
-        cerrado_por: body.cerrado_por || currentUser,
+        responsable: actor,
+        cerrado_por: actor,
       });
       return jsonResponse(res, 201);
     }

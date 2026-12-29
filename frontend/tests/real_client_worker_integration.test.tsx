@@ -354,32 +354,28 @@ describe("Integración Local Real Frontend (RealApiClient) ↔ Backend (Worker +
     expect(resumenGst.data?.gastos_efvo).toBe(500);
     expect(resumenGst.data?.gastos_transf).toBe(0);
 
-    // (9) Arqueo diario canónico (ArqueoDiario)
+    // (9) Arqueo diario 100% Drugstore (ignora servicios, descuenta gastos de Caja diaria)
     const arqueoHoy = await client.obtenerArqueoDiario();
     expect(arqueoHoy.status).toBe(200);
-    expect(arqueoHoy.data?.servicios_efvo).toBe(2100);
     expect(arqueoHoy.data?.gastos_efvo).toBe(500);
 
-    // (10) Cierre formal de caja diario (CierreDiario)
+    // (10) Cierre formal de caja diario 100% Drugstore (CierreDiario)
     const fechaArqueo = arqueoHoy.data!.fecha;
     const cierreRes = await client.registrarCierreDiario({
       fecha: fechaArqueo,
-      efectivo_esperado: arqueoHoy.data!.efectivo_esperado,
-      efectivo_contado: arqueoHoy.data!.efectivo_esperado,
-      diferencia: 0,
-      total_ventas_efvo: arqueoHoy.data!.ventas_efvo,
-      total_ventas_transf: arqueoHoy.data!.ventas_transf,
-      total_servicios_efvo: arqueoHoy.data!.servicios_efvo,
-      total_servicios_transf: arqueoHoy.data!.servicios_transf,
-      total_gastos_efvo: arqueoHoy.data!.gastos_efvo,
-      total_gastos_transf: arqueoHoy.data!.gastos_transf,
-      total_banco: arqueoHoy.data!.total_banco,
+      cambio_inicial_manual: 1000,
+      caja_general_anterior_manual: 5000,
+      efectivo_contado_cajon: 500, // 1000 cambio inicial + 0 ventas hoy - 500 gasto caja diaria
+      cambio_dejado_cajon: 500,
+      caja_general_real: 5000,
+      transferencias_reales: 0,
       observaciones: "Cierre E2E verificado",
+      responsable: "Alan",
       cerrado_por: "Alan",
     });
     expect(cierreRes.status).toBe(201);
-    expect(cierreRes.data?.efectivo_contado).toBe(arqueoHoy.data!.efectivo_esperado);
-    expect(cierreRes.data?.diferencia).toBe(0);
+    expect(cierreRes.data?.efectivo_contado_cajon).toBe(500);
+    expect(cierreRes.data?.diferencia_cajon).toBe(0);
 
     // (11) Dashboard financiero: cambiar costo en catálogo y verificar que Caja A conserva el costo histórico congelado
     await client.editarProducto(alfajor.id_producto, { costo: 1350 });
@@ -806,14 +802,13 @@ describe("Integración Local Real Frontend (RealApiClient) ↔ Backend (Worker +
     expect(detalleVentaYilda.data?.monto_transf).toBe(2000);
     expect((detalleVentaYilda.data as any)?.auditoria?.[0]?.usuario).toBe("alan");
 
-    // Yilda verifica el arqueo compartido: Efvo esperado = 1000 (venta) + 2100 (servicio) - 400 (gasto) = 2700
+    // Yilda verifica el arqueo compartido 100% Drugstore: Efvo esperado = 1000 (venta) - 400 (gasto caja diaria) = 600 (ignora servicio Claro $2.100)
     const arqueoYilda = await clientYilda.obtenerArqueoDiario();
     expect(arqueoYilda.status).toBe(200);
     expect(arqueoYilda.data?.ventas_efvo).toBe(1000);
     expect(arqueoYilda.data?.ventas_transf).toBe(2000);
-    expect(arqueoYilda.data?.servicios_efvo).toBe(2100);
     expect(arqueoYilda.data?.gastos_efvo).toBe(400);
-    expect(arqueoYilda.data?.efectivo_esperado).toBe(2700);
+    expect(arqueoYilda.data?.efectivo_esperado_cajon).toBe(600);
 
     // 4. Yilda registra una nueva venta en EFECTIVO ($1.600) y realiza el cierre diario a su nombre
     const ventaYildaRes = await clientYilda.registrarVenta({
@@ -840,21 +835,17 @@ describe("Integración Local Real Frontend (RealApiClient) ↔ Backend (Worker +
     expect(ventaYildaRes.status).toBe(201);
 
     const arqueoActualizado = await clientYilda.obtenerArqueoDiario();
-    expect(arqueoActualizado.data?.efectivo_esperado).toBe(4300); // 2700 + 1600
+    // 100% Drugstore: ventas efvo $2.600 (1000 Alan + 1600 Yilda) - gastos Caja diaria $400 = $2.200 (ignora recarga Claro $2.100)
+    expect(arqueoActualizado.data?.efectivo_esperado_cajon).toBe(2200);
 
     const cierreYildaRes = await clientYilda.registrarCierreDiario({
       fecha: arqueoActualizado.data!.fecha,
-      efectivo_esperado: 4300,
-      efectivo_contado: 4300,
-      diferencia: 0,
-      total_ventas_efvo: 2600,
-      total_ventas_transf: 2000,
-      total_servicios_efvo: 2100,
-      total_servicios_transf: 0,
-      total_gastos_efvo: 400,
-      total_gastos_transf: 0,
-      total_banco: 2000,
+      efectivo_contado_cajon: 2200,
+      cambio_dejado_cajon: 500,
+      caja_general_real: 1700,
+      transferencias_reales: 2000,
       observaciones: "Turno tarde cerrado por Yilda",
+      responsable: "Yilda",
       cerrado_por: "Yilda",
     });
     expect(cierreYildaRes.status).toBe(201);
@@ -867,7 +858,7 @@ describe("Integración Local Real Frontend (RealApiClient) ↔ Backend (Worker +
     const cierreVistoPorAlan = await clientAlan.obtenerCierreDiario(arqueoActualizado.data!.fecha);
     expect(cierreVistoPorAlan.status).toBe(200);
     expect(cierreVistoPorAlan.data?.cerrado_por).toBe("Yilda");
-    expect(cierreVistoPorAlan.data?.efectivo_contado).toBe(4300);
+    expect(cierreVistoPorAlan.data?.efectivo_contado_cajon).toBe(2200);
   });
 
   it("8. Validación de Pagos Mixtos y Edición de Servicios: PaymentModal bloquea montos negativos en MIXTO y ServicesAdmin limpia pago_transf al cambiar de TRANSFERENCIA a EFECTIVO", async () => {

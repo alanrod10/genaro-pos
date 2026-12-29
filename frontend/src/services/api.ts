@@ -30,6 +30,7 @@ import { CargaServicio, CargaServicioInput, ResumenServicios } from "../types/se
 import {
   ArqueoDiario,
   CierreDiario,
+  CierreDiarioInput,
   Gasto,
   GastoInput,
   ResumenGastos,
@@ -180,8 +181,8 @@ export interface IApiClient {
   editarGasto(id: number, cambios: GastoInput): Promise<ApiResponse<Gasto>>;
   anularGasto(id: number, motivo?: string): Promise<ApiResponse<{ status: string; id: number; mensaje: string }>>;
   obtenerCierreDiario(fecha: string): Promise<ApiResponse<CierreDiario>>;
-  registrarCierreDiario(cierre: CierreDiario): Promise<ApiResponse<CierreDiario>>;
-  listarCierres(): Promise<ApiResponse<CierreDiario[]>>;
+  registrarCierreDiario(cierre: CierreDiarioInput): Promise<ApiResponse<CierreDiario>>;
+  listarCierres(limit?: number, offset?: number): Promise<ApiResponse<CierreDiario[]>>;
   // Historial de Ventas e Ítems
   obtenerHistorialVentas(
     fecha?: string,
@@ -829,12 +830,29 @@ export class MockApiClient implements IApiClient {
     }
   }
 
+  private calcularComprasDemoParaFecha(fecha?: string): {
+    compras_efectivo: number;
+    compras_transferencia: number;
+  } {
+    const targetIso = fecha ? fecha.trim().slice(0, 10) : "";
+    const filtradas = targetIso
+      ? this.demoRecepciones.filter((r) => r.fecha_recepcion === targetIso)
+      : this.demoRecepciones;
+    const summaries = filtradas.map(({ items: _items, ...summary }) => summary);
+    const res = calcularResumenRecepciones(summaries);
+    return {
+      compras_efectivo: Math.round((res.efectivo_total + res.mixto_efectivo) * 100) / 100,
+      compras_transferencia:
+        Math.round((res.transferencia_total + res.mixto_transferencia) * 100) / 100,
+    };
+  }
+
   async obtenerArqueoDiario(fecha?: string): Promise<ApiResponse<ArqueoDiario>> {
-    await new Promise((r) => setTimeout(r, 50));
+    await new Promise((r) => setTimeout(r, 30));
     try {
       await inicializarGastosDemoSiVacio();
-      await inicializarServiciosDemoSiVacio();
-      const arqueo = await calcularArqueoDemo(fecha);
+      const comprasDia = this.calcularComprasDemoParaFecha(fecha);
+      const arqueo = await calcularArqueoDemo(fecha, comprasDia);
       return { status: 200, data: arqueo };
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Error al calcular arqueo demo";
@@ -896,10 +914,11 @@ export class MockApiClient implements IApiClient {
     }
   }
 
-  async registrarCierreDiario(cierre: CierreDiario): Promise<ApiResponse<CierreDiario>> {
-    await new Promise((r) => setTimeout(r, 60));
+  async registrarCierreDiario(cierre: CierreDiarioInput): Promise<ApiResponse<CierreDiario>> {
+    await new Promise((r) => setTimeout(r, 40));
     try {
-      const guardado = await guardarCierreDemo(cierre);
+      const comprasDia = this.calcularComprasDemoParaFecha(cierre.fecha);
+      const guardado = await guardarCierreDemo(cierre, comprasDia);
       return { status: 201, data: guardado };
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Error al guardar cierre demo";
@@ -907,11 +926,13 @@ export class MockApiClient implements IApiClient {
     }
   }
 
-  async listarCierres(): Promise<ApiResponse<CierreDiario[]>> {
-    await new Promise((r) => setTimeout(r, 40));
+  async listarCierres(limit: number = 30, offset: number = 0): Promise<ApiResponse<CierreDiario[]>> {
+    await new Promise((r) => setTimeout(r, 30));
     try {
       const cierres = await listarCierresDemo();
-      return { status: 200, data: cierres };
+      const off = Math.max(0, offset);
+      const lim = Math.max(1, limit);
+      return { status: 200, data: cierres.slice(off, off + lim) };
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Error al listar cierres demo";
       return { status: 400, error: msg };
@@ -3180,9 +3201,9 @@ export class RealApiClient implements IApiClient {
     }
   }
 
-  async registrarCierreDiario(cierre: CierreDiario): Promise<ApiResponse<CierreDiario>> {
+  async registrarCierreDiario(cierre: CierreDiarioInput): Promise<ApiResponse<CierreDiario>> {
     try {
-      const resp = await this.fetchWithAuth(`${this.baseUrl}/api/expenses/cierres`, {
+      const resp = await this.fetchWithAuth(`${this.baseUrl}/api/expenses/cierre`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -3205,9 +3226,12 @@ export class RealApiClient implements IApiClient {
     }
   }
 
-  async listarCierres(): Promise<ApiResponse<CierreDiario[]>> {
+  async listarCierres(limit: number = 30, offset: number = 0): Promise<ApiResponse<CierreDiario[]>> {
     try {
-      const resp = await this.fetchWithAuth(`${this.baseUrl}/api/expenses/cierres`, {
+      const params = new URLSearchParams();
+      params.set("limit", String(limit));
+      params.set("offset", String(offset));
+      const resp = await this.fetchWithAuth(`${this.baseUrl}/api/expenses/cierres?${params.toString()}`, {
         method: "GET",
         headers: { Accept: "application/json" },
       });
@@ -3218,7 +3242,8 @@ export class RealApiClient implements IApiClient {
           error: errData.detail || `Error HTTP ${resp.status} al listar cierres.`,
         };
       }
-      const data: CierreDiario[] = await resp.json();
+      const raw = await resp.json();
+      const data: CierreDiario[] = Array.isArray(raw) ? raw : Array.isArray(raw?.cierres) ? raw.cierres : [];
       return { status: 200, data };
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "Error de red";

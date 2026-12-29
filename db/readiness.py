@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, Set
 
 logger = logging.getLogger(__name__)
 
-MIGRACIONES_REQUERIDAS: List[int] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+MIGRACIONES_REQUERIDAS: List[int] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
 
 TABLAS_REQUERIDAS: List[str] = [
     "productos",
@@ -280,6 +280,44 @@ ESTRUCTURAS_POR_MIGRACION: Dict[int, Dict[str, Any]] = {
                     "unique": False,
                     "partial": False,
                 },
+            ],
+        },
+    },
+    20: {
+        "tablas": [],
+        "columnas": {
+            "cierres_diarios": [
+                "cambio_inicial",
+                "ventas_efectivo_drugstore",
+                "ventas_transferencia_drugstore",
+                "gastos_caja_diaria",
+                "gastos_caja_general",
+                "gastos_transferencia",
+                "compras_efectivo",
+                "compras_transferencia",
+                "efectivo_esperado_cajon",
+                "efectivo_contado_cajon",
+                "diferencia_cajon",
+                "cambio_dejado_cajon",
+                "pase_caja_general",
+                "caja_general_anterior",
+                "caja_general_esperada",
+                "caja_general_real",
+                "diferencia_caja_general",
+                "transferencias_reales",
+                "diferencia_transferencias",
+                "neto_digital_dia",
+                "es_cierre_v2",
+            ],
+        },
+        "indices": {
+            "cierres_diarios": [
+                {
+                    "nombre": "idx_cierres_v2_fecha",
+                    "columnas": ["es_cierre_v2", "fecha"],
+                    "unique": False,
+                    "partial": False,
+                }
             ],
         },
     },
@@ -763,6 +801,14 @@ def comprobar_preparacion_esquema(conn: Optional[Any] = None) -> Dict[str, Any]:
                     "Las columnas de control de stock existen en 'productos' pero la versión 19 no está registrada en _schema_migrations."
                 )
 
+        if "cierres_diarios" in tablas_existentes and 20 not in versiones_set:
+            cols_cd_20 = _obtener_cols("cierres_diarios")
+            req_cd_20 = ESTRUCTURAS_POR_MIGRACION[20]["columnas"]["cierres_diarios"]
+            if any(c in cols_cd_20 for c in req_cd_20):
+                inconsistencias.append(
+                    "Las columnas de cierre diario 100% Drugstore existen en 'cierres_diarios' pero la versión 20 no está registrada en _schema_migrations."
+                )
+
         # Clasificación del estado global
         if inconsistencias:
             status = "ESQUEMA_INCONSISTENTE"
@@ -788,7 +834,7 @@ def comprobar_preparacion_esquema(conn: Optional[Any] = None) -> Dict[str, Any]:
             listo = True
             mensaje = (
                 "El esquema de base de datos está 100% preparado y verificado "
-                "con las migraciones 001–019 (incluyendo 001–010 y 011–019)."
+                "con las migraciones 001–020 (incluyendo 001–010 y 011–020)."
             )
 
         return {

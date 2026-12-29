@@ -201,3 +201,230 @@ test("Gastos en Worker: obtenerResumenGastos incluye operaciones_anuladas y list
   assert.equal(summaryRes.data.gastos_efvo, 3500);
   assert.equal(summaryRes.data.gastos_transf, 0);
 });
+
+test("Cierre Diario 100% Drugstore en Worker: paridad total, recepciones, arrastre entre días, historial paginado y consumo O(1) en batch", async () => {
+  const dbClient = createClient({ url: ":memory:" });
+  await inicializarEsquemaCompleto(dbClient);
+  const { dispatch } = crearEntornoPrueba(dbClient);
+
+  // --- DÍA 1: 2026-12-20 ---
+  // 1) Ventas Drugstore: $50.000 efvo + $30.000 transf = $80.000 (2 tickets)
+  const v1 = await dispatch("POST", "/api/sales", {
+    ticket: {
+      id: "T-DRUG-D1-1",
+      fecha_hora_utc: "2026-12-20T15:00:00.000Z",
+      total_venta: 50000,
+      monto_efectivo: 50000,
+      monto_transferencia: 0,
+      metodo_pago: "EFECTIVO",
+    },
+    items: [{ producto_nombre: "Gaseosa 2L", cantidad: 10, precio_unitario: 5000, subtotal: 50000 }],
+  });
+  assert.equal(v1.status, 201);
+
+  const v2 = await dispatch("POST", "/api/sales", {
+    ticket: {
+      id: "T-DRUG-D1-2",
+      fecha_hora_utc: "2026-12-20T20:00:00.000Z",
+      total_venta: 30000,
+      monto_efectivo: 0,
+      monto_transferencia: 30000,
+      metodo_pago: "TRANSFERENCIA",
+    },
+    items: [{ producto_nombre: "Vino Malbec", cantidad: 3, precio_unitario: 10000, subtotal: 30000 }],
+  });
+  assert.equal(v2.status, 201);
+
+  // 2) Carga de servicio (Prepay/Claro) -> DEBE SER IGNORADA en Arqueo 100% Drugstore
+  const srv = await dispatch("POST", "/api/services", {
+    fecha_hora_utc: "2026-12-20T16:00:00.000Z",
+    plataforma_origen: "PREPAY",
+    servicio_destino: "SUBE",
+    monto_carga: 25000,
+    monto_adicional: 1300,
+    total_cobrado: 26300,
+    pago_efvo: 26300,
+    pago_transf: 0,
+  });
+  assert.equal(srv.status, 201);
+
+  // 3) Gastos y Retiros:
+  //    - Default EFECTIVO -> Caja general ($4.000)
+  //    - Explícito Caja diaria ($1.500)
+  //    - TRANSFERENCIA -> Banco / Transferencia ($2.500)
+  const gGen = await dispatch("POST", "/api/expenses", {
+    fecha_hora_utc: "2026-12-20T17:00:00.000Z",
+    detalle: "Uber mercadería",
+    monto_salida: 4000,
+    metodo_pago: "EFECTIVO",
+  });
+  assert.equal(gGen.status, 201);
+  assert.equal(gGen.data.origen_fondos, "Caja general");
+
+  const gDiaria = await dispatch("POST", "/api/expenses", {
+    fecha_hora_utc: "2026-12-20T18:00:00.000Z",
+    detalle: "Bolsas mostrador",
+    monto_salida: 1500,
+    metodo_pago: "EFECTIVO",
+    origen_fondos: "Caja diaria",
+  });
+  assert.equal(gDiaria.status, 201);
+  assert.equal(gDiaria.data.origen_fondos, "Caja diaria");
+
+  const gTransf = await dispatch("POST", "/api/expenses", {
+    fecha_hora_utc: "2026-12-20T19:00:00.000Z",
+    detalle: "Internet local",
+    monto_salida: 2500,
+    metodo_pago: "TRANSFERENCIA",
+  });
+  assert.equal(gTransf.status, 201);
+  assert.equal(gTransf.data.origen_fondos, "Banco / Transferencia");
+
+  // 4) Compras a Preventistas (compras_recepciones) del 2026-12-20:
+  //    - Efectivo $12.000
+  //    - Transferencia $8.000
+  //    - Mixto (Efectivo $5.000 + Transf. $3.500,50)
+  //    - Cuenta Corriente $40.000 -> EXCLUIDA
+  await dbClient.batch([
+    {
+      sql: `INSERT INTO compras_recepciones (fecha_recepcion, preventista, condicion_pago, subtotal_raw, impuestos_percepciones, total_final)
+            VALUES ('2026-12-20', 'Coca-Cola', 'Efectivo', 12000, 0, 12000);`,
+      args: [],
+    },
+    {
+      sql: `INSERT INTO compras_recepciones (fecha_recepcion, preventista, condicion_pago, subtotal_raw, impuestos_percepciones, total_final)
+            VALUES ('2026-12-20', 'Arcor', 'Transferencia', 8000, 0, 8000);`,
+      args: [],
+    },
+    {
+      sql: `INSERT INTO compras_recepciones (fecha_recepcion, preventista, condicion_pago, subtotal_raw, impuestos_percepciones, total_final)
+            VALUES ('2026-12-20', 'Bagley', 'Mixto (Efectivo $5.000 + Transf. $3.500,50)', 8500.5, 0, 8500.5);`,
+      args: [],
+    },
+    {
+      sql: `INSERT INTO compras_recepciones (fecha_recepcion, preventista, condicion_pago, subtotal_raw, impuestos_percepciones, total_final)
+            VALUES ('2026-12-20', 'Tabacalera', 'Cuenta Corriente', 40000, 0, 40000);`,
+      args: [],
+    },
+  ], "write");
+
+  // Espía de subrequests (batch vs execute)
+  let batchCalls = 0;
+  let executeCalls = 0;
+  const origBatch = dbClient.batch.bind(dbClient);
+  const origExecute = dbClient.execute.bind(dbClient);
+  dbClient.batch = async (...args) => {
+    batchCalls += 1;
+    return origBatch(...args);
+  };
+  dbClient.execute = async (...args) => {
+    executeCalls += 1;
+    return origExecute(...args);
+  };
+
+  // Consultar Arqueo Día 1 -> exactamente 1 llamada batch y 0 execute
+  const arqD1 = await dispatch("GET", "/api/expenses/arqueo?fecha=2026-12-20");
+  assert.equal(arqD1.status, 200);
+  assert.equal(batchCalls, 1, "GET /api/expenses/arqueo debe usar exactamente 1 client.batch");
+  assert.equal(executeCalls, 0, "GET /api/expenses/arqueo no debe usar execute sueltos");
+
+  assert.equal(arqD1.data.cant_tickets, 2);
+  assert.equal(arqD1.data.ventas_efectivo_drugstore, 50000);
+  assert.equal(arqD1.data.ventas_transferencia_drugstore, 30000);
+  assert.equal(arqD1.data.total_ventas_drugstore, 80000);
+  assert.equal(arqD1.data.gastos_caja_diaria, 1500);
+  assert.equal(arqD1.data.gastos_caja_general, 4000);
+  assert.equal(arqD1.data.gastos_transferencia, 2500);
+  assert.equal(arqD1.data.compras_efectivo, 17000); // 12.000 + 5.000
+  assert.equal(arqD1.data.compras_transferencia, 11500.5); // 8.000 + 3.500,50
+  assert.equal(arqD1.data.tiene_cierre_anterior, false);
+  assert.equal(arqD1.data.efectivo_esperado_cajon, 48500); // 0 + 50.000 - 1.500 (ignora recarga $26.300)
+  assert.equal(arqD1.data.neto_digital_dia, 15999.5); // 30.000 - 11.500,50 - 2.500
+
+  // Guardar Cierre Día 1 via POST /api/expenses/cierre -> 2 calls batch, 0 execute
+  batchCalls = 0;
+  executeCalls = 0;
+  // Con cambio_inicial_manual = 10.000, esperado_cajon = 10.000 + 50.000 - 1.500 = 58.500
+  // Contado = 58.500 (dif 0), cambio_dejado = 12.000 -> pase = 46.500
+  // Con caja_general_anterior_manual = 100.000 -> caja_general_esperada = 100.000 + 46.500 - 17.000 - 4.000 = 125.500
+  // Caja general real = 125.000 (dif -500)
+  // Transferencias reales = 30.000 (dif 0)
+  const cierreD1 = await dispatch("POST", "/api/expenses/cierre", {
+    fecha: "2026-12-20",
+    cambio_inicial_manual: 10000,
+    caja_general_anterior_manual: 100000,
+    efectivo_contado_cajon: 58500,
+    cambio_dejado_cajon: 12000,
+    caja_general_real: 125000,
+    transferencias_reales: 30000,
+    responsable: "Alan",
+    observaciones: "Primer cierre v2",
+  });
+  assert.equal(cierreD1.status, 201);
+  assert.equal(batchCalls, 2, "POST /api/expenses/cierre debe usar 2 llamadas batch (read + write)");
+  assert.equal(executeCalls, 0);
+  assert.equal(cierreD1.data.es_cierre_v2, 1);
+  assert.equal(cierreD1.data.efectivo_esperado_cajon, 58500);
+  assert.equal(cierreD1.data.diferencia_cajon, 0);
+  assert.equal(cierreD1.data.pase_caja_general, 46500);
+  assert.equal(cierreD1.data.caja_general_esperada, 125500);
+  assert.equal(cierreD1.data.caja_general_real, 125000);
+  assert.equal(cierreD1.data.diferencia_caja_general, -500);
+  assert.equal(cierreD1.data.diferencia_transferencias, 0);
+  assert.equal(cierreD1.data.diferencia_total, -500);
+  assert.equal(cierreD1.data.responsable, "Alan");
+
+  // --- DÍA 2: 2026-12-21 (Arrastre automático desde Día 1) ---
+  await dispatch("POST", "/api/sales", {
+    ticket: {
+      id: "T-DRUG-D2-1",
+      fecha_hora_utc: "2026-12-21T14:00:00.000Z",
+      total_venta: 20000,
+      monto_efectivo: 20000,
+      monto_transferencia: 0,
+      metodo_pago: "EFECTIVO",
+    },
+    items: [{ producto_nombre: "Snack", cantidad: 10, precio_unitario: 2000, subtotal: 20000 }],
+  });
+
+  batchCalls = 0;
+  executeCalls = 0;
+  const arqD2 = await dispatch("GET", "/api/expenses/arqueo?fecha=2026-12-21");
+  assert.equal(arqD2.status, 200);
+  assert.equal(batchCalls, 1);
+  assert.equal(executeCalls, 0);
+  assert.equal(arqD2.data.tiene_cierre_anterior, true);
+  assert.equal(arqD2.data.cambio_inicial, 12000); // arrastrado de cambio_dejado_cajon del Día 1
+  assert.equal(arqD2.data.caja_general_anterior, 125000); // arrastrado de caja_general_real del Día 1
+  assert.equal(arqD2.data.efectivo_esperado_cajon, 32000); // 12.000 + 20.000
+
+  // Guardar cierre Día 2
+  const cierreD2 = await dispatch("POST", "/api/expenses/cierre", {
+    fecha: "2026-12-21",
+    efectivo_contado_cajon: 32000,
+    cambio_dejado_cajon: 10000,
+    caja_general_real: 147000, // 125.000 + 22.000 pase
+    transferencias_reales: 0,
+    responsable: "Yilda",
+    observaciones: "Día 2 OK",
+  });
+  assert.equal(cierreD2.status, 201);
+  assert.equal(cierreD2.data.diferencia_total, 0);
+
+  // Consultar historial paginado GET /api/expenses/cierres?limit=1&offset=0 y offset=1
+  batchCalls = 0;
+  executeCalls = 0;
+  const hist1 = await dispatch("GET", "/api/expenses/cierres?limit=1&offset=0");
+  assert.equal(hist1.status, 200);
+  assert.equal(batchCalls, 1, "GET /api/expenses/cierres debe usar 1 client.batch");
+  assert.equal(executeCalls, 0);
+  assert.equal(hist1.data.length, 1);
+  assert.equal(hist1.data[0].fecha, "2026-12-21");
+  assert.equal(hist1.data[0].responsable, "Yilda");
+
+  const hist2 = await dispatch("GET", "/api/expenses/cierres?limit=1&offset=1");
+  assert.equal(hist2.status, 200);
+  assert.equal(hist2.data.length, 1);
+  assert.equal(hist2.data[0].fecha, "2026-12-20");
+  assert.equal(hist2.data[0].responsable, "Alan");
+});

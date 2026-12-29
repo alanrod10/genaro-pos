@@ -748,7 +748,7 @@ class GastoCreateIn(BaseModel):
     detalle: str = Field(..., min_length=1, description="Concepto o descripción del gasto")
     monto_salida: int = Field(..., gt=0, description="Importe positivo del egreso")
     tipo: str = Field(default="General", description="Categoría del gasto (ej. Proveedores, Limpieza, etc.)")
-    origen_fondos: str = Field(default="Caja diaria", description="Origen de los fondos")
+    origen_fondos: Optional[str] = Field(default=None, description="Origen de los fondos ('Caja general', 'Caja diaria' o 'Banco / Transferencia')")
     metodo_pago: str = Field(default="EFECTIVO", description="EFECTIVO o TRANSFERENCIA")
     fecha: Optional[str] = Field(default=None, description="Fecha de la operación (opcional)")
     idempotency_key: Optional[str] = Field(default=None, max_length=255, description="Clave única de idempotencia del cliente")
@@ -805,69 +805,121 @@ class GastosSummaryOut(BaseModel):
     operaciones_anuladas: int
 
 
-class ArqueoDiarioOut(BaseModel):
-    """Resumen de arqueo diario consolidando ventas, servicios y gastos."""
-
-    fecha: str
-    # Ventas
-    ventas_efvo: int
-    ventas_transf: int
-    total_ventas: int
-    ganancia_estimada_ventas: int
-    # Servicios
-    servicios_efvo: int
-    servicios_transf: int
-    total_servicios: int
-    capital_prepay: int
-    capital_claro: int
-    capital_sube_mp: int
-    adicionales_ganancia: int
-    d_recargas: int
-    # Gastos
-    gastos_efvo: int
-    gastos_transf: int
-    gastos_total: int
-    # Totales conciliados
-    efectivo_disponible_drugstore: int
-    efectivo_esperado: int
-    total_banco: int
-
-
-class CierreDiarioIn(BaseModel):
-    """Payload para registrar el cierre diario de caja."""
-
-    fecha: str = Field(..., min_length=8, description="Fecha de cierre (YYYY-MM-DD o DD/MM/YYYY)")
-    efectivo_esperado: int
-    efectivo_contado: int
-    total_ventas_efvo: int = 0
-    total_ventas_transf: int = 0
-    total_servicios_efvo: int = 0
-    total_servicios_transf: int = 0
-    total_gastos_efvo: int = 0
-    total_gastos_transf: int = 0
-    total_banco: int = 0
-    observaciones: Optional[str] = ""
-    cerrado_por: str = "sistema"
-
-
 class CierreDiarioOut(BaseModel):
-    """Detalle de un cierre diario registrado."""
+    """Detalle completo de un cierre diario 100% Drugstore (v2 + compatibilidad legacy)."""
 
     id: int
     fecha: str
-    efectivo_esperado: int
-    efectivo_contado: int
-    diferencia: int
-    total_ventas_efvo: int
-    total_ventas_transf: int
-    total_servicios_efvo: int
-    total_servicios_transf: int
-    total_gastos_efvo: int
-    total_gastos_transf: int
-    total_banco: int
-    observaciones: str
-    cerrado_por: str
+    # Campos v2 100% Drugstore
+    cambio_inicial: Union[int, float] = 0
+    ventas_efectivo_drugstore: Union[int, float] = 0
+    ventas_transferencia_drugstore: Union[int, float] = 0
+    total_ventas_drugstore: Union[int, float] = 0
+    gastos_caja_diaria: Union[int, float] = 0
+    gastos_caja_general: Union[int, float] = 0
+    gastos_transferencia: Union[int, float] = 0
+    compras_efectivo: Union[int, float] = 0
+    compras_transferencia: Union[int, float] = 0
+    efectivo_esperado_cajon: Union[int, float] = 0
+    efectivo_contado_cajon: Union[int, float] = 0
+    diferencia_cajon: Union[int, float] = 0
+    cambio_dejado_cajon: Union[int, float] = 0
+    pase_caja_general: Union[int, float] = 0
+    caja_general_anterior: Union[int, float] = 0
+    caja_general_esperada: Union[int, float] = 0
+    caja_general_real: Union[int, float] = 0
+    diferencia_caja_general: Union[int, float] = 0
+    transferencias_reales: Union[int, float] = 0
+    diferencia_transferencias: Union[int, float] = 0
+    neto_digital_dia: Union[int, float] = 0
+    diferencia_total: Union[int, float] = 0
+    es_cierre_v2: int = 0
+    responsable: str = "sistema"
+    # Campos legacy preservados
+    efectivo_esperado: Union[int, float] = 0
+    efectivo_contado: Union[int, float] = 0
+    diferencia: Union[int, float] = 0
+    total_ventas_efvo: Union[int, float] = 0
+    total_ventas_transf: Union[int, float] = 0
+    total_servicios_efvo: Union[int, float] = 0
+    total_servicios_transf: Union[int, float] = 0
+    total_gastos_efvo: Union[int, float] = 0
+    total_gastos_transf: Union[int, float] = 0
+    total_banco: Union[int, float] = 0
+    observaciones: str = ""
+    cerrado_por: str = "sistema"
     cerrado_en_utc: Optional[str] = ""
+    actualizado_en_utc: Optional[str] = None
+
+
+class ArqueoDiarioOut(BaseModel):
+    """Resumen de arqueo diario 100% exclusivo del Drugstore (Caja Diaria, Caja General y Transferencias)."""
+
+    fecha: str
+    # Ventas 100% Drugstore
+    cant_tickets: int = 0
+    ventas_efectivo_drugstore: Union[int, float] = 0
+    ventas_transferencia_drugstore: Union[int, float] = 0
+    total_ventas_drugstore: Union[int, float] = 0
+    # Gastos y retiros separados por origen
+    gastos_caja_diaria: Union[int, float] = 0
+    gastos_caja_general: Union[int, float] = 0
+    gastos_transferencia: Union[int, float] = 0
+    # Compras a preventistas (recepciones pagadas del día)
+    compras_efectivo: Union[int, float] = 0
+    compras_transferencia: Union[int, float] = 0
+    # Arrastre entre días
+    cambio_inicial: Union[int, float] = 0
+    caja_general_anterior: Union[int, float] = 0
+    tiene_cierre_anterior: bool = False
+    fecha_cierre_anterior: Optional[str] = None
+    # Totales base calculados
+    efectivo_esperado_cajon: Union[int, float] = 0
+    caja_general_esperada: Union[int, float] = 0
+    neto_digital_dia: Union[int, float] = 0
+    cierre_existente: Optional[CierreDiarioOut] = None
+    # Aliases de compatibilidad
+    ventas_efvo: Union[int, float] = 0
+    ventas_efectivo: Union[int, float] = 0
+    ventas_transf: Union[int, float] = 0
+    total_ventas: Union[int, float] = 0
+    gastos_efvo: Union[int, float] = 0
+    gastos_efectivo: Union[int, float] = 0
+    gastos_transf: Union[int, float] = 0
+    gastos_total: Union[int, float] = 0
+    efectivo_disponible_drugstore: Union[int, float] = 0
+    efectivo_esperado: Union[int, float] = 0
+    total_banco: Union[int, float] = 0
+
+
+class CierreDiarioIn(BaseModel):
+    """Payload para registrar o actualizar el cierre diario 100% Drugstore."""
+
+    fecha: str = Field(..., min_length=8, description="Fecha de cierre (YYYY-MM-DD o DD/MM/YYYY)")
+    # Campos v2 canónicos
+    efectivo_contado_cajon: Optional[Union[int, float]] = Field(default=None, ge=0)
+    cambio_dejado_cajon: Optional[Union[int, float]] = Field(default=None, ge=0)
+    caja_general_real: Optional[Union[int, float]] = Field(default=None, ge=0)
+    transferencias_reales: Optional[Union[int, float]] = Field(default=None, ge=0)
+    cambio_inicial_manual: Optional[Union[int, float]] = Field(default=None, ge=0)
+    caja_general_anterior_manual: Optional[Union[int, float]] = Field(default=None, ge=0)
+    responsable: Optional[str] = None
+    observaciones: Optional[str] = ""
+    # Aliases / campos legacy para retrocompatibilidad
+    efectivo_esperado: Optional[Union[int, float]] = None
+    efectivo_contado: Optional[Union[int, float]] = Field(default=None, ge=0)
+    efectivo_real: Optional[Union[int, float]] = Field(default=None, ge=0)
+    total_ventas_efvo: Union[int, float] = 0
+    total_ventas_transf: Union[int, float] = 0
+    total_servicios_efvo: Union[int, float] = 0
+    total_servicios_transf: Union[int, float] = 0
+    total_gastos_efvo: Union[int, float] = 0
+    total_gastos_transf: Union[int, float] = 0
+    total_banco: Union[int, float] = 0
+    cerrado_por: Optional[str] = None
+    turno: Optional[str] = None
+    adicionales_efectivo_declarado: Optional[Union[int, float]] = None
+    observaciones_adicionales: Optional[str] = None
 
 
 # ==============================================================================

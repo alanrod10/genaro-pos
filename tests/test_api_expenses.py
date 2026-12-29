@@ -52,7 +52,49 @@ def sqlite_expenses_conn():
             observaciones TEXT,
             cerrado_por TEXT NOT NULL DEFAULT 'sistema',
             cerrado_en_utc TEXT NOT NULL DEFAULT (datetime('now')),
-            actualizado_en_utc TEXT
+            actualizado_en_utc TEXT,
+            cambio_inicial REAL NOT NULL DEFAULT 0,
+            ventas_efectivo_drugstore REAL NOT NULL DEFAULT 0,
+            ventas_transferencia_drugstore REAL NOT NULL DEFAULT 0,
+            gastos_caja_diaria REAL NOT NULL DEFAULT 0,
+            gastos_caja_general REAL NOT NULL DEFAULT 0,
+            gastos_transferencia REAL NOT NULL DEFAULT 0,
+            compras_efectivo REAL NOT NULL DEFAULT 0,
+            compras_transferencia REAL NOT NULL DEFAULT 0,
+            efectivo_esperado_cajon REAL NOT NULL DEFAULT 0,
+            efectivo_contado_cajon REAL NOT NULL DEFAULT 0,
+            diferencia_cajon REAL NOT NULL DEFAULT 0,
+            cambio_dejado_cajon REAL NOT NULL DEFAULT 0,
+            pase_caja_general REAL NOT NULL DEFAULT 0,
+            caja_general_anterior REAL NOT NULL DEFAULT 0,
+            caja_general_esperada REAL NOT NULL DEFAULT 0,
+            caja_general_real REAL NOT NULL DEFAULT 0,
+            diferencia_caja_general REAL NOT NULL DEFAULT 0,
+            transferencias_reales REAL NOT NULL DEFAULT 0,
+            diferencia_transferencias REAL NOT NULL DEFAULT 0,
+            neto_digital_dia REAL NOT NULL DEFAULT 0,
+            es_cierre_v2 INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+    conexion.execute(
+        """
+        CREATE TABLE compras_recepciones (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            fecha_recepcion TEXT NOT NULL,
+            preventista TEXT NOT NULL,
+            es_sin_boleta INTEGER NOT NULL DEFAULT 0,
+            emisor_razon_social TEXT,
+            emisor_cuit TEXT,
+            tipo_comprobante TEXT,
+            numero_comprobante TEXT,
+            condicion_pago TEXT,
+            subtotal_raw REAL NOT NULL DEFAULT 0,
+            impuestos_percepciones REAL NOT NULL DEFAULT 0,
+            total_final REAL NOT NULL DEFAULT 0,
+            observaciones TEXT,
+            usuario TEXT,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
         )
         """
     )
@@ -266,7 +308,7 @@ def test_anulacion_logica_de_gasto(client):
 
 
 def test_arqueo_diario_integrado(client, sqlite_expenses_conn):
-    """Verifica que el arqueo combine ventas, servicios y gastos con las fórmulas exactas del visor."""
+    """Verifica que el arqueo sea 100% Drugstore: ignora recargas/comisiones y descuenta gastos de Caja diaria."""
     # 1. Ventas tickets (esquema real 003: id, monto_transferencia)
     sqlite_expenses_conn.execute(
         """
@@ -274,18 +316,18 @@ def test_arqueo_diario_integrado(client, sqlite_expenses_conn):
         VALUES ('T-001', '2026-10-24 10:00:00', 10000, 8000, 2000, 'MIXTO', 0)
         """
     )
-    # 2. Servicios
+    # 2. Servicios (Claro) -> DEBEN SER IGNORADOS en el arqueo 100% Drugstore
     sqlite_expenses_conn.execute(
         """
         INSERT INTO cargas_servicios (fecha_hora_utc, servicio, monto_carga, monto_adicional, total_cobrado, pago_efectivo, pago_transferencia, anulado)
         VALUES ('2026-10-24 11:00:00', 'Claro', 3000, 200, 3200, 3200, 0, 0)
         """
     )
-    # 3. Gasto en efectivo
+    # 3. Gasto en efectivo desde Caja diaria
     sqlite_expenses_conn.execute(
         """
-        INSERT INTO gastos_retiros (fecha_hora_utc, tipo, detalle, monto_salida, metodo_pago, anulado)
-        VALUES ('2026-10-24 12:00:00', 'General', 'Limpieza', 1000, 'EFECTIVO', 0)
+        INSERT INTO gastos_retiros (fecha_hora_utc, tipo, detalle, monto_salida, origen_fondos, metodo_pago, anulado)
+        VALUES ('2026-10-24 12:00:00', 'General', 'Limpieza', 1000, 'Caja diaria', 'EFECTIVO', 0)
         """
     )
     sqlite_expenses_conn.commit()
@@ -293,13 +335,16 @@ def test_arqueo_diario_integrado(client, sqlite_expenses_conn):
     res = client.get("/api/expenses/arqueo?fecha=2026-10-24")
     assert res.status_code == 200
     data = res.json()
-    assert data["ventas_efvo"] == 8000
-    assert data["ventas_transf"] == 2000
-    assert data["total_ventas"] == 10000
-    assert data["servicios_efvo"] == 3200
-    assert data["gastos_efvo"] == 1000
-    # Efectivo esperado = 8000 (ventas) + 3200 (servicios) - 1000 (gastos) = 10200
-    assert data["efectivo_esperado"] == 10200
+    assert data["ventas_efectivo_drugstore"] == 8000
+    assert data["ventas_transferencia_drugstore"] == 2000
+    assert data["total_ventas_drugstore"] == 10000
+    assert data["gastos_caja_diaria"] == 1000
+    assert data["gastos_caja_general"] == 0
+    # Efectivo esperado en cajón = 0 (cambio inicial) + 8000 (ventas efvo) - 1000 (gastos caja diaria) = 7000
+    # (NO suma los $3.200 de Claro)
+    assert data["efectivo_esperado_cajon"] == 7000
+    assert data["efectivo_esperado"] == 7000
+    assert data["neto_digital_dia"] == 2000
     assert data["total_banco"] == 2000
 
 
@@ -333,21 +378,15 @@ def test_registro_y_consulta_de_cierre_diario(client):
 
 
 def test_regresion_arqueo_valores_dev_turso_y_segregacion(client, sqlite_expenses_conn):
-    """Regresión del módulo de gastos y arqueo con valores de Turso DEV:
-    - Ventas efvo: $1.000, transf: $2.000
-    - Servicios efvo: $123.600, transf: $10.500
-    - Gastos iniciales: $0
-    - Efectivo esperado físico: $124.600
-    - Efectivo disponible drugstore: $1.000
-    - Total banco: $12.500
-    Verifica también que:
-    - Gasto en efectivo disminuye el efectivo esperado sin alterar el banco.
-    - Gasto por transferencia disminuye el banco sin alterar el efectivo físico.
+    """Regresión 100% Drugstore:
+    - Ventas efvo: $1.000, transf: $2.000.
+    - Servicios (Prepay/Claro/Recargos) presentes en BD -> IGNORADOS en el Arqueo Drugstore.
+    - Gasto en efectivo desde Caja diaria disminuye efectivo_esperado_cajon sin alterar neto_digital_dia.
+    - Gasto por transferencia disminuye neto_digital_dia sin alterar efectivo_esperado_cajon.
     """
     fecha = "2026-10-28"
     dt = f"{fecha} 14:00:00"
 
-    # Ventas: $1.000 efvo, $2.000 transf
     sqlite_expenses_conn.execute(
         """
         INSERT INTO tickets (id, fecha_hora_utc, total_venta, monto_efectivo, monto_transferencia, metodo_pago, anulado)
@@ -355,9 +394,6 @@ def test_regresion_arqueo_valores_dev_turso_y_segregacion(client, sqlite_expense
         """,
         (dt,),
     )
-
-    # Servicios:
-    # Prepay efvo: 116.100 capital
     sqlite_expenses_conn.execute(
         """
         INSERT INTO cargas_servicios (fecha_hora_utc, servicio, monto_carga, monto_adicional, total_cobrado, pago_efectivo, pago_transferencia, anulado)
@@ -365,7 +401,6 @@ def test_regresion_arqueo_valores_dev_turso_y_segregacion(client, sqlite_expense
         """,
         (dt,),
     )
-    # Prepay transf: 10.000 capital + 500 adicional = 10.500 transf
     sqlite_expenses_conn.execute(
         """
         INSERT INTO cargas_servicios (fecha_hora_utc, servicio, monto_carga, monto_adicional, total_cobrado, pago_efectivo, pago_transferencia, anulado)
@@ -373,19 +408,10 @@ def test_regresion_arqueo_valores_dev_turso_y_segregacion(client, sqlite_expense
         """,
         (dt,),
     )
-    # Claro efvo: 1.000 capital
     sqlite_expenses_conn.execute(
         """
         INSERT INTO cargas_servicios (fecha_hora_utc, servicio, monto_carga, monto_adicional, total_cobrado, pago_efectivo, pago_transferencia, anulado)
         VALUES (?, 'CLARO', 1000, 0, 1000, 1000, 0, 0)
-        """,
-        (dt,),
-    )
-    # Recargos efvo: 6.500
-    sqlite_expenses_conn.execute(
-        """
-        INSERT INTO cargas_servicios (fecha_hora_utc, servicio, monto_carga, monto_adicional, total_cobrado, pago_efectivo, pago_transferencia, anulado)
-        VALUES (?, 'PREPAY', 1, 6500, 6501, 6501, 0, 0)
         """,
         (dt,),
     )
@@ -395,22 +421,18 @@ def test_regresion_arqueo_valores_dev_turso_y_segregacion(client, sqlite_expense
     assert res.status_code == 200
     data = res.json()
 
-    assert data["ventas_efvo"] == 1000
-    assert data["ventas_transf"] == 2000
-    assert data["total_ventas"] == 3000
+    assert data["ventas_efectivo_drugstore"] == 1000
+    assert data["ventas_transferencia_drugstore"] == 2000
+    assert data["total_ventas_drugstore"] == 3000
     assert data["efectivo_disponible_drugstore"] == 1000
+    assert data["efectivo_esperado_cajon"] == 1000  # Ignora Prepay y Claro
+    assert data["neto_digital_dia"] == 2000  # Ignora d_recargas
 
-    # Servicios efvo: 116.100 + 1.000 + 6.501 = 123.601 (o redondeo exacto de los ítems)
-    # d_recargas: 10.500
-    assert data["d_recargas"] == 10500
-    assert data["total_banco"] == 12500  # 2.000 + 10.500
-    assert data["efectivo_esperado"] == data["ventas_efvo"] + data["servicios_efvo"] - data["gastos_efvo"]
-
-    # Agregar gasto en efectivo $4.600
+    # Agregar gasto en efectivo $4.600 desde Caja diaria
     sqlite_expenses_conn.execute(
         """
-        INSERT INTO gastos_retiros (fecha_hora_utc, tipo, detalle, monto_salida, metodo_pago, anulado)
-        VALUES (?, 'Limpieza', 'Artículos de limpieza', 4600, 'EFECTIVO', 0)
+        INSERT INTO gastos_retiros (fecha_hora_utc, tipo, detalle, monto_salida, origen_fondos, metodo_pago, anulado)
+        VALUES (?, 'Limpieza', 'Artículos de limpieza', 4600, 'Caja diaria', 'EFECTIVO', 0)
         """,
         (dt,),
     )
@@ -418,18 +440,17 @@ def test_regresion_arqueo_valores_dev_turso_y_segregacion(client, sqlite_expense
 
     res_post_efvo = client.get(f"/api/expenses/arqueo?fecha={fecha}")
     d_post_efvo = res_post_efvo.json()
-    assert d_post_efvo["gastos_efvo"] == 4600
+    assert d_post_efvo["gastos_caja_diaria"] == 4600
     assert d_post_efvo["gastos_transf"] == 0
-    assert d_post_efvo["ventas_efvo"] == 1000  # Caja A inalterada ante gastos en efectivo
-    assert d_post_efvo["efectivo_disponible_drugstore"] == 1000  # NUNCA resta gastos_efvo
-    assert d_post_efvo["efectivo_esperado"] == data["efectivo_esperado"] - 4600
-    assert d_post_efvo["total_banco"] == 12500  # Inalterado
+    assert d_post_efvo["ventas_efvo"] == 1000
+    assert d_post_efvo["efectivo_esperado_cajon"] == -3600  # 1000 - 4600 sin max(0, ...)
+    assert d_post_efvo["neto_digital_dia"] == 2000
 
     # Agregar gasto por transferencia $2.500
     sqlite_expenses_conn.execute(
         """
-        INSERT INTO gastos_retiros (fecha_hora_utc, tipo, detalle, monto_salida, metodo_pago, anulado)
-        VALUES (?, 'Servicios', 'Internet MP', 2500, 'TRANSFERENCIA', 0)
+        INSERT INTO gastos_retiros (fecha_hora_utc, tipo, detalle, monto_salida, origen_fondos, metodo_pago, anulado)
+        VALUES (?, 'Servicios', 'Internet MP', 2500, 'Banco / Transferencia', 'TRANSFERENCIA', 0)
         """,
         (dt,),
     )
@@ -437,9 +458,9 @@ def test_regresion_arqueo_valores_dev_turso_y_segregacion(client, sqlite_expense
 
     res_post_transf = client.get(f"/api/expenses/arqueo?fecha={fecha}")
     d_post_transf = res_post_transf.json()
-    assert d_post_transf["gastos_transf"] == 2500
-    assert d_post_transf["total_banco"] == 10000  # 12.500 - 2.500
-    assert d_post_transf["efectivo_esperado"] == d_post_efvo["efectivo_esperado"]  # Inalterado
+    assert d_post_transf["gastos_transferencia"] == 2500
+    assert d_post_transf["neto_digital_dia"] == -500  # 2000 - 2500
+    assert d_post_transf["efectivo_esperado_cajon"] == -3600
 
 
 def test_arqueo_refleja_faltante_real_sin_limite_artificial(client, sqlite_expenses_conn):
@@ -568,3 +589,223 @@ def test_resumen_gastos_sin_tabla_retorna_schema_valido():
     finally:
         app.dependency_overrides.clear()
         conn_vacia.close()
+
+
+def test_migracion_020_idempotente():
+    """Verifica que la Migración 020 sea 100% idempotente vía ejecutar_migraciones y aplicar_migracion_020_idempotente."""
+    from db.migrations_runner import aplicar_migracion_020_idempotente, ejecutar_migraciones
+    from db.readiness import comprobar_preparacion_esquema
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute(
+        """
+        CREATE TABLE productos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            nombre TEXT NOT NULL COLLATE NOCASE,
+            categoria TEXT NOT NULL DEFAULT 'Otro',
+            proveedor TEXT NOT NULL DEFAULT 'General',
+            unidad TEXT NOT NULL DEFAULT 'Unidad',
+            costo INTEGER NOT NULL DEFAULT 0 CHECK (costo >= 0),
+            precio_dia INTEGER NOT NULL CHECK (precio_dia >= 0),
+            precio_noche INTEGER NOT NULL DEFAULT 0,
+            activo INTEGER NOT NULL DEFAULT 1 CHECK (activo IN (0, 1)),
+            fecha_actualizacion TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        """
+    )
+    aplicadas_1 = ejecutar_migraciones(conn)
+    assert 20 in aplicadas_1
+
+    # Re-ejecutar es 100% idempotente
+    aplicadas_2 = ejecutar_migraciones(conn)
+    assert aplicadas_2 == []
+
+    res_idemp = aplicar_migracion_020_idempotente(conn)
+    assert res_idemp["version"] == 20
+    assert res_idemp["ya_estaba_completa"] is True
+
+    diag = comprobar_preparacion_esquema(conn)
+    assert diag["status"] == "PREPARADO"
+    assert diag["listo"] is True
+    assert 20 in diag["versiones_aplicadas"]
+    conn.close()
+
+
+def test_gastos_origen_fondos_caja_general_vs_caja_diaria_y_transferencia(client):
+    """Verifica default 'Caja general' en EFECTIVO, opción 'Caja diaria' y fijo 'Banco / Transferencia'."""
+    r1 = client.post(
+        "/api/expenses",
+        json={
+            "detalle": "Uber retiro mercadería",
+            "monto_salida": 3200,
+            "metodo_pago": "EFECTIVO",
+            "fecha": "20/12/2026 11:00:00",
+        },
+    )
+    assert r1.status_code == 201
+    assert r1.json()["origen_fondos"] == "Caja general"
+
+    r2 = client.post(
+        "/api/expenses",
+        json={
+            "detalle": "Bolsas mostrador",
+            "monto_salida": 900,
+            "metodo_pago": "EFECTIVO",
+            "origen_fondos": "Caja diaria",
+            "fecha": "20/12/2026 12:00:00",
+        },
+    )
+    assert r2.status_code == 201
+    assert r2.json()["origen_fondos"] == "Caja diaria"
+
+    r3 = client.post(
+        "/api/expenses",
+        json={
+            "detalle": "Servicio Internet",
+            "monto_salida": 4500,
+            "metodo_pago": "TRANSFERENCIA",
+            "origen_fondos": "Caja general",
+            "fecha": "20/12/2026 13:00:00",
+        },
+    )
+    assert r3.status_code == 201
+    assert r3.json()["origen_fondos"] == "Banco / Transferencia"
+
+
+def test_arqueo_100_drugstore_recepciones_y_arrastre_entre_dias(client, sqlite_expenses_conn):
+    """Verifica el flujo completo 100% Drugstore:
+    - Ignora recargas Prepay/Claro/comisiones.
+    - Resta recepciones Efectivo/Transferencia/Mixto (excluye Cuenta Corriente).
+    - Guarda cierre Día 1 (POST /api/expenses/cierre) y arrastra cambio_dejado_cajon + caja_general_real al Día 2.
+    - Lista historial ordenado fecha DESC, id DESC con limit/offset (GET /api/expenses/cierres).
+    """
+    # --- DÍA 1: 2026-12-20 ---
+    sqlite_expenses_conn.execute(
+        """
+        INSERT INTO tickets (id, fecha_hora_utc, total_venta, monto_efectivo, monto_transferencia, metodo_pago, anulado)
+        VALUES
+            ('T-D1-1', '2026-12-20 15:00:00', 60000, 60000, 0, 'EFECTIVO', 0),
+            ('T-D1-2', '2026-12-20 18:00:00', 40000, 0, 40000, 'TRANSFERENCIA', 0)
+        """
+    )
+    # Recarga Claro + Prepay -> deben ser IGNORADAS
+    sqlite_expenses_conn.execute(
+        """
+        INSERT INTO cargas_servicios (fecha_hora_utc, servicio, monto_carga, monto_adicional, total_cobrado, pago_efectivo, pago_transferencia, anulado)
+        VALUES ('2026-12-20 16:00:00', 'PREPAY', 20000, 1000, 21000, 21000, 0, 0)
+        """
+    )
+    # Gastos Día 1
+    sqlite_expenses_conn.execute(
+        """
+        INSERT INTO gastos_retiros (fecha_hora_utc, tipo, detalle, monto_salida, origen_fondos, metodo_pago, anulado)
+        VALUES
+            ('2026-12-20 17:00:00', 'Limpieza', 'Trapo mostrador', 2000, 'Caja diaria', 'EFECTIVO', 0),
+            ('2026-12-20 17:30:00', 'General', 'Uber', 5000, 'Caja general', 'EFECTIVO', 0),
+            ('2026-12-20 19:00:00', 'Servicios', 'Luz', 3000, 'Banco / Transferencia', 'TRANSFERENCIA', 0)
+        """
+    )
+    # Recepciones Día 1: Efectivo $15.000, Transferencia $10.000, Mixto ($6.000 efvo + $4.500,50 transf), Cuenta Corriente $50.000
+    sqlite_expenses_conn.execute(
+        """
+        INSERT INTO compras_recepciones (fecha_recepcion, preventista, condicion_pago, total_final)
+        VALUES
+            ('2026-12-20', 'Salta Refrescos', 'Efectivo', 15000),
+            ('2026-12-20', 'Arcor', 'Transferencia', 10000),
+            ('2026-12-20', '2 G SRL', 'Mixto (Efectivo $6.000 + Transf. $4.500,50)', 10500.5),
+            ('2026-12-20', 'Cigarrillos', 'Cuenta Corriente', 50000)
+        """
+    )
+    sqlite_expenses_conn.commit()
+
+    r_arq1 = client.get("/api/expenses/arqueo?fecha=2026-12-20")
+    assert r_arq1.status_code == 200
+    a1 = r_arq1.json()
+    assert a1["cant_tickets"] == 2
+    assert a1["ventas_efectivo_drugstore"] == 60000
+    assert a1["ventas_transferencia_drugstore"] == 40000
+    assert a1["gastos_caja_diaria"] == 2000
+    assert a1["gastos_caja_general"] == 5000
+    assert a1["gastos_transferencia"] == 3000
+    assert a1["compras_efectivo"] == 21000  # 15000 + 6000
+    assert a1["compras_transferencia"] == 14500.5  # 10000 + 4500.50
+    assert a1["tiene_cierre_anterior"] is False
+    assert a1["efectivo_esperado_cajon"] == 58000  # 0 + 60000 - 2000
+    assert a1["neto_digital_dia"] == 22499.5  # 40000 - 14500.5 - 3000
+
+    # Guardar Cierre Día 1 con saldos manuales iniciales
+    # cambio_inicial=10000 -> esperado_cajon = 68000 | contado = 68000 (dif 0) | cambio_dejado = 15000 -> pase = 53000
+    # caja_general_anterior=80000 -> caja_general_esperada = 80000 + 53000 - 21000 - 5000 = 107000 | real = 106800 (dif -200)
+    # transferencias_reales=40000 -> dif_transf = 0
+    r_c1 = client.post(
+        "/api/expenses/cierre",
+        json={
+            "fecha": "2026-12-20",
+            "cambio_inicial_manual": 10000,
+            "caja_general_anterior_manual": 80000,
+            "efectivo_contado_cajon": 68000,
+            "cambio_dejado_cajon": 15000,
+            "caja_general_real": 106800,
+            "transferencias_reales": 40000,
+            "responsable": "Alan",
+            "observaciones": "Cierre Día 1",
+        },
+    )
+    assert r_c1.status_code == 201
+    c1 = r_c1.json()
+    assert c1["es_cierre_v2"] == 1
+    assert c1["efectivo_esperado_cajon"] == 68000
+    assert c1["diferencia_cajon"] == 0
+    assert c1["pase_caja_general"] == 53000
+    assert c1["caja_general_esperada"] == 107000
+    assert c1["caja_general_real"] == 106800
+    assert c1["diferencia_caja_general"] == -200
+    assert c1["diferencia_transferencias"] == 0
+    assert c1["diferencia_total"] == -200
+    assert c1["responsable"] == "Alan"
+
+    # --- DÍA 2: 2026-12-21 ---
+    sqlite_expenses_conn.execute(
+        """
+        INSERT INTO tickets (id, fecha_hora_utc, total_venta, monto_efectivo, monto_transferencia, metodo_pago, anulado)
+        VALUES ('T-D2-1', '2026-12-21 15:00:00', 25000, 25000, 0, 'EFECTIVO', 0)
+        """
+    )
+    sqlite_expenses_conn.commit()
+
+    r_arq2 = client.get("/api/expenses/arqueo?fecha=2026-12-21")
+    assert r_arq2.status_code == 200
+    a2 = r_arq2.json()
+    assert a2["tiene_cierre_anterior"] is True
+    assert a2["cambio_inicial"] == 15000  # cambio_dejado_cajon Día 1
+    assert a2["caja_general_anterior"] == 106800  # caja_general_real Día 1
+    assert a2["efectivo_esperado_cajon"] == 40000  # 15000 + 25000
+
+    r_c2 = client.post(
+        "/api/expenses/cierre",
+        json={
+            "fecha": "2026-12-21",
+            "efectivo_contado_cajon": 40000,
+            "cambio_dejado_cajon": 12000,
+            "caja_general_real": 134800,  # 106800 + 28000 pase
+            "transferencias_reales": 0,
+            "responsable": "Yilda",
+            "observaciones": "Cierre Día 2 cuadrado",
+        },
+    )
+    assert r_c2.status_code == 201
+    assert r_c2.json()["diferencia_total"] == 0
+
+    # Historial ordenado fecha DESC, id DESC con limit y offset
+    r_hist = client.get("/api/expenses/cierres?limit=1&offset=0")
+    assert r_hist.status_code == 200
+    hist = r_hist.json()
+    assert len(hist) == 1
+    assert hist[0]["fecha"] == "2026-12-21"
+    assert hist[0]["responsable"] == "Yilda"
+
+    r_hist_p2 = client.get("/api/expenses/cierres?limit=1&offset=1")
+    assert r_hist_p2.status_code == 200
+    assert r_hist_p2.json()[0]["fecha"] == "2026-12-20"
+    assert r_hist_p2.json()[0]["responsable"] == "Alan"

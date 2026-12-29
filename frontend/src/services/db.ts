@@ -2251,6 +2251,21 @@ export async function listarGastosDemo(incluirAnulados: boolean = false): Promis
   });
 }
 
+function normalizarOrigenFondosDemo(origenRaw: string | undefined, metodo: "EFECTIVO" | "TRANSFERENCIA"): string {
+  if (metodo === "TRANSFERENCIA") return "Banco / Transferencia";
+  const raw = String(origenRaw || "").trim();
+  if (!raw) return "Caja general";
+  const low = raw.toLowerCase();
+  if (low === "caja general") return "Caja general";
+  if (low === "caja diaria") return "Caja diaria";
+  return raw;
+}
+
+function round2Demo(val: number): number {
+  const num = Math.round(Number(val || 0) * 100) / 100;
+  return Math.abs(num) < 1e-9 ? 0 : num;
+}
+
 export async function guardarGastoDemo(gasto: GastoInput): Promise<Gasto> {
   const db = await openDB();
   const detalle = gasto.detalle.trim();
@@ -2261,6 +2276,9 @@ export async function guardarGastoDemo(gasto: GastoInput): Promise<Gasto> {
     throw new Error("El importe del gasto debe ser mayor a cero.");
   }
 
+  const metodoNorm = (gasto.metodo_pago || "EFECTIVO").toUpperCase() as "EFECTIVO" | "TRANSFERENCIA";
+  const origenNorm = normalizarOrigenFondosDemo(gasto.origen_fondos, metodoNorm);
+
   if (gasto.idempotency_key) {
     const todos = await listarGastosDemo(true);
     const existente = todos.find((g) => g.idempotency_key === gasto.idempotency_key);
@@ -2269,8 +2287,8 @@ export async function guardarGastoDemo(gasto: GastoInput): Promise<Gasto> {
         existente.detalle === detalle &&
         existente.monto_salida === Math.round(gasto.monto_salida) &&
         existente.tipo.toLowerCase() === (gasto.tipo ? gasto.tipo.trim() : "General").toLowerCase() &&
-        existente.origen_fondos.toLowerCase() === (gasto.origen_fondos ? gasto.origen_fondos.trim() : "Caja diaria").toLowerCase() &&
-        existente.metodo_pago === (gasto.metodo_pago || "EFECTIVO") &&
+        existente.origen_fondos.toLowerCase() === origenNorm.toLowerCase() &&
+        existente.metodo_pago === metodoNorm &&
         !existente.anulado
       ) {
         return existente;
@@ -2286,8 +2304,8 @@ export async function guardarGastoDemo(gasto: GastoInput): Promise<Gasto> {
     tipo: gasto.tipo ? gasto.tipo.trim() : "General",
     detalle,
     monto_salida: Math.round(gasto.monto_salida),
-    origen_fondos: gasto.origen_fondos ? gasto.origen_fondos.trim() : "Caja diaria",
-    metodo_pago: gasto.metodo_pago || "EFECTIVO",
+    origen_fondos: origenNorm,
+    metodo_pago: metodoNorm,
     anulado: false,
     idempotency_key: gasto.idempotency_key,
   };
@@ -2325,14 +2343,24 @@ export async function editarGastoDemo(id: number, cambios: GastoInput): Promise<
     throw new Error("El importe del gasto debe ser mayor a cero.");
   }
 
+  const metodoEditado = (cambios.metodo_pago || actual.metodo_pago) as "EFECTIVO" | "TRANSFERENCIA";
+  const origenEditado =
+    metodoEditado === "TRANSFERENCIA"
+      ? "Banco / Transferencia"
+      : cambios.origen_fondos !== undefined
+      ? normalizarOrigenFondosDemo(cambios.origen_fondos, "EFECTIVO")
+      : actual.origen_fondos.toLowerCase().startsWith("banco")
+      ? "Caja general"
+      : actual.origen_fondos;
+
   const actualizado: Gasto = {
     ...actual,
     fecha: cambios.fecha || actual.fecha,
     tipo: cambios.tipo !== undefined ? cambios.tipo.trim() : actual.tipo,
     detalle,
     monto_salida: monto,
-    origen_fondos: cambios.origen_fondos !== undefined ? cambios.origen_fondos.trim() : actual.origen_fondos,
-    metodo_pago: cambios.metodo_pago || actual.metodo_pago,
+    origen_fondos: origenEditado,
+    metodo_pago: metodoEditado,
   };
 
   return new Promise((resolve, reject) => {
@@ -2408,82 +2436,242 @@ export async function calcularResumenGastosDemo(fechaFiltro?: string): Promise<R
   };
 }
 
-export async function calcularArqueoDemo(fechaFiltro?: string): Promise<ArqueoDiario> {
-  const fechaObj = fechaFiltro || fechaArgentinaTexto().split(" ")[0];
-  const targetISO = fechaFiltro ? extraerFechaISO(fechaFiltro) : "";
+export async function calcularArqueoDemo(
+  fechaFiltro?: string,
+  comprasDia?: { compras_efectivo?: number; compras_transferencia?: number }
+): Promise<ArqueoDiario> {
+  const rawFecha = fechaFiltro || fechaArgentinaTexto().split(" ")[0];
+  const targetISO = extraerFechaISO(rawFecha) || rawFecha;
 
-  // 1. Ventas desde el almacén demo (filtradas por fecha cuando se especifica fechaFiltro)
+  // 1. Ventas 100% Drugstore (filtradas por fecha cuando se especifica fechaFiltro)
   const ventas = await listarVentasDemo();
   let ventas_efvo = 0;
   let ventas_transf = 0;
   let total_ventas = 0;
+  let cant_tickets = 0;
 
   for (const v of ventas) {
     if (v.anulado || v.payload.ticket.anulado) continue;
-    if (targetISO) {
+    if (fechaFiltro) {
       const vFechaISO = extraerFechaISO(v.payload.ticket.fecha || v.creado_en);
       if (vFechaISO !== targetISO) continue;
     }
+    cant_tickets += 1;
     ventas_efvo += v.payload.ticket.monto_efectivo || 0;
     ventas_transf += v.payload.ticket.monto_transf || 0;
     total_ventas += v.payload.ticket.total_venta || 0;
   }
 
-  // 2. Servicios
-  const resCargas = await calcularResumenServiciosDemo(fechaFiltro);
-  const servicios_efvo = resCargas.total_efectivo;
-  const servicios_transf = resCargas.total_transferencia;
-  const d_recargas = resCargas.total_transferencia;
-  const sube_mp_capital = resCargas.capital_sube_mp;
+  // 2. Gastos separados por origen (Caja diaria vs Caja general vs Transferencia)
+  const todosGastos = await listarGastosDemo(false);
+  const gastosDelDia = fechaFiltro
+    ? todosGastos.filter((g) => extraerFechaISO(g.fecha) === targetISO)
+    : todosGastos;
 
-  // 3. Gastos
-  const resGastos = await calcularResumenGastosDemo(fechaFiltro);
-  const gastos_efvo = resGastos.gastos_efvo;
-  const gastos_transf = resGastos.gastos_transf;
+  let gastos_caja_diaria = 0;
+  let gastos_caja_general = 0;
+  let gastos_transferencia = 0;
+  for (const g of gastosDelDia) {
+    if (g.metodo_pago === "TRANSFERENCIA") {
+      gastos_transferencia += g.monto_salida;
+    } else if (String(g.origen_fondos || "").trim().toLowerCase() === "caja general") {
+      gastos_caja_general += g.monto_salida;
+    } else {
+      gastos_caja_diaria += g.monto_salida;
+    }
+  }
 
-  // 4. Conciliación de arqueo
-  const total_banco = ventas_transf + d_recargas - sube_mp_capital - gastos_transf;
-  const efectivo_disponible_drugstore = ventas_efvo;
+  const compras_efectivo = round2Demo(comprasDia?.compras_efectivo || 0);
+  const compras_transferencia = round2Demo(comprasDia?.compras_transferencia || 0);
 
-  // Efectivo físico esperado en cajón:
-  // Ventas efvo + Servicios efvo - Gastos efvo (sin restar transferencias d_recargas ni enmascarar con Math.max)
-  const efectivo_esperado = ventas_efvo + servicios_efvo - gastos_efvo;
+  // 3. Arrastre del último cierre v2 previo y cierre existente de la fecha
+  const todosCierres = await listarCierresDemo();
+  const cierrePrevio = todosCierres
+    .filter((c) => c.es_cierre_v2 === 1 && c.fecha < targetISO)
+    .sort((a, b) => b.fecha.localeCompare(a.fecha))[0];
+  const cierreExistente = todosCierres.find((c) => c.fecha === targetISO) || null;
+
+  const tiene_cierre_anterior = Boolean(cierrePrevio);
+  const fecha_cierre_anterior = cierrePrevio ? cierrePrevio.fecha : null;
+  let cambio_inicial = 0;
+  let caja_general_anterior = 0;
+  if (cierrePrevio) {
+    cambio_inicial = round2Demo(cierrePrevio.cambio_dejado_cajon || 0);
+    caja_general_anterior = round2Demo(cierrePrevio.caja_general_real || 0);
+  } else if (cierreExistente && cierreExistente.es_cierre_v2 === 1) {
+    cambio_inicial = round2Demo(cierreExistente.cambio_inicial || 0);
+    caja_general_anterior = round2Demo(cierreExistente.caja_general_anterior || 0);
+  }
+
+  const gastos_efvo = round2Demo(gastos_caja_diaria + gastos_caja_general);
+  const gastos_total = round2Demo(gastos_efvo + gastos_transferencia);
+  const efectivo_esperado_cajon = round2Demo(cambio_inicial + ventas_efvo - gastos_caja_diaria);
+  const paseRef =
+    cierreExistente && cierreExistente.es_cierre_v2 === 1
+      ? cierreExistente.pase_caja_general || 0
+      : 0;
+  const caja_general_esperada = round2Demo(
+    caja_general_anterior + paseRef - compras_efectivo - gastos_caja_general
+  );
+  const neto_digital_dia = round2Demo(
+    ventas_transf - compras_transferencia - gastos_transferencia
+  );
 
   return {
-    fecha: fechaObj,
+    fecha: targetISO,
+    cant_tickets,
+    ventas_efectivo_drugstore: ventas_efvo,
+    ventas_transferencia_drugstore: ventas_transf,
+    total_ventas_drugstore: total_ventas,
+    gastos_caja_diaria,
+    gastos_caja_general,
+    gastos_transferencia,
+    compras_efectivo,
+    compras_transferencia,
+    cambio_inicial,
+    caja_general_anterior,
+    tiene_cierre_anterior,
+    fecha_cierre_anterior,
+    efectivo_esperado_cajon,
+    caja_general_esperada,
+    neto_digital_dia,
+    cierre_existente: cierreExistente,
+    // Aliases de compatibilidad
     ventas_efvo,
+    ventas_efectivo: ventas_efvo,
     ventas_transf,
     total_ventas,
-    ganancia_estimada_ventas: Math.round(total_ventas * 0.10),
-    servicios_efvo,
-    servicios_transf,
-    total_servicios: resCargas.total_cobrado,
-    capital_prepay: resCargas.capital_prepay,
-    capital_claro: resCargas.capital_claro,
-    capital_sube_mp: resCargas.capital_sube_mp,
-    adicionales_ganancia: resCargas.total_adicional,
-    d_recargas,
     gastos_efvo,
-    gastos_transf,
-    gastos_total: resGastos.gastos_total,
-    efectivo_disponible_drugstore,
-    efectivo_esperado,
-    total_banco,
+    gastos_efectivo: gastos_efvo,
+    gastos_transf: gastos_transferencia,
+    gastos_total,
+    efectivo_disponible_drugstore: ventas_efvo,
+    efectivo_esperado: efectivo_esperado_cajon,
+    total_banco: neto_digital_dia,
   };
 }
 
-export async function guardarCierreDemo(cierre: CierreDiario): Promise<CierreDiario> {
+export async function guardarCierreDemo(
+  cierre: Partial<CierreDiario> & {
+    fecha: string;
+    cambio_inicial_manual?: number;
+    caja_general_anterior_manual?: number;
+  },
+  comprasDia?: { compras_efectivo?: number; compras_transferencia?: number }
+): Promise<CierreDiario> {
   const db = await openDB();
-  const fecha = cierre.fecha.trim();
+  const fecha = extraerFechaISO(cierre.fecha.trim()) || cierre.fecha.trim();
   if (!fecha) {
     throw new Error("La fecha de cierre es obligatoria.");
   }
-  const diferencia = cierre.efectivo_contado - cierre.efectivo_esperado;
+
+  const arqueo = await calcularArqueoDemo(fecha, comprasDia);
+  const cambio_inicial = arqueo.tiene_cierre_anterior
+    ? arqueo.cambio_inicial
+    : cierre.cambio_inicial_manual !== undefined
+    ? round2Demo(cierre.cambio_inicial_manual)
+    : cierre.cambio_inicial !== undefined
+    ? round2Demo(cierre.cambio_inicial)
+    : arqueo.cambio_inicial;
+
+  const caja_general_anterior = arqueo.tiene_cierre_anterior
+    ? arqueo.caja_general_anterior
+    : cierre.caja_general_anterior_manual !== undefined
+    ? round2Demo(cierre.caja_general_anterior_manual)
+    : cierre.caja_general_anterior !== undefined
+    ? round2Demo(cierre.caja_general_anterior)
+    : arqueo.caja_general_anterior;
+
+  const esLlamadaV2 =
+    cierre.efectivo_contado_cajon !== undefined ||
+    cierre.cambio_dejado_cajon !== undefined ||
+    cierre.caja_general_real !== undefined ||
+    cierre.transferencias_reales !== undefined ||
+    cierre.cambio_inicial_manual !== undefined ||
+    cierre.caja_general_anterior_manual !== undefined;
+
+  let efectivo_esperado_cajon = round2Demo(
+    cambio_inicial + arqueo.ventas_efectivo_drugstore - arqueo.gastos_caja_diaria
+  );
+  if (
+    !esLlamadaV2 &&
+    cierre.efectivo_esperado !== undefined &&
+    arqueo.ventas_efectivo_drugstore === 0 &&
+    arqueo.gastos_caja_diaria === 0 &&
+    cambio_inicial === 0
+  ) {
+    efectivo_esperado_cajon = round2Demo(cierre.efectivo_esperado);
+  }
+
+  const efectivo_contado_cajon = round2Demo(
+    cierre.efectivo_contado_cajon ?? cierre.efectivo_contado ?? 0
+  );
+  const diferencia_cajon = round2Demo(efectivo_contado_cajon - efectivo_esperado_cajon);
+  const cambio_dejado_cajon = round2Demo(cierre.cambio_dejado_cajon ?? 0);
+  const pase_caja_general = round2Demo(efectivo_contado_cajon - cambio_dejado_cajon);
+  const caja_general_esperada = round2Demo(
+    caja_general_anterior + pase_caja_general - arqueo.compras_efectivo - arqueo.gastos_caja_general
+  );
+  const caja_general_real =
+    cierre.caja_general_real !== undefined
+      ? round2Demo(cierre.caja_general_real)
+      : caja_general_esperada;
+  const diferencia_caja_general = round2Demo(caja_general_real - caja_general_esperada);
+
+  const neto_digital_dia = round2Demo(
+    arqueo.ventas_transferencia_drugstore - arqueo.compras_transferencia - arqueo.gastos_transferencia
+  );
+  const transferencias_reales =
+    cierre.transferencias_reales !== undefined
+      ? round2Demo(cierre.transferencias_reales)
+      : arqueo.ventas_transferencia_drugstore;
+  const diferencia_transferencias = round2Demo(
+    transferencias_reales - arqueo.ventas_transferencia_drugstore
+  );
+  const diferencia_total = round2Demo(
+    diferencia_cajon + diferencia_caja_general + diferencia_transferencias
+  );
+  const actor = (cierre.responsable || cierre.cerrado_por || "Alan").trim();
 
   const item: CierreDiario = {
-    ...cierre,
+    id: cierre.id || Date.now(),
     fecha,
-    diferencia,
+    cambio_inicial,
+    ventas_efectivo_drugstore: arqueo.ventas_efectivo_drugstore,
+    ventas_transferencia_drugstore: arqueo.ventas_transferencia_drugstore,
+    total_ventas_drugstore: arqueo.total_ventas_drugstore,
+    gastos_caja_diaria: arqueo.gastos_caja_diaria,
+    gastos_caja_general: arqueo.gastos_caja_general,
+    gastos_transferencia: arqueo.gastos_transferencia,
+    compras_efectivo: arqueo.compras_efectivo,
+    compras_transferencia: arqueo.compras_transferencia,
+    efectivo_esperado_cajon,
+    efectivo_contado_cajon,
+    diferencia_cajon,
+    cambio_dejado_cajon,
+    pase_caja_general,
+    caja_general_anterior,
+    caja_general_esperada,
+    caja_general_real,
+    diferencia_caja_general,
+    transferencias_reales,
+    diferencia_transferencias,
+    neto_digital_dia,
+    diferencia_total,
+    es_cierre_v2: 1,
+    responsable: actor,
+    efectivo_esperado: Math.round(efectivo_esperado_cajon),
+    efectivo_contado: Math.round(efectivo_contado_cajon),
+    diferencia: Math.round(diferencia_cajon),
+    total_ventas_efvo: Math.round(arqueo.ventas_efectivo_drugstore),
+    total_ventas_transf: Math.round(arqueo.ventas_transferencia_drugstore),
+    total_servicios_efvo: 0,
+    total_servicios_transf: 0,
+    total_gastos_efvo: Math.round(arqueo.gastos_efvo),
+    total_gastos_transf: Math.round(arqueo.gastos_transferencia),
+    total_banco: Math.round(neto_digital_dia),
+    observaciones: cierre.observaciones || "",
+    cerrado_por: actor,
     cerrado_en_utc: new Date().toISOString(),
   };
 
