@@ -467,17 +467,12 @@ describe("GenaroPOS — Módulo de Gastos, Arqueo y Cierre Diario (Frontend / In
 
     const cierreRes = await api.registrarCierreDiario({
       fecha: "2026-10-24",
-      efectivo_esperado: arqueo.efectivo_esperado,
-      efectivo_contado: arqueo.efectivo_esperado,
-      diferencia: 0,
-      total_ventas_efvo: arqueo.ventas_efvo,
-      total_ventas_transf: arqueo.ventas_transf,
-      total_servicios_efvo: arqueo.servicios_efvo,
-      total_servicios_transf: arqueo.servicios_transf,
-      total_gastos_efvo: arqueo.gastos_efvo,
-      total_gastos_transf: arqueo.gastos_transf,
-      total_banco: arqueo.total_banco,
+      efectivo_contado_cajon: arqueo.efectivo_esperado_cajon,
+      cambio_dejado_cajon: 0,
+      caja_general_real: arqueo.efectivo_esperado_cajon,
+      transferencias_reales: arqueo.ventas_transferencia_drugstore,
       observaciones: "Cierre de prueba Alan OK",
+      responsable: "Alan",
       cerrado_por: "Alan",
     });
 
