@@ -832,6 +832,8 @@ class CierreDiarioOut(BaseModel):
     transferencias_reales: Union[int, float] = 0
     diferencia_transferencias: Union[int, float] = 0
     neto_digital_dia: Union[int, float] = 0
+    saldo_digital_anterior: Union[int, float] = 0
+    saldo_digital_esperado: Union[int, float] = 0
     diferencia_total: Union[int, float] = 0
     es_cierre_v2: int = 0
     responsable: str = "sistema"
@@ -871,12 +873,14 @@ class ArqueoDiarioOut(BaseModel):
     # Arrastre entre días
     cambio_inicial: Union[int, float] = 0
     caja_general_anterior: Union[int, float] = 0
+    saldo_digital_anterior: Union[int, float] = 0
     tiene_cierre_anterior: bool = False
     fecha_cierre_anterior: Optional[str] = None
     # Totales base calculados
     efectivo_esperado_cajon: Union[int, float] = 0
     caja_general_esperada: Union[int, float] = 0
     neto_digital_dia: Union[int, float] = 0
+    saldo_digital_esperado: Union[int, float] = 0
     cierre_existente: Optional[CierreDiarioOut] = None
     # Aliases de compatibilidad
     ventas_efvo: Union[int, float] = 0
@@ -897,12 +901,14 @@ class CierreDiarioIn(BaseModel):
 
     fecha: str = Field(..., min_length=8, description="Fecha de cierre (YYYY-MM-DD o DD/MM/YYYY)")
     # Campos v2 canónicos
+    pase_caja_general: Optional[Union[int, float]] = Field(default=None, ge=0)
     efectivo_contado_cajon: Optional[Union[int, float]] = Field(default=None, ge=0)
     cambio_dejado_cajon: Optional[Union[int, float]] = Field(default=None, ge=0)
     caja_general_real: Optional[Union[int, float]] = Field(default=None, ge=0)
     transferencias_reales: Optional[Union[int, float]] = Field(default=None, ge=0)
     cambio_inicial_manual: Optional[Union[int, float]] = Field(default=None, ge=0)
     caja_general_anterior_manual: Optional[Union[int, float]] = Field(default=None, ge=0)
+    saldo_digital_anterior_manual: Optional[Union[int, float]] = Field(default=None)
     responsable: Optional[str] = None
     observaciones: Optional[str] = ""
     # Aliases / campos legacy para retrocompatibilidad

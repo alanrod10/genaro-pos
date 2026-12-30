@@ -2956,15 +2956,23 @@ function normalizarMontoCierreWorker(valor) {
   return Number.isInteger(rounded) ? rounded : rounded;
 }
 
-function parseMontoNoNegativoWorker(valor, campo) {
+function parseMontoFinitoWorker(valor, campo) {
   if (valor === null || valor === undefined || valor === "") {
     throw new Error(`INVALID_INPUT: ${campo} es obligatorio.`);
   }
   const num = Number(valor);
-  if (!Number.isFinite(num) || num < 0) {
-    throw new Error(`INVALID_INPUT: ${campo} debe ser un número >= 0.`);
+  if (!Number.isFinite(num)) {
+    throw new Error(`INVALID_INPUT: ${campo} debe ser un número válido.`);
   }
   return normalizarMontoCierreWorker(num);
+}
+
+function parseMontoNoNegativoWorker(valor, campo) {
+  const num = parseMontoFinitoWorker(valor, campo);
+  if (num < 0) {
+    throw new Error(`INVALID_INPUT: ${campo} debe ser un número >= 0.`);
+  }
+  return num;
 }
 
 export async function registrarGastoIdempotente(client, { gasto, usuario, idempotencyKey = null }) {
@@ -3309,6 +3317,12 @@ function mapearFilaCierreWorker(c) {
   const transfReales = esV2 ? normalizarMontoCierreWorker(c.transferencias_reales) : 0;
   const difTransf = esV2 ? normalizarMontoCierreWorker(c.diferencia_transferencias) : 0;
   const netoDigital = esV2 ? normalizarMontoCierreWorker(c.neto_digital_dia) : bancoLegacy;
+  const saldoDigitalEsp = esV2
+    ? normalizarMontoCierreWorker(transfReales - difTransf)
+    : netoDigital;
+  const saldoDigitalAnt = esV2
+    ? normalizarMontoCierreWorker(saldoDigitalEsp - netoDigital)
+    : 0;
   const difTotal = esV2 ? normalizarMontoCierreWorker(difCajon + difCg + difTransf) : difLegacy;
   const totalVentasDr = normalizarMontoCierreWorker(ventasEfvoDr + ventasTransfDr);
   const actor = String(c.cerrado_por || "sistema");
@@ -3338,6 +3352,8 @@ function mapearFilaCierreWorker(c) {
     transferencias_reales: transfReales,
     diferencia_transferencias: difTransf,
     neto_digital_dia: netoDigital,
+    saldo_digital_anterior: saldoDigitalAnt,
+    saldo_digital_esperado: saldoDigitalEsp,
     diferencia_total: difTotal,
     es_cierre_v2: esV2,
     responsable: actor,
@@ -3396,7 +3412,7 @@ export async function calcularArqueoDiario(client, fechaStr = null) {
         args: [fechaJujuy],
       },
       {
-        sql: `SELECT fecha, cambio_dejado_cajon, caja_general_real
+        sql: `SELECT fecha, cambio_dejado_cajon, caja_general_real, transferencias_reales
               FROM cierres_diarios
               WHERE fecha < ? AND es_cierre_v2 = 1
               ORDER BY fecha DESC, id DESC
@@ -3454,12 +3470,15 @@ export async function calcularArqueoDiario(client, fechaStr = null) {
   const fechaCierreAnterior = prevRow ? String(prevRow.fecha) : null;
   let cambioInicial = 0;
   let cajaGeneralAnterior = 0;
+  let saldoDigitalAnterior = 0;
   if (prevRow) {
     cambioInicial = normalizarMontoCierreWorker(prevRow.cambio_dejado_cajon);
     cajaGeneralAnterior = normalizarMontoCierreWorker(prevRow.caja_general_real);
+    saldoDigitalAnterior = normalizarMontoCierreWorker(prevRow.transferencias_reales);
   } else if (cierreExistente && cierreExistente.es_cierre_v2 === 1) {
     cambioInicial = normalizarMontoCierreWorker(cierreExistente.cambio_inicial);
     cajaGeneralAnterior = normalizarMontoCierreWorker(cierreExistente.caja_general_anterior);
+    saldoDigitalAnterior = normalizarMontoCierreWorker(cierreExistente.saldo_digital_anterior);
   }
 
   const efectivoEsperadoCajon = normalizarMontoCierreWorker(
@@ -3474,6 +3493,9 @@ export async function calcularArqueoDiario(client, fechaStr = null) {
   );
   const netoDigitalDia = normalizarMontoCierreWorker(
     ventasTransf - comprasTransferencia - gastosTransf
+  );
+  const saldoDigitalEsperado = normalizarMontoCierreWorker(
+    saldoDigitalAnterior + netoDigitalDia
   );
 
   return {
@@ -3493,12 +3515,14 @@ export async function calcularArqueoDiario(client, fechaStr = null) {
     // Arrastre entre días
     cambio_inicial: cambioInicial,
     caja_general_anterior: cajaGeneralAnterior,
+    saldo_digital_anterior: saldoDigitalAnterior,
     tiene_cierre_anterior: tieneCierreAnterior,
     fecha_cierre_anterior: fechaCierreAnterior,
     // Totales base
     efectivo_esperado_cajon: efectivoEsperadoCajon,
     caja_general_esperada: cajaGeneralEsperada,
     neto_digital_dia: netoDigitalDia,
+    saldo_digital_esperado: saldoDigitalEsperado,
     cierre_existente: cierreExistente,
     // Aliases de compatibilidad
     ventas_efvo: ventasEfvo,
@@ -3519,24 +3543,37 @@ export async function calcularArqueoDiario(client, fechaStr = null) {
 export async function registrarCierreDiario(client, payload) {
   const fecha = normalizarFechaIsoJujuy(payload.fecha);
 
-  const contadoRaw =
-    payload.efectivo_contado_cajon !== undefined && payload.efectivo_contado_cajon !== null
-      ? payload.efectivo_contado_cajon
-      : payload.efectivo_contado !== undefined && payload.efectivo_contado !== null
-      ? payload.efectivo_contado
-      : payload.efectivo_real;
-  const efectivoContadoCajon = parseMontoNoNegativoWorker(contadoRaw, "efectivo_contado_cajon");
-
   const cambioDejadoCajon =
     payload.cambio_dejado_cajon !== undefined && payload.cambio_dejado_cajon !== null
       ? parseMontoNoNegativoWorker(payload.cambio_dejado_cajon, "cambio_dejado_cajon")
       : 0;
+
+  let paseCajaGeneral;
+  let efectivoContadoCajon;
+  if (
+    payload.pase_caja_general !== undefined &&
+    payload.pase_caja_general !== null &&
+    payload.pase_caja_general !== ""
+  ) {
+    paseCajaGeneral = parseMontoNoNegativoWorker(payload.pase_caja_general, "pase_caja_general");
+    efectivoContadoCajon = normalizarMontoCierreWorker(paseCajaGeneral + cambioDejadoCajon);
+  } else {
+    const contadoRaw =
+      payload.efectivo_contado_cajon !== undefined && payload.efectivo_contado_cajon !== null
+        ? payload.efectivo_contado_cajon
+        : payload.efectivo_contado !== undefined && payload.efectivo_contado !== null
+        ? payload.efectivo_contado
+        : payload.efectivo_real;
+    efectivoContadoCajon = parseMontoNoNegativoWorker(contadoRaw, "efectivo_contado_cajon");
+    paseCajaGeneral = normalizarMontoCierreWorker(efectivoContadoCajon - cambioDejadoCajon);
+  }
 
   // Batch 1 (read): recálculo autoritativo de métricas del día y cierre previo
   const arqueo = await calcularArqueoDiario(client, fecha);
 
   let cambioInicial = arqueo.cambio_inicial;
   let cajaGeneralAnterior = arqueo.caja_general_anterior;
+  let saldoDigitalAnterior = arqueo.saldo_digital_anterior;
   if (!arqueo.tiene_cierre_anterior) {
     if (payload.cambio_inicial_manual !== undefined && payload.cambio_inicial_manual !== null) {
       cambioInicial = parseMontoNoNegativoWorker(
@@ -3551,6 +3588,16 @@ export async function registrarCierreDiario(client, payload) {
       cajaGeneralAnterior = parseMontoNoNegativoWorker(
         payload.caja_general_anterior_manual,
         "caja_general_anterior_manual"
+      );
+    }
+    if (
+      payload.saldo_digital_anterior_manual !== undefined &&
+      payload.saldo_digital_anterior_manual !== null &&
+      payload.saldo_digital_anterior_manual !== ""
+    ) {
+      saldoDigitalAnterior = parseMontoFinitoWorker(
+        payload.saldo_digital_anterior_manual,
+        "saldo_digital_anterior_manual"
       );
     }
   }
@@ -3569,9 +3616,6 @@ export async function registrarCierreDiario(client, payload) {
   const diferenciaCajon = normalizarMontoCierreWorker(
     efectivoContadoCajon - efectivoEsperadoCajon
   );
-  const paseCajaGeneral = normalizarMontoCierreWorker(
-    efectivoContadoCajon - cambioDejadoCajon
-  );
   const cajaGeneralEsperada = normalizarMontoCierreWorker(
     cajaGeneralAnterior + paseCajaGeneral - comprasEf - gastosCg
   );
@@ -3587,12 +3631,15 @@ export async function registrarCierreDiario(client, payload) {
   const netoDigitalDia = normalizarMontoCierreWorker(
     ventasTransf - comprasTr - gastosTr
   );
+  const saldoDigitalEsperado = normalizarMontoCierreWorker(
+    saldoDigitalAnterior + netoDigitalDia
+  );
   const transferenciasReales =
     payload.transferencias_reales !== undefined && payload.transferencias_reales !== null
       ? parseMontoNoNegativoWorker(payload.transferencias_reales, "transferencias_reales")
-      : ventasTransf;
+      : Math.max(0, saldoDigitalEsperado);
   const diferenciaTransferencias = normalizarMontoCierreWorker(
-    transferenciasReales - ventasTransf
+    transferenciasReales - saldoDigitalEsperado
   );
 
   const gastosEfvoTotal = normalizarMontoCierreWorker(gastosCd + gastosCg);
@@ -3736,10 +3783,15 @@ export async function listarCierres(client, limitOrOpts = 30, offsetArg = 0) {
 
 export async function obtenerCierrePorFecha(client, fecha) {
   const fechaIso = normalizarFechaIsoJujuy(fecha);
-  const rs = await client.execute({
-    sql: "SELECT * FROM cierres_diarios WHERE fecha = ? LIMIT 1;",
-    args: [fechaIso],
-  });
+  const [rs] = await client.batch(
+    [
+      {
+        sql: "SELECT * FROM cierres_diarios WHERE fecha = ? LIMIT 1;",
+        args: [fechaIso],
+      },
+    ],
+    "read"
+  );
   if (rs.rows.length === 0) return null;
   return mapearFilaCierreWorker(rs.rows[0]);
 }

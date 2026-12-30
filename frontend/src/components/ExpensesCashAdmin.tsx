@@ -50,6 +50,110 @@ function renderInBodyPortal(node: React.ReactNode): React.ReactPortal | null {
   return createPortal(node, document.body);
 }
 
+interface FieldHelpTooltipProps {
+  id: string;
+  fieldTitle: string;
+  text: string;
+  testIdPrefix: string;
+}
+
+const FieldHelpTooltip: React.FC<FieldHelpTooltipProps> = ({
+  id,
+  fieldTitle,
+  text,
+  testIdPrefix,
+}) => {
+  const [pinnedByClick, setPinnedByClick] = useState<boolean>(false);
+  const [isHovered, setIsHovered] = useState<boolean>(false);
+  const [isKeyboardFocused, setIsKeyboardFocused] = useState<boolean>(false);
+  const pointerDownRef = useRef<boolean>(false);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  const isOpen = pinnedByClick || isHovered || isKeyboardFocused;
+
+  useEffect(() => {
+    if (!pinnedByClick && !isKeyboardFocused) return;
+    const handlePointerDownOutside = (ev: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(ev.target as Node)) {
+        setPinnedByClick(false);
+        setIsKeyboardFocused(false);
+      }
+    };
+    const handleEscape = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        setPinnedByClick(false);
+        setIsKeyboardFocused(false);
+        setIsHovered(false);
+      }
+    };
+    document.addEventListener("mousedown", handlePointerDownOutside);
+    window.addEventListener("keydown", handleEscape);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDownOutside);
+      window.removeEventListener("keydown", handleEscape);
+    };
+  }, [pinnedByClick, isKeyboardFocused]);
+
+  return (
+    <div
+      ref={containerRef}
+      className="inline-flex items-center shrink-0"
+      onMouseEnter={() => setIsHovered(true)}
+      onMouseLeave={() => setIsHovered(false)}
+    >
+      <button
+        type="button"
+        aria-label={`Ayuda sobre ${fieldTitle}`}
+        aria-expanded={isOpen}
+        aria-controls={isOpen ? id : undefined}
+        onMouseDown={() => {
+          pointerDownRef.current = true;
+        }}
+        onFocus={() => {
+          if (!pointerDownRef.current) {
+            setIsKeyboardFocused(true);
+          }
+        }}
+        onBlur={() => {
+          pointerDownRef.current = false;
+          setIsKeyboardFocused(false);
+        }}
+        onClick={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          pointerDownRef.current = false;
+          setPinnedByClick((prev) => {
+            const next = !prev;
+            if (!next) {
+              setIsHovered(false);
+              setIsKeyboardFocused(false);
+            }
+            return next;
+          });
+        }}
+        className={`w-5 h-5 rounded-full border border-solid inline-flex items-center justify-center text-[11px] font-extrabold leading-none transition-colors cursor-pointer select-none ${
+          isOpen
+            ? "border-[var(--terracotta)] bg-[var(--terracotta)] text-white"
+            : "border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--terracotta)] hover:text-[var(--text-primary)]"
+        }`}
+        data-testid={`tooltip-btn-${testIdPrefix}`}
+      >
+        ?
+      </button>
+      {isOpen && (
+        <div
+          id={id}
+          role="tooltip"
+          className="absolute left-0 right-0 bottom-full mb-2 z-30 rounded-xl border border-solid border-[var(--border-strong)] bg-[var(--bg-card)] px-3 py-2.5 text-xs font-medium leading-relaxed text-[var(--text-primary)] shadow-xl"
+          data-testid={`tooltip-content-${testIdPrefix}`}
+        >
+          {text}
+        </div>
+      )}
+    </div>
+  );
+};
+
 interface DiffBadgeInfo {
   text: string;
   className: string;
@@ -139,10 +243,11 @@ export const ExpensesCashAdmin: React.FC<ExpensesCashAdminProps> = ({
   // Saldos iniciales manuales (solo editables si !tiene_cierre_anterior)
   const [cambioInicialManualStr, setCambioInicialManualStr] = useState<string>("0");
   const [cajaGeneralAnteriorManualStr, setCajaGeneralAnteriorManualStr] = useState<string>("0");
+  const [saldoDigitalAnteriorManualStr, setSaldoDigitalAnteriorManualStr] = useState<string>("0");
 
-  // Declaración real del día (4 campos)
-  const [efectivoContadoStr, setEfectivoContadoStr] = useState<string>("");
-  const [cambioDejadoStr, setCambioDejadoStr] = useState<string>("");
+  // Declaración real del día (4 cuadros)
+  const [paseCajaGeneralInput, setPaseCajaGeneralInput] = useState<string>("");
+  const [cambioDejadoInput, setCambioDejadoInput] = useState<string>("");
   const [cajaGeneralRealStr, setCajaGeneralRealStr] = useState<string>("");
   const [transferenciasRealesStr, setTransferenciasRealesStr] = useState<string>("");
 
@@ -250,11 +355,12 @@ export const ExpensesCashAdmin: React.FC<ExpensesCashAdminProps> = ({
         if (!arq.tiene_cierre_anterior) {
           setCambioInicialManualStr(String(arq.cambio_inicial ?? 0));
           setCajaGeneralAnteriorManualStr(String(arq.caja_general_anterior ?? 0));
+          setSaldoDigitalAnteriorManualStr(String(arq.saldo_digital_anterior ?? 0));
         }
 
         if (existente && existente.es_cierre_v2 === 1) {
-          setEfectivoContadoStr(String(existente.efectivo_contado_cajon ?? 0));
-          setCambioDejadoStr(String(existente.cambio_dejado_cajon ?? 0));
+          setPaseCajaGeneralInput(String(existente.pase_caja_general ?? 0));
+          setCambioDejadoInput(String(existente.cambio_dejado_cajon ?? 0));
           setCajaGeneralRealStr(String(existente.caja_general_real ?? 0));
           setTransferenciasRealesStr(String(existente.transferencias_reales ?? 0));
           setObservacionesCierre(existente.observaciones || "");
@@ -265,14 +371,14 @@ export const ExpensesCashAdmin: React.FC<ExpensesCashAdminProps> = ({
             }
           }
         } else if (existente) {
-          setEfectivoContadoStr(String(existente.efectivo_contado ?? 0));
-          setCambioDejadoStr("0");
+          setPaseCajaGeneralInput(String(existente.efectivo_contado ?? 0));
+          setCambioDejadoInput("0");
           setCajaGeneralRealStr("");
           setTransferenciasRealesStr("");
           setObservacionesCierre(existente.observaciones || "");
         } else {
-          setEfectivoContadoStr("");
-          setCambioDejadoStr("");
+          setPaseCajaGeneralInput("");
+          setCambioDejadoInput("");
           setCajaGeneralRealStr("");
           setTransferenciasRealesStr("");
           setObservacionesCierre("");
@@ -502,6 +608,12 @@ export const ExpensesCashAdmin: React.FC<ExpensesCashAdminProps> = ({
     return Math.max(0, parseOptionalInputNum(cajaGeneralAnteriorManualStr) ?? 0);
   }, [arqueo, cajaGeneralAnteriorManualStr]);
 
+  const saldoDigitalAnteriorEfectivo = useMemo(() => {
+    if (!arqueo) return 0;
+    if (arqueo.tiene_cierre_anterior) return round2(arqueo.saldo_digital_anterior ?? 0);
+    return parseOptionalInputNum(saldoDigitalAnteriorManualStr) ?? 0;
+  }, [arqueo, saldoDigitalAnteriorManualStr]);
+
   const efectivoEsperadoCajonLive = useMemo(() => {
     if (!arqueo) return 0;
     return round2(
@@ -509,13 +621,13 @@ export const ExpensesCashAdmin: React.FC<ExpensesCashAdminProps> = ({
     );
   }, [arqueo, cambioInicialEfectivo]);
 
-  const contadoCajonNum = useMemo(
-    () => parseOptionalInputNum(efectivoContadoStr),
-    [efectivoContadoStr]
+  const paseCajaGeneralNum = useMemo(
+    () => parseOptionalInputNum(paseCajaGeneralInput),
+    [paseCajaGeneralInput]
   );
   const cambioDejadoNum = useMemo(
-    () => parseOptionalInputNum(cambioDejadoStr),
-    [cambioDejadoStr]
+    () => parseOptionalInputNum(cambioDejadoInput),
+    [cambioDejadoInput]
   );
   const cajaGeneralRealNum = useMemo(
     () => parseOptionalInputNum(cajaGeneralRealStr),
@@ -526,16 +638,20 @@ export const ExpensesCashAdmin: React.FC<ExpensesCashAdminProps> = ({
     [transferenciasRealesStr]
   );
 
-  const diferenciaCajonLive = useMemo(() => {
-    if (contadoCajonNum === null) return null;
-    return round2(contadoCajonNum - efectivoEsperadoCajonLive);
-  }, [contadoCajonNum, efectivoEsperadoCajonLive]);
+  const paseCajaGeneralLive = useMemo(
+    () => round2(paseCajaGeneralNum ?? 0),
+    [paseCajaGeneralNum]
+  );
 
-  const paseCajaGeneralLive = useMemo(() => {
-    if (contadoCajonNum === null) return 0;
-    const cambio = cambioDejadoNum ?? 0;
-    return round2(contadoCajonNum - cambio);
-  }, [contadoCajonNum, cambioDejadoNum]);
+  const efectivoContadoCajonLive = useMemo(
+    () => round2((paseCajaGeneralNum ?? 0) + (cambioDejadoNum ?? 0)),
+    [paseCajaGeneralNum, cambioDejadoNum]
+  );
+
+  const diferenciaCajonLive = useMemo(() => {
+    if (paseCajaGeneralNum === null && cambioDejadoNum === null) return null;
+    return round2(efectivoContadoCajonLive - efectivoEsperadoCajonLive);
+  }, [paseCajaGeneralNum, cambioDejadoNum, efectivoContadoCajonLive, efectivoEsperadoCajonLive]);
 
   const cajaGeneralEsperadaLive = useMemo(() => {
     if (!arqueo) return 0;
@@ -552,11 +668,6 @@ export const ExpensesCashAdmin: React.FC<ExpensesCashAdminProps> = ({
     return round2(cajaGeneralRealNum - cajaGeneralEsperadaLive);
   }, [cajaGeneralRealNum, cajaGeneralEsperadaLive]);
 
-  const diferenciaTransferenciasLive = useMemo(() => {
-    if (!arqueo || transferenciasRealesNum === null) return null;
-    return round2(transferenciasRealesNum - arqueo.ventas_transferencia_drugstore);
-  }, [arqueo, transferenciasRealesNum]);
-
   const netoDigitalDiaLive = useMemo(() => {
     if (!arqueo) return 0;
     return round2(
@@ -566,14 +677,24 @@ export const ExpensesCashAdmin: React.FC<ExpensesCashAdminProps> = ({
     );
   }, [arqueo]);
 
+  const saldoDigitalEsperadoLive = useMemo(
+    () => round2(saldoDigitalAnteriorEfectivo + netoDigitalDiaLive),
+    [saldoDigitalAnteriorEfectivo, netoDigitalDiaLive]
+  );
+
+  const diferenciaTransferenciasLive = useMemo(() => {
+    if (!arqueo || transferenciasRealesNum === null) return null;
+    return round2(transferenciasRealesNum - saldoDigitalEsperadoLive);
+  }, [arqueo, transferenciasRealesNum, saldoDigitalEsperadoLive]);
+
   // ============================================================================
   // GUARDAR CIERRE DIARIO 100% DRUGSTORE
   // ============================================================================
   const handleConfirmCierre = async () => {
     if (!arqueo || submittingCierreRef.current || isSavingCierre) return;
 
-    if (contadoCajonNum === null || contadoCajonNum < 0) {
-      onAddToast("Ingresá el Efectivo Contado en Caja Diaria ($).", "warning");
+    if (paseCajaGeneralNum === null || paseCajaGeneralNum < 0) {
+      onAddToast("Ingresá los Billetes Grandes del Cajón ($).", "warning");
       return;
     }
     const cambioDejadoVal = cambioDejadoNum ?? 0;
@@ -582,11 +703,11 @@ export const ExpensesCashAdmin: React.FC<ExpensesCashAdminProps> = ({
       return;
     }
     if (cajaGeneralRealNum === null || cajaGeneralRealNum < 0) {
-      onAddToast("Ingresá el Efectivo Real en Caja General ($).", "warning");
+      onAddToast("Ingresá el Efectivo Total en Caja General ($).", "warning");
       return;
     }
     if (transferenciasRealesNum === null || transferenciasRealesNum < 0) {
-      onAddToast("Ingresá las Transferencias Reales Recibidas ($).", "warning");
+      onAddToast("Ingresá el Saldo Real en Cuenta (Banco / MP) ($).", "warning");
       return;
     }
 
@@ -594,10 +715,12 @@ export const ExpensesCashAdmin: React.FC<ExpensesCashAdminProps> = ({
     setIsSavingCierre(true);
     const api = getApiClient();
     try {
+      const efectivoContadoCalculado = round2(paseCajaGeneralNum + cambioDejadoVal);
       const payload: CierreDiarioInput = {
         fecha: fechaArqueo,
-        efectivo_contado_cajon: contadoCajonNum,
+        pase_caja_general: paseCajaGeneralNum,
         cambio_dejado_cajon: cambioDejadoVal,
+        efectivo_contado_cajon: efectivoContadoCalculado,
         caja_general_real: cajaGeneralRealNum,
         transferencias_reales: transferenciasRealesNum,
         responsable: cerradoPor,
@@ -608,6 +731,7 @@ export const ExpensesCashAdmin: React.FC<ExpensesCashAdminProps> = ({
       if (!arqueo.tiene_cierre_anterior) {
         payload.cambio_inicial_manual = cambioInicialEfectivo;
         payload.caja_general_anterior_manual = cajaGeneralAnteriorEfectiva;
+        payload.saldo_digital_anterior_manual = saldoDigitalAnteriorEfectivo;
       }
 
       const res = await api.registrarCierreDiario(payload);
@@ -652,9 +776,9 @@ export const ExpensesCashAdmin: React.FC<ExpensesCashAdminProps> = ({
     diferenciaCajaGeneralLive !== null
       ? buildDiffBadge("Dif. Caja Gral", diferenciaCajaGeneralLive)
       : null;
-  const difDigitalBadge =
+  const difCuentaBadge =
     diferenciaTransferenciasLive !== null
-      ? buildDiffBadge("Dif. Digital", diferenciaTransferenciasLive)
+      ? buildDiffBadge("Dif. Cuenta", diferenciaTransferenciasLive)
       : null;
 
   return (
@@ -1356,14 +1480,14 @@ export const ExpensesCashAdmin: React.FC<ExpensesCashAdminProps> = ({
               </div>
             </section>
 
-            {/* TARJETA 3: TRANSFERENCIAS (DIGITAL DRUGSTORE) */}
+            {/* TARJETA 3: TRANSFERENCIAS (BANCO / MP) */}
             <section
               className="flex flex-col rounded-2xl border border-solid border-[var(--border-color)] bg-[var(--bg-card)] shadow-sm overflow-hidden"
               data-testid="card-transferencias-drugstore"
             >
               <div className="px-4 py-3 border-b border-solid border-[var(--border-color)] bg-[var(--bg-secondary)] flex items-center justify-between gap-2">
                 <h4 className="m-0 text-sm font-extrabold tracking-wide text-[var(--text-primary)]">
-                  📱 Transferencias (Digital Drugstore)
+                  📱 Transferencias (Banco / MP)
                 </h4>
                 <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full border border-solid border-[var(--accent-purple-border)] bg-[var(--accent-purple-soft)] text-[var(--accent-purple)] whitespace-nowrap">
                   Banco / MP
@@ -1372,12 +1496,41 @@ export const ExpensesCashAdmin: React.FC<ExpensesCashAdminProps> = ({
 
               <div className="p-4 flex-1 flex flex-col justify-between gap-3 text-sm">
                 <div className="space-y-2.5">
-                  <div className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl border border-solid border-[var(--accent-green-border)] bg-[var(--accent-green-soft)]">
-                    <span className="font-semibold text-[var(--accent-green-text)]">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex flex-col">
+                      <span className="text-[var(--text-secondary)]">Saldo anterior</span>
+                      <span className="text-[11px] text-[var(--text-muted)]">
+                        {arqueo?.tiene_cierre_anterior
+                          ? `Del cierre ${arqueo.fecha_cierre_anterior || "anterior"}`
+                          : "1° cierre (editable)"}
+                      </span>
+                    </div>
+                    {arqueo && !arqueo.tiene_cierre_anterior ? (
+                      <input
+                        type="number"
+                        step="any"
+                        aria-label="Saldo anterior Transferencias manual"
+                        className="w-28 px-2.5 py-1.5 rounded-lg border border-solid border-[var(--terracotta-border)] bg-[var(--bg-input)] text-[var(--text-primary)] text-right font-bold tabular-nums text-sm"
+                        value={saldoDigitalAnteriorManualStr}
+                        onChange={(e) => setSaldoDigitalAnteriorManualStr(e.target.value)}
+                        data-testid="input-saldo-digital-anterior-manual"
+                      />
+                    ) : (
+                      <strong
+                        className="tabular-nums text-[var(--text-primary)]"
+                        data-testid="val-saldo-digital-anterior"
+                      >
+                        ${formatMoney(saldoDigitalAnteriorEfectivo)}
+                      </strong>
+                    )}
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--text-secondary)]">
                       (+) Ventas por Transferencia
                     </span>
                     <strong
-                      className="text-base font-extrabold tabular-nums text-[var(--text-primary)]"
+                      className="tabular-nums text-[var(--accent-green-text)]"
                       data-testid="val-ventas-transf-drugstore"
                     >
                       ${formatMoney(arqueo?.ventas_transferencia_drugstore || 0)}
@@ -1409,16 +1562,29 @@ export const ExpensesCashAdmin: React.FC<ExpensesCashAdminProps> = ({
                   </div>
                 </div>
 
-                <div className="pt-3 border-t border-solid border-[var(--border-subtle)] flex items-center justify-between gap-2 rounded-xl px-3 py-2.5 bg-[var(--accent-purple-soft)] border border-[var(--accent-purple-border)]">
-                  <span className="font-bold text-xs uppercase tracking-wide text-[var(--accent-purple)]">
-                    Neto Digital del Día
-                  </span>
-                  <strong
-                    className="text-lg font-black tabular-nums text-[var(--text-primary)]"
-                    data-testid="val-neto-digital-dia"
-                  >
-                    ${formatMoney(netoDigitalDiaLive)}
-                  </strong>
+                <div className="pt-2.5 border-t border-solid border-[var(--border-subtle)] flex flex-col gap-1 rounded-xl px-3 py-2.5 bg-[var(--accent-purple-soft)] border border-[var(--accent-purple-border)]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-xs uppercase tracking-wide text-[var(--accent-purple)]">
+                      Saldo Esperado en Cuenta
+                    </span>
+                    <strong
+                      className="text-lg font-black tabular-nums text-[var(--text-primary)]"
+                      data-testid="val-saldo-digital-esperado"
+                    >
+                      ${formatMoney(saldoDigitalEsperadoLive)}
+                    </strong>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
+                    <span>Movimiento neto del día:</span>
+                    <span
+                      className="font-semibold tabular-nums"
+                      data-testid="val-neto-digital-dia"
+                    >
+                      {netoDigitalDiaLive >= 0
+                        ? `+$${formatMoney(netoDigitalDiaLive)}`
+                        : `-$${formatMoney(Math.abs(netoDigitalDiaLive))}`}
+                    </span>
+                  </div>
                 </div>
               </div>
             </section>
@@ -1437,76 +1603,44 @@ export const ExpensesCashAdmin: React.FC<ExpensesCashAdminProps> = ({
                   🔒 Declaración Real y Cierre del Día
                 </h3>
                 <p className="m-0 mt-0.5 text-xs text-[var(--text-secondary)]">
-                  Cargá los importes reales contados al cierre. El cambio dejado y el real de Caja
-                  General se arrastran automáticamente al día siguiente.
+                  Cargá los importes reales al cierre. El cambio dejado, la Caja General real y el
+                  saldo real en cuenta pasan automáticamente al día siguiente.
                 </p>
               </div>
             </div>
 
-            {/* Grid de 4 campos con feedback en vivo */}
+            {/* Grid de 4 cuadros claros + Tooltip ? en cada uno */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-              {/* Campo 1: Efectivo Contado en Caja Diaria */}
+              {/* Cuadro 1: Billetes Grandes del Cajón ($) */}
               <div className="flex flex-col gap-1.5 rounded-xl border border-solid border-[var(--border-subtle)] bg-[var(--bg-secondary)] p-3.5">
-                <label
-                  htmlFor="input-efectivo-contado-cajon"
-                  className="text-xs font-bold text-[var(--text-primary)]"
-                >
-                  Efectivo Contado en Caja Diaria ($)
-                </label>
+                <div className="relative flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="input-pase-caja-general"
+                    className="text-xs font-bold text-[var(--text-primary)]"
+                  >
+                    Billetes Grandes del Cajón ($)
+                  </label>
+                  <FieldHelpTooltip
+                    id="tooltip-pase-caja-general"
+                    fieldTitle="Billetes Grandes del Cajón ($)"
+                    text="Ingresá únicamente los billetes grandes que retirás del cajón para pasar a la Caja General. No incluyas billetes chicos de cambio."
+                    testIdPrefix="pase-caja-general"
+                  />
+                </div>
                 <span className="text-[11px] text-[var(--text-muted)]">
-                  Total billetes y monedas en cajón
+                  Solo $500 o más (sin contar $200, $100 ni $50)
                 </span>
                 <input
-                  id="input-efectivo-contado-cajon"
+                  id="input-pase-caja-general"
                   type="number"
                   inputMode="decimal"
                   min="0"
                   step="any"
                   className="w-full px-3 py-2.5 rounded-xl border border-solid border-[var(--border-color)] bg-[var(--bg-input)] text-[var(--text-primary)] text-base font-extrabold tabular-nums focus:outline-none focus:border-[var(--terracotta)]"
                   placeholder="0"
-                  value={efectivoContadoStr}
-                  onChange={(e) => setEfectivoContadoStr(e.target.value)}
-                  data-testid="input-efectivo-contado-cajon"
-                />
-                {difCajonBadge ? (
-                  <div
-                    className={`mt-1 px-2.5 py-1.5 rounded-lg border border-solid text-xs font-bold tabular-nums ${difCajonBadge.className}`}
-                    data-testid="badge-dif-cajon"
-                  >
-                    {difCajonBadge.text}
-                  </div>
-                ) : (
-                  <div
-                    className="mt-1 px-2.5 py-1.5 rounded-lg border border-solid border-[var(--border-subtle)] bg-[var(--bg-card)] text-xs text-[var(--text-muted)] tabular-nums"
-                    data-testid="badge-dif-cajon"
-                  >
-                    Esperado: ${formatMoney(efectivoEsperadoCajonLive)}
-                  </div>
-                )}
-              </div>
-
-              {/* Campo 2: Cambio que queda en Cajón */}
-              <div className="flex flex-col gap-1.5 rounded-xl border border-solid border-[var(--border-subtle)] bg-[var(--bg-secondary)] p-3.5">
-                <label
-                  htmlFor="input-cambio-dejado-cajon"
-                  className="text-xs font-bold text-[var(--text-primary)]"
-                >
-                  Cambio que queda en Cajón ($)
-                </label>
-                <span className="text-[11px] text-[var(--text-muted)]">
-                  Billetes chicos $200, $100, $50
-                </span>
-                <input
-                  id="input-cambio-dejado-cajon"
-                  type="number"
-                  inputMode="decimal"
-                  min="0"
-                  step="any"
-                  className="w-full px-3 py-2.5 rounded-xl border border-solid border-[var(--border-color)] bg-[var(--bg-input)] text-[var(--text-primary)] text-base font-extrabold tabular-nums focus:outline-none focus:border-[var(--terracotta)]"
-                  placeholder="0"
-                  value={cambioDejadoStr}
-                  onChange={(e) => setCambioDejadoStr(e.target.value)}
-                  data-testid="input-cambio-dejado-cajon"
+                  value={paseCajaGeneralInput}
+                  onChange={(e) => setPaseCajaGeneralInput(e.target.value)}
+                  data-testid="input-pase-caja-general"
                 />
                 <div
                   className="mt-1 px-2.5 py-1.5 rounded-lg border border-solid border-[var(--accent-blue-border)] bg-[var(--accent-blue-soft)] text-[var(--accent-blue-text)] text-xs font-bold tabular-nums"
@@ -1516,16 +1650,80 @@ export const ExpensesCashAdmin: React.FC<ExpensesCashAdminProps> = ({
                 </div>
               </div>
 
-              {/* Campo 3: Efectivo Real en Caja General */}
+              {/* Cuadro 2: Cambio que queda en Cajón ($) */}
               <div className="flex flex-col gap-1.5 rounded-xl border border-solid border-[var(--border-subtle)] bg-[var(--bg-secondary)] p-3.5">
-                <label
-                  htmlFor="input-caja-general-real"
-                  className="text-xs font-bold text-[var(--text-primary)]"
-                >
-                  Efectivo Real en Caja General ($)
-                </label>
+                <div className="relative flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="input-cambio-dejado-cajon"
+                    className="text-xs font-bold text-[var(--text-primary)]"
+                  >
+                    Cambio que queda en Cajón ($)
+                  </label>
+                  <FieldHelpTooltip
+                    id="tooltip-cambio-dejado"
+                    fieldTitle="Cambio que queda en Cajón ($)"
+                    text="Es el cambio chico que dejás en el cajón para arrancar mañana. El sistema suma Billetes Grandes + Cambio para calcular el Total del Cajón y verificar si sobró o faltó."
+                    testIdPrefix="cambio-dejado"
+                  />
+                </div>
                 <span className="text-[11px] text-[var(--text-muted)]">
-                  Saldo real en reserva tras el pase
+                  Solo billetes chicos ($200, $100, $50) y monedas
+                </span>
+                <input
+                  id="input-cambio-dejado-cajon"
+                  type="number"
+                  inputMode="decimal"
+                  min="0"
+                  step="any"
+                  className="w-full px-3 py-2.5 rounded-xl border border-solid border-[var(--border-color)] bg-[var(--bg-input)] text-[var(--text-primary)] text-base font-extrabold tabular-nums focus:outline-none focus:border-[var(--terracotta)]"
+                  placeholder="0"
+                  value={cambioDejadoInput}
+                  onChange={(e) => setCambioDejadoInput(e.target.value)}
+                  data-testid="input-cambio-dejado-cajon"
+                />
+                <div className="mt-1 flex flex-col gap-1">
+                  <div
+                    className="px-2.5 py-1 rounded-lg border border-solid border-[var(--border-subtle)] bg-[var(--bg-card)] text-[11px] font-semibold text-[var(--text-secondary)] tabular-nums"
+                    data-testid="badge-total-cajon"
+                  >
+                    Total Cajón: ${formatMoney(efectivoContadoCajonLive)}
+                  </div>
+                  {difCajonBadge ? (
+                    <div
+                      className={`px-2.5 py-1.5 rounded-lg border border-solid text-xs font-bold tabular-nums ${difCajonBadge.className}`}
+                      data-testid="badge-dif-cajon"
+                    >
+                      {difCajonBadge.text}
+                    </div>
+                  ) : (
+                    <div
+                      className="px-2.5 py-1.5 rounded-lg border border-solid border-[var(--border-subtle)] bg-[var(--bg-card)] text-xs text-[var(--text-muted)] tabular-nums"
+                      data-testid="badge-dif-cajon"
+                    >
+                      Esperado: ${formatMoney(efectivoEsperadoCajonLive)}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Cuadro 3: Efectivo Total en Caja General ($) */}
+              <div className="flex flex-col gap-1.5 rounded-xl border border-solid border-[var(--border-subtle)] bg-[var(--bg-secondary)] p-3.5">
+                <div className="relative flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="input-caja-general-real"
+                    className="text-xs font-bold text-[var(--text-primary)]"
+                  >
+                    Efectivo Total en Caja General ($)
+                  </label>
+                  <FieldHelpTooltip
+                    id="tooltip-caja-general-real"
+                    fieldTitle="Efectivo Total en Caja General ($)"
+                    text="Contá todo el efectivo físico que queda guardado en la Caja General después de sumar los billetes grandes de hoy y descontar los pagos del día. Este importe pasa como Saldo anterior mañana."
+                    testIdPrefix="caja-general-real"
+                  />
+                </div>
+                <span className="text-[11px] text-[var(--text-muted)]">
+                  Lo que ya había en reserva + billetes grandes de hoy
                 </span>
                 <input
                   id="input-caja-general-real"
@@ -1539,33 +1737,42 @@ export const ExpensesCashAdmin: React.FC<ExpensesCashAdminProps> = ({
                   onChange={(e) => setCajaGeneralRealStr(e.target.value)}
                   data-testid="input-caja-general-real"
                 />
-                {difCajaGralBadge ? (
+                <div className="mt-1 flex flex-col gap-1">
                   <div
-                    className={`mt-1 px-2.5 py-1.5 rounded-lg border border-solid text-xs font-bold tabular-nums ${difCajaGralBadge.className}`}
-                    data-testid="badge-dif-caja-general"
-                  >
-                    {difCajaGralBadge.text}
-                  </div>
-                ) : (
-                  <div
-                    className="mt-1 px-2.5 py-1.5 rounded-lg border border-solid border-[var(--border-subtle)] bg-[var(--bg-card)] text-xs text-[var(--text-muted)] tabular-nums"
-                    data-testid="badge-dif-caja-general"
+                    className="px-2.5 py-1 rounded-lg border border-solid border-[var(--border-subtle)] bg-[var(--bg-card)] text-[11px] font-semibold text-[var(--text-secondary)] tabular-nums"
+                    data-testid="badge-esperado-caja-general"
                   >
                     Esperado: ${formatMoney(cajaGeneralEsperadaLive)}
                   </div>
-                )}
+                  {difCajaGralBadge && (
+                    <div
+                      className={`px-2.5 py-1.5 rounded-lg border border-solid text-xs font-bold tabular-nums ${difCajaGralBadge.className}`}
+                      data-testid="badge-dif-caja-general"
+                    >
+                      {difCajaGralBadge.text}
+                    </div>
+                  )}
+                </div>
               </div>
 
-              {/* Campo 4: Transferencias Reales Recibidas */}
+              {/* Cuadro 4: Saldo Real en Cuenta (Banco / MP) ($) */}
               <div className="flex flex-col gap-1.5 rounded-xl border border-solid border-[var(--border-subtle)] bg-[var(--bg-secondary)] p-3.5">
-                <label
-                  htmlFor="input-transferencias-reales"
-                  className="text-xs font-bold text-[var(--text-primary)]"
-                >
-                  Transferencias Reales Recibidas ($)
-                </label>
+                <div className="relative flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="input-transferencias-reales"
+                    className="text-xs font-bold text-[var(--text-primary)]"
+                  >
+                    Saldo Real en Cuenta (Banco / MP) ($)
+                  </label>
+                  <FieldHelpTooltip
+                    id="tooltip-transferencias-reales"
+                    fieldTitle="Saldo Real en Cuenta (Banco / MP) ($)"
+                    text="Ingresá el saldo real que figura hoy en la cuenta bancaria o Mercado Pago del drugstore. Se compara contra el Saldo Esperado en Cuenta (saldo de ayer + ventas transf. − pagos transf.) y pasa como Saldo anterior mañana."
+                    testIdPrefix="transferencias-reales"
+                  />
+                </div>
                 <span className="text-[11px] text-[var(--text-muted)]">
-                  Conciliado contra app bancaria / MP
+                  Saldo total actual en tu app bancaria / MP
                 </span>
                 <input
                   id="input-transferencias-reales"
@@ -1579,21 +1786,22 @@ export const ExpensesCashAdmin: React.FC<ExpensesCashAdminProps> = ({
                   onChange={(e) => setTransferenciasRealesStr(e.target.value)}
                   data-testid="input-transferencias-reales"
                 />
-                {difDigitalBadge ? (
+                <div className="mt-1 flex flex-col gap-1">
                   <div
-                    className={`mt-1 px-2.5 py-1.5 rounded-lg border border-solid text-xs font-bold tabular-nums ${difDigitalBadge.className}`}
-                    data-testid="badge-dif-transferencias"
+                    className="px-2.5 py-1 rounded-lg border border-solid border-[var(--border-subtle)] bg-[var(--bg-card)] text-[11px] font-semibold text-[var(--text-secondary)] tabular-nums"
+                    data-testid="badge-esperado-cuenta"
                   >
-                    {difDigitalBadge.text}
+                    Esperado: ${formatMoney(saldoDigitalEsperadoLive)}
                   </div>
-                ) : (
-                  <div
-                    className="mt-1 px-2.5 py-1.5 rounded-lg border border-solid border-[var(--border-subtle)] bg-[var(--bg-card)] text-xs text-[var(--text-muted)] tabular-nums"
-                    data-testid="badge-dif-transferencias"
-                  >
-                    Ventas Transf: ${formatMoney(arqueo?.ventas_transferencia_drugstore || 0)}
-                  </div>
-                )}
+                  {difCuentaBadge && (
+                    <div
+                      className={`px-2.5 py-1.5 rounded-lg border border-solid text-xs font-bold tabular-nums ${difCuentaBadge.className}`}
+                      data-testid="badge-dif-transferencias"
+                    >
+                      {difCuentaBadge.text}
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
 
@@ -1679,10 +1887,10 @@ export const ExpensesCashAdmin: React.FC<ExpensesCashAdminProps> = ({
                     <tr>
                       <th>Fecha</th>
                       <th className="th-number">Ventas Drugstore</th>
+                      <th className="th-number">Billetes Grandes (Pase)</th>
                       <th className="th-number">Cambio Dejado</th>
-                      <th className="th-number">Pase a Caja Gral</th>
                       <th className="th-number">Caja General Real</th>
-                      <th className="th-number">Transf. Reales</th>
+                      <th className="th-number">Saldo Real en Cuenta</th>
                       <th className="th-number">Diferencia Total</th>
                       <th>Responsable</th>
                       <th className="th-actions">Detalle</th>
@@ -1719,10 +1927,10 @@ export const ExpensesCashAdmin: React.FC<ExpensesCashAdminProps> = ({
                           </td>
                           <td className="td-number tabular-nums">${formatMoney(ventasDr)}</td>
                           <td className="td-number tabular-nums">
-                            ${formatMoney(c.cambio_dejado_cajon || 0)}
+                            ${formatMoney(c.pase_caja_general || 0)}
                           </td>
                           <td className="td-number tabular-nums">
-                            ${formatMoney(c.pase_caja_general || 0)}
+                            ${formatMoney(c.cambio_dejado_cajon || 0)}
                           </td>
                           <td className="td-number tabular-nums font-bold">
                             ${formatMoney(c.caja_general_real || 0)}
@@ -1832,13 +2040,25 @@ export const ExpensesCashAdmin: React.FC<ExpensesCashAdminProps> = ({
                       </strong>
                     </div>
                     <div className="pt-2 border-t border-solid border-[var(--border-subtle)] flex justify-between">
-                      <span className="text-[var(--text-secondary)]">Esperado Cajón:</span>
+                      <span className="text-[var(--text-secondary)]">Esperado en Cajón:</span>
                       <strong className="tabular-nums">
                         ${formatMoney(detalleCierreModal.efectivo_esperado_cajon || 0)}
                       </strong>
                     </div>
                     <div className="flex justify-between">
-                      <span className="text-[var(--text-secondary)]">Contado Cajón:</span>
+                      <span className="text-[var(--text-secondary)]">Billetes Grandes (Pase):</span>
+                      <strong className="tabular-nums text-[var(--accent-green-text)]">
+                        ${formatMoney(detalleCierreModal.pase_caja_general || 0)}
+                      </strong>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-[var(--text-secondary)]">Cambio Dejado:</span>
+                      <strong className="tabular-nums">
+                        ${formatMoney(detalleCierreModal.cambio_dejado_cajon || 0)}
+                      </strong>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-[var(--text-secondary)]">Total Contado en Cajón:</span>
                       <strong className="tabular-nums">
                         ${formatMoney(detalleCierreModal.efectivo_contado_cajon || 0)}
                       </strong>
@@ -1849,18 +2069,6 @@ export const ExpensesCashAdmin: React.FC<ExpensesCashAdminProps> = ({
                         ${formatMoney(detalleCierreModal.diferencia_cajon || 0)}
                       </strong>
                     </div>
-                    <div className="flex justify-between">
-                      <span className="text-[var(--text-secondary)]">Cambio dejado:</span>
-                      <strong className="tabular-nums">
-                        ${formatMoney(detalleCierreModal.cambio_dejado_cajon || 0)}
-                      </strong>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-[var(--text-secondary)]">Pase a Caja Gral:</span>
-                      <strong className="tabular-nums text-[var(--accent-green-text)]">
-                        ${formatMoney(detalleCierreModal.pase_caja_general || 0)}
-                      </strong>
-                    </div>
                   </div>
 
                   {/* Desglose Caja General */}
@@ -1869,13 +2077,13 @@ export const ExpensesCashAdmin: React.FC<ExpensesCashAdminProps> = ({
                       🏦 Caja General
                     </h4>
                     <div className="flex justify-between">
-                      <span className="text-[var(--text-secondary)]">Saldo anterior:</span>
+                      <span className="text-[var(--text-secondary)]">Saldo Anterior:</span>
                       <strong className="tabular-nums">
                         ${formatMoney(detalleCierreModal.caja_general_anterior || 0)}
                       </strong>
                     </div>
                     <div className="flex justify-between">
-                      <span className="text-[var(--text-secondary)]">(+) Pase Caja Diaria:</span>
+                      <span className="text-[var(--text-secondary)]">(+) Billetes Grandes (Pase):</span>
                       <strong className="tabular-nums text-[var(--accent-green-text)]">
                         ${formatMoney(detalleCierreModal.pase_caja_general || 0)}
                       </strong>
@@ -1899,7 +2107,7 @@ export const ExpensesCashAdmin: React.FC<ExpensesCashAdminProps> = ({
                       </strong>
                     </div>
                     <div className="flex justify-between">
-                      <span className="text-[var(--text-secondary)]">Real Caja General:</span>
+                      <span className="text-[var(--text-secondary)]">Efectivo Total Caja Gral:</span>
                       <strong className="tabular-nums">
                         ${formatMoney(detalleCierreModal.caja_general_real || 0)}
                       </strong>
@@ -1912,48 +2120,87 @@ export const ExpensesCashAdmin: React.FC<ExpensesCashAdminProps> = ({
                     </div>
                   </div>
 
-                  {/* Desglose Transferencias */}
-                  <div className="rounded-xl border border-solid border-[var(--border-color)] bg-[var(--bg-secondary)] p-3.5 space-y-2">
-                    <h4 className="m-0 text-xs font-extrabold uppercase tracking-wide text-[var(--accent-purple)]">
-                      📱 Transferencias
-                    </h4>
-                    <div className="flex justify-between">
-                      <span className="text-[var(--text-secondary)]">Ventas Transf.:</span>
-                      <strong className="tabular-nums">
-                        ${formatMoney(detalleCierreModal.ventas_transferencia_drugstore || 0)}
-                      </strong>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-[var(--text-secondary)]">(-) Compras Transf.:</span>
-                      <strong className="tabular-nums text-[var(--accent-rose-text)]">
-                        -${formatMoney(detalleCierreModal.compras_transferencia || 0)}
-                      </strong>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-[var(--text-secondary)]">(-) Gastos Transf.:</span>
-                      <strong className="tabular-nums text-[var(--accent-rose-text)]">
-                        -${formatMoney(detalleCierreModal.gastos_transferencia || 0)}
-                      </strong>
-                    </div>
-                    <div className="pt-2 border-t border-solid border-[var(--border-subtle)] flex justify-between">
-                      <span className="text-[var(--text-secondary)]">Neto Digital Día:</span>
-                      <strong className="tabular-nums">
-                        ${formatMoney(detalleCierreModal.neto_digital_dia || 0)}
-                      </strong>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-[var(--text-secondary)]">Transf. Reales:</span>
-                      <strong className="tabular-nums">
-                        ${formatMoney(detalleCierreModal.transferencias_reales || 0)}
-                      </strong>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-[var(--text-secondary)]">Dif. Digital:</span>
-                      <strong className="tabular-nums">
-                        ${formatMoney(detalleCierreModal.diferencia_transferencias || 0)}
-                      </strong>
-                    </div>
-                  </div>
+                  {/* Desglose Transferencias / Cuenta */}
+                  {(() => {
+                    const modalSaldoEsperado =
+                      detalleCierreModal.saldo_digital_esperado !== undefined
+                        ? detalleCierreModal.saldo_digital_esperado
+                        : round2(
+                            (detalleCierreModal.transferencias_reales || 0) -
+                              (detalleCierreModal.diferencia_transferencias || 0)
+                          );
+                    const modalSaldoAnterior =
+                      detalleCierreModal.saldo_digital_anterior !== undefined
+                        ? detalleCierreModal.saldo_digital_anterior
+                        : round2(
+                            modalSaldoEsperado - (detalleCierreModal.neto_digital_dia || 0)
+                          );
+                    const netoDia = round2(detalleCierreModal.neto_digital_dia || 0);
+
+                    return (
+                      <div className="rounded-xl border border-solid border-[var(--border-color)] bg-[var(--bg-secondary)] p-3.5 space-y-2">
+                        <h4 className="m-0 text-xs font-extrabold uppercase tracking-wide text-[var(--accent-purple)]">
+                          📱 Transferencias (Banco / MP)
+                        </h4>
+                        <div className="flex justify-between">
+                          <span className="text-[var(--text-secondary)]">Saldo Anterior:</span>
+                          <strong className="tabular-nums">
+                            ${formatMoney(modalSaldoAnterior)}
+                          </strong>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-[var(--text-secondary)]">(+) Ventas Transf.:</span>
+                          <strong className="tabular-nums text-[var(--accent-green-text)]">
+                            ${formatMoney(detalleCierreModal.ventas_transferencia_drugstore || 0)}
+                          </strong>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-[var(--text-secondary)]">(-) Compras Transf.:</span>
+                          <strong className="tabular-nums text-[var(--accent-rose-text)]">
+                            -${formatMoney(detalleCierreModal.compras_transferencia || 0)}
+                          </strong>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-[var(--text-secondary)]">(-) Gastos Transf.:</span>
+                          <strong className="tabular-nums text-[var(--accent-rose-text)]">
+                            -${formatMoney(detalleCierreModal.gastos_transferencia || 0)}
+                          </strong>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-[var(--text-secondary)]">
+                            Movimiento Neto del Día:
+                          </span>
+                          <strong className="tabular-nums">
+                            {netoDia >= 0
+                              ? `+$${formatMoney(netoDia)}`
+                              : `-$${formatMoney(Math.abs(netoDia))}`}
+                          </strong>
+                        </div>
+                        <div className="pt-2 border-t border-solid border-[var(--border-subtle)] flex justify-between">
+                          <span className="text-[var(--text-secondary)]">
+                            Saldo Esperado en Cuenta:
+                          </span>
+                          <strong className="tabular-nums">
+                            ${formatMoney(modalSaldoEsperado)}
+                          </strong>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-[var(--text-secondary)]">
+                            Saldo Real en Cuenta:
+                          </span>
+                          <strong className="tabular-nums">
+                            ${formatMoney(detalleCierreModal.transferencias_reales || 0)}
+                          </strong>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-[var(--text-secondary)]">Dif. Cuenta:</span>
+                          <strong className="tabular-nums">
+                            ${formatMoney(detalleCierreModal.diferencia_transferencias || 0)}
+                          </strong>
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {detalleCierreModal.observaciones && (

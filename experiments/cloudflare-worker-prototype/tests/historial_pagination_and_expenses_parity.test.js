@@ -338,25 +338,29 @@ test("Cierre Diario 100% Drugstore en Worker: paridad total, recepciones, arrast
   assert.equal(arqD1.data.compras_efectivo, 17000); // 12.000 + 5.000
   assert.equal(arqD1.data.compras_transferencia, 11500.5); // 8.000 + 3.500,50
   assert.equal(arqD1.data.tiene_cierre_anterior, false);
+  assert.equal(arqD1.data.saldo_digital_anterior, 0);
   assert.equal(arqD1.data.efectivo_esperado_cajon, 48500); // 0 + 50.000 - 1.500 (ignora recarga $26.300)
   assert.equal(arqD1.data.neto_digital_dia, 15999.5); // 30.000 - 11.500,50 - 2.500
+  assert.equal(arqD1.data.saldo_digital_esperado, 15999.5);
 
   // Guardar Cierre Día 1 via POST /api/expenses/cierre -> 2 calls batch, 0 execute
   batchCalls = 0;
   executeCalls = 0;
   // Con cambio_inicial_manual = 10.000, esperado_cajon = 10.000 + 50.000 - 1.500 = 58.500
-  // Contado = 58.500 (dif 0), cambio_dejado = 12.000 -> pase = 46.500
+  // pase_caja_general = 46.500 + cambio_dejado = 12.000 -> contado = 58.500 (dif 0)
   // Con caja_general_anterior_manual = 100.000 -> caja_general_esperada = 100.000 + 46.500 - 17.000 - 4.000 = 125.500
   // Caja general real = 125.000 (dif -500)
-  // Transferencias reales = 30.000 (dif 0)
+  // Con saldo_digital_anterior_manual = 45.607,5 -> saldo_digital_esperado = 45.607,5 + 15.999,5 = 61.607
+  // Transferencias reales = 61.607 (dif 0)
   const cierreD1 = await dispatch("POST", "/api/expenses/cierre", {
     fecha: "2026-12-20",
     cambio_inicial_manual: 10000,
     caja_general_anterior_manual: 100000,
-    efectivo_contado_cajon: 58500,
+    saldo_digital_anterior_manual: 45607.5,
+    pase_caja_general: 46500,
     cambio_dejado_cajon: 12000,
     caja_general_real: 125000,
-    transferencias_reales: 30000,
+    transferencias_reales: 61607,
     responsable: "Alan",
     observaciones: "Primer cierre v2",
   });
@@ -365,26 +369,35 @@ test("Cierre Diario 100% Drugstore en Worker: paridad total, recepciones, arrast
   assert.equal(executeCalls, 0);
   assert.equal(cierreD1.data.es_cierre_v2, 1);
   assert.equal(cierreD1.data.efectivo_esperado_cajon, 58500);
+  assert.equal(cierreD1.data.efectivo_contado_cajon, 58500);
   assert.equal(cierreD1.data.diferencia_cajon, 0);
   assert.equal(cierreD1.data.pase_caja_general, 46500);
   assert.equal(cierreD1.data.caja_general_esperada, 125500);
   assert.equal(cierreD1.data.caja_general_real, 125000);
   assert.equal(cierreD1.data.diferencia_caja_general, -500);
+  assert.equal(cierreD1.data.saldo_digital_anterior, 45607.5);
+  assert.equal(cierreD1.data.saldo_digital_esperado, 61607);
   assert.equal(cierreD1.data.diferencia_transferencias, 0);
   assert.equal(cierreD1.data.diferencia_total, -500);
   assert.equal(cierreD1.data.responsable, "Alan");
 
-  // --- DÍA 2: 2026-12-21 (Arrastre automático desde Día 1) ---
+  // --- DÍA 2: 2026-12-21 (Arrastre automático desde Día 1 incluyendo saldo digital $61.607) ---
   await dispatch("POST", "/api/sales", {
     ticket: {
       id: "T-DRUG-D2-1",
       fecha_hora_utc: "2026-12-21T14:00:00.000Z",
-      total_venta: 20000,
+      total_venta: 35000,
       monto_efectivo: 20000,
-      monto_transferencia: 0,
-      metodo_pago: "EFECTIVO",
+      monto_transferencia: 15000,
+      metodo_pago: "MIXTO",
     },
-    items: [{ producto_nombre: "Snack", cantidad: 10, precio_unitario: 2000, subtotal: 20000 }],
+    items: [{ producto_nombre: "Snack", cantidad: 10, precio_unitario: 3500, subtotal: 35000 }],
+  });
+  await dispatch("POST", "/api/expenses", {
+    fecha_hora_utc: "2026-12-21T16:00:00.000Z",
+    detalle: "Pago servicio por MP",
+    monto_salida: 3000,
+    metodo_pago: "TRANSFERENCIA",
   });
 
   batchCalls = 0;
@@ -396,20 +409,32 @@ test("Cierre Diario 100% Drugstore en Worker: paridad total, recepciones, arrast
   assert.equal(arqD2.data.tiene_cierre_anterior, true);
   assert.equal(arqD2.data.cambio_inicial, 12000); // arrastrado de cambio_dejado_cajon del Día 1
   assert.equal(arqD2.data.caja_general_anterior, 125000); // arrastrado de caja_general_real del Día 1
+  assert.equal(arqD2.data.saldo_digital_anterior, 61607); // arrastrado de transferencias_reales del Día 1
+  assert.equal(arqD2.data.neto_digital_dia, 12000); // 15.000 ventas transf - 3.000 gasto transf
+  assert.equal(arqD2.data.saldo_digital_esperado, 73607); // 61.607 + 12.000
   assert.equal(arqD2.data.efectivo_esperado_cajon, 32000); // 12.000 + 20.000
 
-  // Guardar cierre Día 2
+  // Guardar cierre Día 2 con carga directa de pase_caja_general + cambio_dejado_cajon (2 batch, 0 execute)
+  batchCalls = 0;
+  executeCalls = 0;
   const cierreD2 = await dispatch("POST", "/api/expenses/cierre", {
     fecha: "2026-12-21",
-    efectivo_contado_cajon: 32000,
+    pase_caja_general: 22000,
     cambio_dejado_cajon: 10000,
     caja_general_real: 147000, // 125.000 + 22.000 pase
-    transferencias_reales: 0,
+    transferencias_reales: 73707, // sobrante de +$100 respecto a 73.607
     responsable: "Yilda",
-    observaciones: "Día 2 OK",
+    observaciones: "Día 2 con billetes grandes + cambio chico",
   });
   assert.equal(cierreD2.status, 201);
-  assert.equal(cierreD2.data.diferencia_total, 0);
+  assert.equal(batchCalls, 2);
+  assert.equal(executeCalls, 0);
+  assert.equal(cierreD2.data.efectivo_contado_cajon, 32000);
+  assert.equal(cierreD2.data.diferencia_cajon, 0);
+  assert.equal(cierreD2.data.saldo_digital_anterior, 61607);
+  assert.equal(cierreD2.data.saldo_digital_esperado, 73607);
+  assert.equal(cierreD2.data.diferencia_transferencias, 100);
+  assert.equal(cierreD2.data.diferencia_total, 100);
 
   // Consultar historial paginado GET /api/expenses/cierres?limit=1&offset=0 y offset=1
   batchCalls = 0;
@@ -421,10 +446,14 @@ test("Cierre Diario 100% Drugstore en Worker: paridad total, recepciones, arrast
   assert.equal(hist1.data.length, 1);
   assert.equal(hist1.data[0].fecha, "2026-12-21");
   assert.equal(hist1.data[0].responsable, "Yilda");
+  assert.equal(hist1.data[0].saldo_digital_anterior, 61607);
+  assert.equal(hist1.data[0].saldo_digital_esperado, 73607);
 
   const hist2 = await dispatch("GET", "/api/expenses/cierres?limit=1&offset=1");
   assert.equal(hist2.status, 200);
   assert.equal(hist2.data.length, 1);
   assert.equal(hist2.data[0].fecha, "2026-12-20");
   assert.equal(hist2.data[0].responsable, "Alan");
+  assert.equal(hist2.data[0].saldo_digital_anterior, 45607.5);
+  assert.equal(hist2.data[0].saldo_digital_esperado, 61607);
 });

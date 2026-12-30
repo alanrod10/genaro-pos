@@ -2495,12 +2495,15 @@ export async function calcularArqueoDemo(
   const fecha_cierre_anterior = cierrePrevio ? cierrePrevio.fecha : null;
   let cambio_inicial = 0;
   let caja_general_anterior = 0;
+  let saldo_digital_anterior = 0;
   if (cierrePrevio) {
     cambio_inicial = round2Demo(cierrePrevio.cambio_dejado_cajon || 0);
     caja_general_anterior = round2Demo(cierrePrevio.caja_general_real || 0);
+    saldo_digital_anterior = round2Demo(cierrePrevio.transferencias_reales || 0);
   } else if (cierreExistente && cierreExistente.es_cierre_v2 === 1) {
     cambio_inicial = round2Demo(cierreExistente.cambio_inicial || 0);
     caja_general_anterior = round2Demo(cierreExistente.caja_general_anterior || 0);
+    saldo_digital_anterior = round2Demo(cierreExistente.saldo_digital_anterior ?? 0);
   }
 
   const gastos_efvo = round2Demo(gastos_caja_diaria + gastos_caja_general);
@@ -2516,6 +2519,7 @@ export async function calcularArqueoDemo(
   const neto_digital_dia = round2Demo(
     ventas_transf - compras_transferencia - gastos_transferencia
   );
+  const saldo_digital_esperado = round2Demo(saldo_digital_anterior + neto_digital_dia);
 
   return {
     fecha: targetISO,
@@ -2530,11 +2534,13 @@ export async function calcularArqueoDemo(
     compras_transferencia,
     cambio_inicial,
     caja_general_anterior,
+    saldo_digital_anterior,
     tiene_cierre_anterior,
     fecha_cierre_anterior,
     efectivo_esperado_cajon,
     caja_general_esperada,
     neto_digital_dia,
+    saldo_digital_esperado,
     cierre_existente: cierreExistente,
     // Aliases de compatibilidad
     ventas_efvo,
@@ -2551,11 +2557,29 @@ export async function calcularArqueoDemo(
   };
 }
 
+function enriquecerCierreDemo(c: CierreDiario): CierreDiario {
+  const esV2 = c.es_cierre_v2 === 1;
+  const saldo_digital_esperado = esV2
+    ? round2Demo((c.transferencias_reales || 0) - (c.diferencia_transferencias || 0))
+    : round2Demo(c.neto_digital_dia || c.total_banco || 0);
+  const saldo_digital_anterior = esV2
+    ? round2Demo(saldo_digital_esperado - (c.neto_digital_dia || 0))
+    : 0;
+  return {
+    ...c,
+    saldo_digital_anterior:
+      c.saldo_digital_anterior !== undefined ? round2Demo(c.saldo_digital_anterior) : saldo_digital_anterior,
+    saldo_digital_esperado:
+      c.saldo_digital_esperado !== undefined ? round2Demo(c.saldo_digital_esperado) : saldo_digital_esperado,
+  };
+}
+
 export async function guardarCierreDemo(
   cierre: Partial<CierreDiario> & {
     fecha: string;
     cambio_inicial_manual?: number;
     caja_general_anterior_manual?: number;
+    saldo_digital_anterior_manual?: number;
   },
   comprasDia?: { compras_efectivo?: number; compras_transferencia?: number }
 ): Promise<CierreDiario> {
@@ -2582,13 +2606,23 @@ export async function guardarCierreDemo(
     ? round2Demo(cierre.caja_general_anterior)
     : arqueo.caja_general_anterior;
 
+  const saldo_digital_anterior = arqueo.tiene_cierre_anterior
+    ? arqueo.saldo_digital_anterior
+    : cierre.saldo_digital_anterior_manual !== undefined
+    ? round2Demo(cierre.saldo_digital_anterior_manual)
+    : cierre.saldo_digital_anterior !== undefined
+    ? round2Demo(cierre.saldo_digital_anterior)
+    : arqueo.saldo_digital_anterior;
+
   const esLlamadaV2 =
+    cierre.pase_caja_general !== undefined ||
     cierre.efectivo_contado_cajon !== undefined ||
     cierre.cambio_dejado_cajon !== undefined ||
     cierre.caja_general_real !== undefined ||
     cierre.transferencias_reales !== undefined ||
     cierre.cambio_inicial_manual !== undefined ||
-    cierre.caja_general_anterior_manual !== undefined;
+    cierre.caja_general_anterior_manual !== undefined ||
+    cierre.saldo_digital_anterior_manual !== undefined;
 
   let efectivo_esperado_cajon = round2Demo(
     cambio_inicial + arqueo.ventas_efectivo_drugstore - arqueo.gastos_caja_diaria
@@ -2603,12 +2637,20 @@ export async function guardarCierreDemo(
     efectivo_esperado_cajon = round2Demo(cierre.efectivo_esperado);
   }
 
-  const efectivo_contado_cajon = round2Demo(
-    cierre.efectivo_contado_cajon ?? cierre.efectivo_contado ?? 0
-  );
-  const diferencia_cajon = round2Demo(efectivo_contado_cajon - efectivo_esperado_cajon);
   const cambio_dejado_cajon = round2Demo(cierre.cambio_dejado_cajon ?? 0);
-  const pase_caja_general = round2Demo(efectivo_contado_cajon - cambio_dejado_cajon);
+  let pase_caja_general: number;
+  let efectivo_contado_cajon: number;
+  if (cierre.pase_caja_general !== undefined) {
+    pase_caja_general = round2Demo(cierre.pase_caja_general);
+    efectivo_contado_cajon = round2Demo(pase_caja_general + cambio_dejado_cajon);
+  } else {
+    efectivo_contado_cajon = round2Demo(
+      cierre.efectivo_contado_cajon ?? cierre.efectivo_contado ?? 0
+    );
+    pase_caja_general = round2Demo(efectivo_contado_cajon - cambio_dejado_cajon);
+  }
+
+  const diferencia_cajon = round2Demo(efectivo_contado_cajon - efectivo_esperado_cajon);
   const caja_general_esperada = round2Demo(
     caja_general_anterior + pase_caja_general - arqueo.compras_efectivo - arqueo.gastos_caja_general
   );
@@ -2621,12 +2663,13 @@ export async function guardarCierreDemo(
   const neto_digital_dia = round2Demo(
     arqueo.ventas_transferencia_drugstore - arqueo.compras_transferencia - arqueo.gastos_transferencia
   );
+  const saldo_digital_esperado = round2Demo(saldo_digital_anterior + neto_digital_dia);
   const transferencias_reales =
     cierre.transferencias_reales !== undefined
       ? round2Demo(cierre.transferencias_reales)
-      : arqueo.ventas_transferencia_drugstore;
+      : Math.max(0, saldo_digital_esperado);
   const diferencia_transferencias = round2Demo(
-    transferencias_reales - arqueo.ventas_transferencia_drugstore
+    transferencias_reales - saldo_digital_esperado
   );
   const diferencia_total = round2Demo(
     diferencia_cajon + diferencia_caja_general + diferencia_transferencias
@@ -2657,6 +2700,8 @@ export async function guardarCierreDemo(
     transferencias_reales,
     diferencia_transferencias,
     neto_digital_dia,
+    saldo_digital_anterior,
+    saldo_digital_esperado,
     diferencia_total,
     es_cierre_v2: 1,
     responsable: actor,
@@ -2690,7 +2735,10 @@ export async function obtenerCierreDemo(fecha: string): Promise<CierreDiario | u
     const tx = db.transaction(STORE_CIERRES_DEMO, "readonly");
     const store = tx.objectStore(STORE_CIERRES_DEMO);
     const req = store.get(fecha.trim());
-    req.onsuccess = () => resolve(req.result as CierreDiario | undefined);
+    req.onsuccess = () => {
+      const raw = req.result as CierreDiario | undefined;
+      resolve(raw ? enriquecerCierreDemo(raw) : undefined);
+    };
     req.onerror = () => reject(req.error);
   });
 }
@@ -2702,7 +2750,7 @@ export async function listarCierresDemo(): Promise<CierreDiario[]> {
     const store = tx.objectStore(STORE_CIERRES_DEMO);
     const req = store.getAll();
     req.onsuccess = () => {
-      const items = (req.result || []) as CierreDiario[];
+      const items = ((req.result || []) as CierreDiario[]).map(enriquecerCierreDemo);
       items.sort((a, b) => b.fecha.localeCompare(a.fecha));
       resolve(items);
     };

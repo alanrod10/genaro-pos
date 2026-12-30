@@ -110,6 +110,46 @@ import {
   calcularMetricasDashboardDemo,
 } from "./db";
 
+function normalizarCierrePayloadApi(c: CierreDiario): CierreDiario {
+  const r2 = (v: number) => Math.round(Number(v || 0) * 100) / 100;
+  const esV2 = c.es_cierre_v2 === 1;
+  const saldoEsp =
+    c.saldo_digital_esperado !== undefined
+      ? r2(c.saldo_digital_esperado)
+      : esV2
+      ? r2((c.transferencias_reales || 0) - (c.diferencia_transferencias || 0))
+      : r2(c.neto_digital_dia || c.total_banco || 0);
+  const saldoAnt =
+    c.saldo_digital_anterior !== undefined
+      ? r2(c.saldo_digital_anterior)
+      : esV2
+      ? r2(saldoEsp - (c.neto_digital_dia || 0))
+      : 0;
+  return {
+    ...c,
+    saldo_digital_anterior: saldoAnt,
+    saldo_digital_esperado: saldoEsp,
+  };
+}
+
+function normalizarArqueoPayloadApi(a: ArqueoDiario): ArqueoDiario {
+  const r2 = (v: number) => Math.round(Number(v || 0) * 100) / 100;
+  const saldoAnt = r2(a.saldo_digital_anterior ?? 0);
+  const netoDia = r2(a.neto_digital_dia ?? 0);
+  const saldoEsp =
+    a.saldo_digital_esperado !== undefined
+      ? r2(a.saldo_digital_esperado)
+      : r2(saldoAnt + netoDia);
+  return {
+    ...a,
+    saldo_digital_anterior: saldoAnt,
+    saldo_digital_esperado: saldoEsp,
+    cierre_existente: a.cierre_existente
+      ? normalizarCierrePayloadApi(a.cierre_existente)
+      : a.cierre_existente,
+  };
+}
+
 export interface ApiResponse<T> {
   status: number;
   data?: T;
@@ -3093,8 +3133,8 @@ export class RealApiClient implements IApiClient {
           error: errData.detail || `Error HTTP ${resp.status} al obtener arqueo diario.`,
         };
       }
-      const data: ArqueoDiario = await resp.json();
-      return { status: 200, data };
+      const rawData: ArqueoDiario = await resp.json();
+      return { status: 200, data: normalizarArqueoPayloadApi(rawData) };
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "Error de red";
       return { status: 0, error: `Error de conexión: ${message}` };
@@ -3193,8 +3233,8 @@ export class RealApiClient implements IApiClient {
           error: errData.detail || `Error HTTP ${resp.status} al obtener cierre diario.`,
         };
       }
-      const data: CierreDiario = await resp.json();
-      return { status: 200, data };
+      const rawData: CierreDiario = await resp.json();
+      return { status: 200, data: normalizarCierrePayloadApi(rawData) };
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "Error de red";
       return { status: 0, error: `Error de conexión: ${message}` };
@@ -3218,8 +3258,8 @@ export class RealApiClient implements IApiClient {
           error: errData.detail || `Error HTTP ${resp.status} al registrar cierre diario.`,
         };
       }
-      const data: CierreDiario = await resp.json();
-      return { status: 201, data };
+      const rawData: CierreDiario = await resp.json();
+      return { status: 201, data: normalizarCierrePayloadApi(rawData) };
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "Error de red";
       return { status: 0, error: `Error de conexión: ${message}` };
@@ -3243,8 +3283,8 @@ export class RealApiClient implements IApiClient {
         };
       }
       const raw = await resp.json();
-      const data: CierreDiario[] = Array.isArray(raw) ? raw : Array.isArray(raw?.cierres) ? raw.cierres : [];
-      return { status: 200, data };
+      const list: CierreDiario[] = Array.isArray(raw) ? raw : Array.isArray(raw?.cierres) ? raw.cierres : [];
+      return { status: 200, data: list.map(normalizarCierrePayloadApi) };
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "Error de red";
       return { status: 0, error: `Error de conexión: ${message}` };

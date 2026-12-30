@@ -329,7 +329,7 @@ describe("GenaroPOS — Módulo de Gastos, Arqueo y Cierre Diario (Frontend / In
     fireEvent.click(screen.getByTestId("tab-btn-arqueo"));
 
     await waitFor(() => {
-      expect(screen.getByTestId("input-efectivo-contado-cajon")).toBeInTheDocument();
+      expect(screen.getByTestId("input-pase-caja-general")).toBeInTheDocument();
       expect(screen.getByTestId("btn-refresh-arqueo")).not.toBeDisabled();
     });
 
@@ -343,42 +343,46 @@ describe("GenaroPOS — Módulo de Gastos, Arqueo y Cierre Diario (Frontend / In
     const valText = screen.getByTestId("val-efectivo-esperado-cajon").textContent || "";
     const esperado = Number(valText.replace(/[^0-9-]/g, "")) || 0;
 
-    const inputContado = screen.getByTestId("input-efectivo-contado-cajon");
+    const inputPase = screen.getByTestId("input-pase-caja-general");
     const inputCambio = screen.getByTestId("input-cambio-dejado-cajon");
     const inputCajaGral = screen.getByTestId("input-caja-general-real");
     const inputTransf = screen.getByTestId("input-transferencias-reales");
 
-    // Caso A: Cuadrada ($0) + cambio $2.000 -> Pase a Caja General = esperado - 2000
-    fireEvent.change(inputContado, { target: { value: String(esperado) } });
+    // Caso A: Billetes grandes (esperado - 2000) + cambio $2.000 -> Total Cajón = esperado, Dif. Cajón = $0 (OK)
+    const paseBase = Math.max(0, esperado - 2000);
+    fireEvent.change(inputPase, { target: { value: String(paseBase) } });
     fireEvent.change(inputCambio, { target: { value: "2000" } });
     await waitFor(() => {
+      expect(screen.getByTestId("badge-total-cajon")).toHaveTextContent(
+        `Total Cajón: $${esperado.toLocaleString("es-AR")}`
+      );
       expect(screen.getByTestId("badge-dif-cajon")).toHaveTextContent("Dif. Cajón: $0 (OK)");
       expect(screen.getByTestId("badge-pase-caja-general")).toHaveTextContent(
-        `Pase a Caja General: $${(esperado - 2000).toLocaleString("es-AR")}`
+        `Pase a Caja General: $${paseBase.toLocaleString("es-AR")}`
       );
     });
 
-    // Caja General Real y Transferencias Reales en vivo
-    fireEvent.change(inputCajaGral, { target: { value: String(esperado - 2000) } });
+    // Caja General Real y Saldo Real en Cuenta en vivo
+    fireEvent.change(inputCajaGral, { target: { value: String(paseBase) } });
     fireEvent.change(inputTransf, { target: { value: "5000" } });
     await waitFor(() => {
       expect(screen.getByTestId("badge-dif-caja-general")).toHaveTextContent(
         "Dif. Caja Gral: $0 (OK)"
       );
       expect(screen.getByTestId("badge-dif-transferencias")).toHaveTextContent(
-        "Dif. Digital: $0 (OK)"
+        "Dif. Cuenta: $0 (OK)"
       );
     });
 
-    // Caso B: Sobrante (+1000) en Cajón
-    fireEvent.change(inputContado, { target: { value: String(esperado + 1000) } });
+    // Caso B: Sobrante (+1000) en Cajón al sumar $1.000 más en billetes grandes
+    fireEvent.change(inputPase, { target: { value: String(paseBase + 1000) } });
     await waitFor(() => {
       expect(screen.getByTestId("badge-dif-cajon")).toHaveTextContent("Sobrante");
       expect(screen.getByTestId("badge-dif-cajon")).toHaveTextContent("+$1.000");
     });
 
     // Caso C: Faltante (-500) en Cajón
-    fireEvent.change(inputContado, { target: { value: String(Math.max(0, esperado - 500)) } });
+    fireEvent.change(inputPase, { target: { value: String(Math.max(0, paseBase - 500)) } });
     await waitFor(() => {
       expect(screen.getByTestId("badge-dif-cajon")).toHaveTextContent("Faltante");
     });
@@ -1060,17 +1064,21 @@ describe("GenaroPOS — Módulo de Gastos, Arqueo y Cierre Diario (Frontend / In
       expect(screen.getByTestId("btn-refresh-arqueo")).not.toBeDisabled();
     });
 
-    // Completar saldos iniciales (1° cierre) y declaración real
+    // Completar saldos iniciales (1° cierre) y declaración real con Billetes Grandes + Cambio Chico
     fireEvent.change(screen.getByTestId("input-cambio-inicial-manual"), {
       target: { value: "5000" },
     });
     fireEvent.change(screen.getByTestId("input-caja-general-anterior-manual"), {
       target: { value: "50000" },
     });
-    // Esperado cajón = 5000 + 14000 = 19000; Contado = 19000; Cambio dejado = 6000 -> Pase = 13000
-    // Esperado Caja Gral = 50000 + 13000 = 63000; Real = 63000; Transf reales = 8000
-    fireEvent.change(screen.getByTestId("input-efectivo-contado-cajon"), {
-      target: { value: "19000" },
+    fireEvent.change(screen.getByTestId("input-saldo-digital-anterior-manual"), {
+      target: { value: "61607" },
+    });
+    // Esperado cajón = 5000 + 14000 = 19000; Billetes Grandes (Pase) = 13000; Cambio dejado = 6000 -> Total Cajón = 19000
+    // Esperado Caja Gral = 50000 + 13000 = 63000; Real = 63000
+    // Saldo Esperado en Cuenta = 61607 + 8000 = 69607; Saldo Real en Cuenta = 69607
+    fireEvent.change(screen.getByTestId("input-pase-caja-general"), {
+      target: { value: "13000" },
     });
     fireEvent.change(screen.getByTestId("input-cambio-dejado-cajon"), {
       target: { value: "6000" },
@@ -1079,18 +1087,36 @@ describe("GenaroPOS — Módulo de Gastos, Arqueo y Cierre Diario (Frontend / In
       target: { value: "63000" },
     });
     fireEvent.change(screen.getByTestId("input-transferencias-reales"), {
-      target: { value: "8000" },
+      target: { value: "69607" },
     });
     fireEvent.change(screen.getByTestId("input-close-notes"), {
       target: { value: "Cierre completo UI OK" },
     });
 
+    const api = getApiClient();
+    const spyRegistrar = vi.spyOn(api, "registrarCierreDiario");
+
     fireEvent.click(screen.getByTestId("btn-confirm-day-close"));
+
+    // Verificar payload exacto enviado al guardar
+    await waitFor(() => {
+      expect(spyRegistrar).toHaveBeenCalledTimes(1);
+    });
+    const sentPayload = spyRegistrar.mock.calls[0][0];
+    expect(sentPayload.pase_caja_general).toBe(13000);
+    expect(sentPayload.cambio_dejado_cajon).toBe(6000);
+    expect(sentPayload.efectivo_contado_cajon).toBe(19000);
+    expect(sentPayload.caja_general_real).toBe(63000);
+    expect(sentPayload.transferencias_reales).toBe(69607);
+    expect(sentPayload.saldo_digital_anterior_manual).toBe(61607);
+    spyRegistrar.mockRestore();
 
     // Verificar badge de día cerrado y fila en la tabla de historial
     await waitFor(() => {
       expect(screen.getByTestId("badge-closed-notice")).toHaveTextContent("✓ Día cerrado");
       expect(screen.getByTestId("table-cierres")).toBeInTheDocument();
+      expect(screen.getByTestId("table-cierres")).toHaveTextContent("Billetes Grandes (Pase)");
+      expect(screen.getByTestId("table-cierres")).toHaveTextContent("Saldo Real en Cuenta");
     });
 
     const fechaInput = (screen.getByTestId("input-arqueo-date") as HTMLInputElement).value;
@@ -1102,11 +1128,194 @@ describe("GenaroPOS — Módulo de Gastos, Arqueo y Cierre Diario (Frontend / In
       expect(modal).toBeInTheDocument();
       expect(modal.parentElement).toBe(document.body);
       expect(modal).toHaveTextContent("Cierre completo UI OK");
+      expect(modal).toHaveTextContent("Billetes Grandes (Pase):");
+      expect(modal).toHaveTextContent("Total Contado en Cajón:");
+      expect(modal).toHaveTextContent("Saldo Esperado en Cuenta:");
+      expect(modal).toHaveTextContent("Saldo Real en Cuenta:");
+      expect(modal).toHaveTextContent("Dif. Cuenta:");
     });
 
     fireEvent.click(screen.getByTestId("btn-close-detalle-cierre"));
     await waitFor(() => {
       expect(screen.queryByTestId("modal-detalle-cierre")).not.toBeInTheDocument();
+    });
+  });
+
+  // 23. Arrastre automático de Saldo Digital ($61.607 del 29/12 al 30/12), 4 rótulos nuevos y Tooltips ?
+  it("23. Renderiza Saldo anterior y Saldo Esperado en Cuenta en Tarjeta 3, arrastra $61.607 del cierre previo y abre/cierra los 4 tooltips ?", async () => {
+    const db = await openDB();
+    const tx = db.transaction(["ventas_demo", "ventas_queue", "servicios_demo", "gastos_demo", "cierres_demo"], "readwrite");
+    tx.objectStore("ventas_demo").clear();
+    tx.objectStore("ventas_queue").clear();
+    tx.objectStore("servicios_demo").clear();
+    tx.objectStore("gastos_demo").clear();
+    tx.objectStore("cierres_demo").clear();
+    await new Promise((resolve) => { tx.oncomplete = resolve; });
+
+    // Sembrar cierre previo del 2026-12-29 con saldo digital real $61.607, cambio dejado $9.000 y Caja General real $80.000
+    await guardarCierreDemo({
+      fecha: "2026-12-29",
+      cambio_inicial_manual: 8000,
+      caja_general_anterior_manual: 50000,
+      saldo_digital_anterior_manual: 41607,
+      pase_caja_general: 30000,
+      cambio_dejado_cajon: 9000,
+      caja_general_real: 80000,
+      transferencias_reales: 61607,
+      responsable: "Alan",
+    });
+
+    // Sembrar operaciones del 2026-12-30: Venta Mixta ($25.000 efvo + $18.000 transf) y Gasto Transf ($3.000)
+    await guardarVentaDemo({
+      ticket_id: "T-3012-DRUG",
+      creado_en: "2026-12-30T14:00:00Z",
+      payload: {
+        ticket: {
+          ticket_id: "T-3012-DRUG",
+          fecha: "30/12/2026 11:00:00",
+          total_venta: 43000,
+          monto_efectivo: 25000,
+          monto_transf: 18000,
+          metodo_pago: "MIXTO",
+        },
+        items: [],
+      },
+      estado: "sincronizada",
+      intentos: 0,
+    });
+
+    await guardarGastoDemo({
+      fecha: "30/12/2026 12:30:00",
+      tipo: "Servicios del local",
+      detalle: "Pago transferencia internet",
+      monto_salida: 3000,
+      metodo_pago: "TRANSFERENCIA",
+      origen_fondos: "Banco / Transferencia",
+    });
+
+    render(<App />);
+    fireEvent.click(screen.getByTestId("nav-btn-gastos"));
+    await waitFor(() => {
+      expect(screen.getByTestId("tab-btn-arqueo")).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByTestId("tab-btn-arqueo"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("input-arqueo-date")).toBeInTheDocument();
+      expect(screen.getByTestId("btn-refresh-arqueo")).not.toBeDisabled();
+    });
+
+    // Seleccionar fecha 2026-12-30 si no es esa por defecto
+    const dateInput = screen.getByTestId("input-arqueo-date") as HTMLInputElement;
+    if (dateInput.value !== "2026-12-30") {
+      fireEvent.change(dateInput, { target: { value: "2026-12-30" } });
+    }
+
+    // Verificar Tarjeta 3: Saldo anterior = $61.607 (del cierre 2026-12-29), Neto del día = +$15.000, Saldo Esperado en Cuenta = $76.607
+    await waitFor(() => {
+      const cardTransf = screen.getByTestId("card-transferencias-drugstore");
+      expect(cardTransf).toHaveTextContent("Transferencias (Banco / MP)");
+      expect(cardTransf).toHaveTextContent("Saldo anterior");
+      expect(cardTransf).toHaveTextContent("Del cierre 2026-12-29");
+      expect(cardTransf).toHaveTextContent("Saldo Esperado en Cuenta");
+      expect(screen.getByTestId("val-saldo-digital-anterior")).toHaveTextContent("$61.607");
+      expect(screen.getByTestId("val-neto-digital-dia")).toHaveTextContent("+$15.000");
+      expect(screen.getByTestId("val-saldo-digital-esperado")).toHaveTextContent("$76.607");
+    });
+
+    // Verificar los 4 rótulos nuevos y subtítulo general del bloque de Declaración Real
+    const bloqueDecl = screen.getByTestId("bloque-declaracion-cierre");
+    expect(bloqueDecl).toHaveTextContent(
+      "Cargá los importes reales al cierre. El cambio dejado, la Caja General real y el saldo real en cuenta pasan automáticamente al día siguiente."
+    );
+    expect(bloqueDecl).toHaveTextContent("Billetes Grandes del Cajón ($)");
+    expect(bloqueDecl).toHaveTextContent("Solo $500 o más (sin contar $200, $100 ni $50)");
+    expect(bloqueDecl).toHaveTextContent("Cambio que queda en Cajón ($)");
+    expect(bloqueDecl).toHaveTextContent("Solo billetes chicos ($200, $100, $50) y monedas");
+    expect(bloqueDecl).toHaveTextContent("Efectivo Total en Caja General ($)");
+    expect(bloqueDecl).toHaveTextContent("Lo que ya había en reserva + billetes grandes de hoy");
+    expect(bloqueDecl).toHaveTextContent("Saldo Real en Cuenta (Banco / MP) ($)");
+    expect(bloqueDecl).toHaveTextContent("Saldo total actual en tu app bancaria / MP");
+
+    // Verificar apertura/visualización interactiva de los 4 tooltips ? (clic y hover)
+    const tooltips: Array<{ prefix: string; snippet: string }> = [
+      {
+        prefix: "pase-caja-general",
+        snippet: "Ingresá únicamente los billetes grandes que retirás del cajón",
+      },
+      {
+        prefix: "cambio-dejado",
+        snippet: "El sistema suma Billetes Grandes + Cambio para calcular el Total del Cajón",
+      },
+      {
+        prefix: "caja-general-real",
+        snippet: "Contá todo el efectivo físico que queda guardado en la Caja General",
+      },
+      {
+        prefix: "transferencias-reales",
+        snippet: "Se compara contra el Saldo Esperado en Cuenta (saldo de ayer + ventas transf. − pagos transf.)",
+      },
+    ];
+
+    for (const t of tooltips) {
+      const btn = screen.getByTestId(`tooltip-btn-${t.prefix}`);
+      expect(screen.queryByTestId(`tooltip-content-${t.prefix}`)).not.toBeInTheDocument();
+
+      // Abrir por clic (móvil/escritorio)
+      fireEvent.click(btn);
+      await waitFor(() => {
+        const content = screen.getByTestId(`tooltip-content-${t.prefix}`);
+        expect(content).toBeInTheDocument();
+        expect(content).toHaveTextContent(t.snippet);
+      });
+
+      // Cerrar con segundo clic
+      fireEvent.click(btn);
+      await waitFor(() => {
+        expect(screen.queryByTestId(`tooltip-content-${t.prefix}`)).not.toBeInTheDocument();
+      });
+
+      // Abrir por hover y cerrar al salir
+      fireEvent.mouseEnter(btn);
+      await waitFor(() => {
+        expect(screen.getByTestId(`tooltip-content-${t.prefix}`)).toBeInTheDocument();
+      });
+      fireEvent.mouseLeave(btn);
+      await waitFor(() => {
+        expect(screen.queryByTestId(`tooltip-content-${t.prefix}`)).not.toBeInTheDocument();
+      });
+    }
+
+    // Verificar cálculo en vivo: Esperado cajón = 9000 + 25000 = 34000
+    // Billetes Grandes = 26000 + Cambio = 8000 -> Total Cajón = $34.000 -> Dif. Cajón: $0 (OK)
+    // Caja General Esperada = 80000 + 26000 = 106000 -> Real = 106000 -> Dif. Caja Gral: $0 (OK)
+    // Saldo Esperado en Cuenta = 76607 -> Real = 76507 -> Dif. Cuenta: -$100 (Faltante)
+    fireEvent.change(screen.getByTestId("input-pase-caja-general"), {
+      target: { value: "26000" },
+    });
+    fireEvent.change(screen.getByTestId("input-cambio-dejado-cajon"), {
+      target: { value: "8000" },
+    });
+    fireEvent.change(screen.getByTestId("input-caja-general-real"), {
+      target: { value: "106000" },
+    });
+    fireEvent.change(screen.getByTestId("input-transferencias-reales"), {
+      target: { value: "76507" },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("badge-total-cajon")).toHaveTextContent("Total Cajón: $34.000");
+      expect(screen.getByTestId("badge-dif-cajon")).toHaveTextContent("Dif. Cajón: $0 (OK)");
+      expect(screen.getByTestId("badge-esperado-caja-general")).toHaveTextContent(
+        "Esperado: $106.000"
+      );
+      expect(screen.getByTestId("badge-dif-caja-general")).toHaveTextContent(
+        "Dif. Caja Gral: $0 (OK)"
+      );
+      expect(screen.getByTestId("badge-esperado-cuenta")).toHaveTextContent("Esperado: $76.607");
+      expect(screen.getByTestId("badge-dif-transferencias")).toHaveTextContent(
+        "Dif. Cuenta: -$100 (Faltante)"
+      );
     });
   });
 });

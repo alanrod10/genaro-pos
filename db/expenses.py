@@ -802,6 +802,8 @@ def _mapear_fila_cierre(row_dict: Dict[str, Any]) -> Dict[str, Any]:
         transf_reales = _normalizar_monto_cierre(row_dict.get("transferencias_reales", 0))
         dif_transf = _normalizar_monto_cierre(row_dict.get("diferencia_transferencias", 0))
         neto_digital = _normalizar_monto_cierre(row_dict.get("neto_digital_dia", banco_legacy))
+        saldo_digital_esp = _normalizar_monto_cierre(transf_reales - dif_transf)
+        saldo_digital_ant = _normalizar_monto_cierre(saldo_digital_esp - neto_digital)
         dif_total = _normalizar_monto_cierre(dif_cajon + dif_cg + dif_transf)
     else:
         cambio_inicial = 0
@@ -824,6 +826,8 @@ def _mapear_fila_cierre(row_dict: Dict[str, Any]) -> Dict[str, Any]:
         transf_reales = 0
         dif_transf = 0
         neto_digital = banco_legacy
+        saldo_digital_ant = 0
+        saldo_digital_esp = banco_legacy
         dif_total = dif_legacy
 
     total_ventas_dr = _normalizar_monto_cierre(ventas_efvo_dr + ventas_transf_dr)
@@ -854,6 +858,8 @@ def _mapear_fila_cierre(row_dict: Dict[str, Any]) -> Dict[str, Any]:
         "transferencias_reales": transf_reales,
         "diferencia_transferencias": dif_transf,
         "neto_digital_dia": neto_digital,
+        "saldo_digital_anterior": saldo_digital_ant,
+        "saldo_digital_esperado": saldo_digital_esp,
         "diferencia_total": dif_total,
         "es_cierre_v2": es_v2,
         "responsable": actor,
@@ -908,6 +914,7 @@ def calcular_arqueo_diario_turso(fecha_objetivo: str, conn=None) -> dict:
     fecha_cierre_anterior: Optional[str] = None
     cambio_inicial: Union[int, float] = 0
     caja_general_anterior: Union[int, float] = 0
+    saldo_digital_anterior: Union[int, float] = 0
     cierre_existente: Optional[dict] = None
 
     with _conexion(conn) as conexion:
@@ -1000,9 +1007,12 @@ def calcular_arqueo_diario_turso(fecha_objetivo: str, conn=None) -> dict:
         cols_cierres = _columnas_cierres_diarios(conexion)
         if cols_cierres:
             if "es_cierre_v2" in cols_cierres:
+                col_transf_prev = (
+                    "transferencias_reales" if "transferencias_reales" in cols_cierres else "0"
+                )
                 prev_row = conexion.execute(
-                    """
-                    SELECT fecha, cambio_dejado_cajon, caja_general_real
+                    f"""
+                    SELECT fecha, cambio_dejado_cajon, caja_general_real, {col_transf_prev}
                     FROM cierres_diarios
                     WHERE fecha < ? AND es_cierre_v2 = 1
                     ORDER BY fecha DESC, id DESC
@@ -1015,12 +1025,14 @@ def calcular_arqueo_diario_turso(fecha_objetivo: str, conn=None) -> dict:
                     fecha_cierre_anterior = str(prev_row[0])
                     cambio_inicial = _normalizar_monto_cierre(prev_row[1])
                     caja_general_anterior = _normalizar_monto_cierre(prev_row[2])
+                    saldo_digital_anterior = _normalizar_monto_cierre(prev_row[3])
 
             cierre_existente = obtener_cierre_diario_turso(fecha_iso, conn=conexion)
 
     if not tiene_cierre_anterior and cierre_existente and cierre_existente.get("es_cierre_v2") == 1:
         cambio_inicial = _normalizar_monto_cierre(cierre_existente.get("cambio_inicial", 0))
         caja_general_anterior = _normalizar_monto_cierre(cierre_existente.get("caja_general_anterior", 0))
+        saldo_digital_anterior = _normalizar_monto_cierre(cierre_existente.get("saldo_digital_anterior", 0))
 
     compras_efectivo = _normalizar_monto_cierre(compras_efvo_cents / 100.0)
     compras_transferencia = _normalizar_monto_cierre(compras_transf_cents / 100.0)
@@ -1041,6 +1053,9 @@ def calcular_arqueo_diario_turso(fecha_objetivo: str, conn=None) -> dict:
     neto_digital_dia = _normalizar_monto_cierre(
         ventas_transf - compras_transferencia - gastos_transf
     )
+    saldo_digital_esperado = _normalizar_monto_cierre(
+        saldo_digital_anterior + neto_digital_dia
+    )
 
     return {
         "fecha": fecha_iso,
@@ -1059,12 +1074,14 @@ def calcular_arqueo_diario_turso(fecha_objetivo: str, conn=None) -> dict:
         # Arrastre entre días
         "cambio_inicial": cambio_inicial,
         "caja_general_anterior": caja_general_anterior,
+        "saldo_digital_anterior": saldo_digital_anterior,
         "tiene_cierre_anterior": tiene_cierre_anterior,
         "fecha_cierre_anterior": fecha_cierre_anterior,
         # Totales base calculados
         "efectivo_esperado_cajon": efectivo_esperado_cajon,
         "caja_general_esperada": caja_general_esperada,
         "neto_digital_dia": neto_digital_dia,
+        "saldo_digital_esperado": saldo_digital_esperado,
         "cierre_existente": cierre_existente,
         # Aliases de compatibilidad
         "ventas_efvo": ventas_efvo,
@@ -1081,7 +1098,7 @@ def calcular_arqueo_diario_turso(fecha_objetivo: str, conn=None) -> dict:
     }
 
 
-def _parse_monto_no_negativo(valor: Any, campo: str) -> Union[int, float]:
+def _parse_monto_finito(valor: Any, campo: str) -> Union[int, float]:
     if valor is None:
         raise ErrorGastosTurso(f"{campo} es obligatorio.")
     try:
@@ -1090,9 +1107,14 @@ def _parse_monto_no_negativo(valor: Any, campo: str) -> Union[int, float]:
         raise ErrorGastosTurso(f"{campo} debe ser un número válido.") from exc
     if num != num or num in (float("inf"), float("-inf")):
         raise ErrorGastosTurso(f"{campo} debe ser un número finito.")
+    return _normalizar_monto_cierre(num)
+
+
+def _parse_monto_no_negativo(valor: Any, campo: str) -> Union[int, float]:
+    num = _parse_monto_finito(valor, campo)
     if num < 0:
         raise ErrorGastosTurso(f"{campo} no puede ser negativo.")
-    return _normalizar_monto_cierre(num)
+    return num
 
 
 def registrar_cierre_diario_turso(cierre: dict, cerrado_por: str = "sistema", conn=None) -> dict:
@@ -1102,21 +1124,31 @@ def registrar_cierre_diario_turso(cierre: dict, cerrado_por: str = "sistema", co
         raise ErrorGastosTurso("La fecha del cierre es obligatoria.")
     fecha_iso = _normalizar_fecha_iso(fecha_raw)
 
-    contado_raw = cierre.get("efectivo_contado_cajon")
-    if contado_raw is None:
-        contado_raw = cierre.get("efectivo_contado")
-    if contado_raw is None:
-        contado_raw = cierre.get("efectivo_real")
-    if contado_raw is None:
-        raise ErrorGastosTurso("efectivo_contado_cajon es obligatorio.")
-    efectivo_contado_cajon = _parse_monto_no_negativo(contado_raw, "efectivo_contado_cajon")
-
     cambio_dejado_raw = cierre.get("cambio_dejado_cajon")
     cambio_dejado_cajon = (
         _parse_monto_no_negativo(cambio_dejado_raw, "cambio_dejado_cajon")
         if cambio_dejado_raw is not None
         else 0
     )
+
+    pase_raw = cierre.get("pase_caja_general")
+    if pase_raw is not None:
+        pase_caja_general = _parse_monto_no_negativo(pase_raw, "pase_caja_general")
+        efectivo_contado_cajon = _normalizar_monto_cierre(
+            pase_caja_general + cambio_dejado_cajon
+        )
+    else:
+        contado_raw = cierre.get("efectivo_contado_cajon")
+        if contado_raw is None:
+            contado_raw = cierre.get("efectivo_contado")
+        if contado_raw is None:
+            contado_raw = cierre.get("efectivo_real")
+        if contado_raw is None:
+            raise ErrorGastosTurso("efectivo_contado_cajon o pase_caja_general es obligatorio.")
+        efectivo_contado_cajon = _parse_monto_no_negativo(contado_raw, "efectivo_contado_cajon")
+        pase_caja_general = _normalizar_monto_cierre(
+            efectivo_contado_cajon - cambio_dejado_cajon
+        )
 
     responsable_raw = cierre.get("responsable")
     if responsable_raw is not None and str(responsable_raw).strip():
@@ -1138,9 +1170,11 @@ def registrar_cierre_diario_turso(cierre: dict, cerrado_por: str = "sistema", co
             if tiene_cierre_anterior:
                 cambio_inicial = _normalizar_monto_cierre(arqueo["cambio_inicial"])
                 caja_general_anterior = _normalizar_monto_cierre(arqueo["caja_general_anterior"])
+                saldo_digital_anterior = _normalizar_monto_cierre(arqueo["saldo_digital_anterior"])
             else:
                 ci_manual = cierre.get("cambio_inicial_manual")
                 cg_manual = cierre.get("caja_general_anterior_manual")
+                sd_manual = cierre.get("saldo_digital_anterior_manual")
                 cambio_inicial = (
                     _parse_monto_no_negativo(ci_manual, "cambio_inicial_manual")
                     if ci_manual is not None
@@ -1150,6 +1184,11 @@ def registrar_cierre_diario_turso(cierre: dict, cerrado_por: str = "sistema", co
                     _parse_monto_no_negativo(cg_manual, "caja_general_anterior_manual")
                     if cg_manual is not None
                     else _normalizar_monto_cierre(arqueo["caja_general_anterior"])
+                )
+                saldo_digital_anterior = (
+                    _parse_monto_finito(sd_manual, "saldo_digital_anterior_manual")
+                    if sd_manual is not None
+                    else _normalizar_monto_cierre(arqueo["saldo_digital_anterior"])
                 )
 
             ventas_efvo = _normalizar_monto_cierre(arqueo["ventas_efectivo_drugstore"])
@@ -1165,12 +1204,14 @@ def registrar_cierre_diario_turso(cierre: dict, cerrado_por: str = "sistema", co
             )
             # Retrocompatibilidad: si es una llamada legacy que pasó efectivo_esperado explícito sin v2 y no hay datos en tickets
             es_llamada_v2 = (
-                cierre.get("efectivo_contado_cajon") is not None
+                cierre.get("pase_caja_general") is not None
+                or cierre.get("efectivo_contado_cajon") is not None
                 or cierre.get("cambio_dejado_cajon") is not None
                 or cierre.get("caja_general_real") is not None
                 or cierre.get("transferencias_reales") is not None
                 or cierre.get("cambio_inicial_manual") is not None
                 or cierre.get("caja_general_anterior_manual") is not None
+                or cierre.get("saldo_digital_anterior_manual") is not None
             )
             if (
                 not es_llamada_v2
@@ -1183,9 +1224,6 @@ def registrar_cierre_diario_turso(cierre: dict, cerrado_por: str = "sistema", co
 
             diferencia_cajon = _normalizar_monto_cierre(
                 efectivo_contado_cajon - efectivo_esperado_cajon
-            )
-            pase_caja_general = _normalizar_monto_cierre(
-                efectivo_contado_cajon - cambio_dejado_cajon
             )
             caja_general_esperada = _normalizar_monto_cierre(
                 caja_general_anterior + pase_caja_general - compras_ef - gastos_cg
@@ -1204,14 +1242,17 @@ def registrar_cierre_diario_turso(cierre: dict, cerrado_por: str = "sistema", co
             neto_digital_dia = _normalizar_monto_cierre(
                 ventas_transf - compras_tr - gastos_tr
             )
+            saldo_digital_esperado = _normalizar_monto_cierre(
+                saldo_digital_anterior + neto_digital_dia
+            )
             tr_real_raw = cierre.get("transferencias_reales")
             transferencias_reales = (
                 _parse_monto_no_negativo(tr_real_raw, "transferencias_reales")
                 if tr_real_raw is not None
-                else ventas_transf
+                else max(0, saldo_digital_esperado)
             )
             diferencia_transferencias = _normalizar_monto_cierre(
-                transferencias_reales - ventas_transf
+                transferencias_reales - saldo_digital_esperado
             )
 
             gastos_efvo_total = _normalizar_monto_cierre(gastos_cd + gastos_cg)

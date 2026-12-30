@@ -57,6 +57,8 @@ export interface CierreDiario {
   transferencias_reales: number;
   diferencia_transferencias: number;
   neto_digital_dia: number;
+  saldo_digital_anterior?: number;
+  saldo_digital_esperado?: number;
   diferencia_total?: number;
   es_cierre_v2?: number;
   responsable?: string;
@@ -79,12 +81,14 @@ export interface CierreDiario {
 
 export interface CierreDiarioInput {
   fecha: string;
+  pase_caja_general?: number;
   efectivo_contado_cajon?: number;
   cambio_dejado_cajon?: number;
   caja_general_real?: number;
   transferencias_reales?: number;
   cambio_inicial_manual?: number;
   caja_general_anterior_manual?: number;
+  saldo_digital_anterior_manual?: number;
   responsable?: string;
   observaciones?: string;
   // Aliases legacy aceptados por tests/clientes previos
@@ -118,12 +122,14 @@ export interface ArqueoDiario {
   // Arrastre entre días
   cambio_inicial: number;
   caja_general_anterior: number;
+  saldo_digital_anterior: number;
   tiene_cierre_anterior: boolean;
   fecha_cierre_anterior?: string | null;
   // Totales base
   efectivo_esperado_cajon: number;
   caja_general_esperada: number;
   neto_digital_dia: number;
+  saldo_digital_esperado: number;
   cierre_existente?: CierreDiario | null;
   // Aliases de compatibilidad
   ventas_efvo: number;

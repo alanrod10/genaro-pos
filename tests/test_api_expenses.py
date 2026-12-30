@@ -735,15 +735,16 @@ def test_arqueo_100_drugstore_recepciones_y_arrastre_entre_dias(client, sqlite_e
     assert a1["neto_digital_dia"] == 22499.5  # 40000 - 14500.5 - 3000
 
     # Guardar Cierre Día 1 con saldos manuales iniciales
-    # cambio_inicial=10000 -> esperado_cajon = 68000 | contado = 68000 (dif 0) | cambio_dejado = 15000 -> pase = 53000
+    # cambio_inicial=10000 -> esperado_cajon = 68000 | pase=53000 + cambio_dejado=15000 => contado = 68000 (dif 0)
     # caja_general_anterior=80000 -> caja_general_esperada = 80000 + 53000 - 21000 - 5000 = 107000 | real = 106800 (dif -200)
-    # transferencias_reales=40000 -> dif_transf = 0
+    # saldo_digital_anterior_manual=17500.5 -> saldo_digital_esperado = 17500.5 + 22499.5 = 40000 | transferencias_reales=40000 -> dif_transf = 0
     r_c1 = client.post(
         "/api/expenses/cierre",
         json={
             "fecha": "2026-12-20",
             "cambio_inicial_manual": 10000,
             "caja_general_anterior_manual": 80000,
+            "saldo_digital_anterior_manual": 17500.5,
             "efectivo_contado_cajon": 68000,
             "cambio_dejado_cajon": 15000,
             "caja_general_real": 106800,
@@ -761,6 +762,8 @@ def test_arqueo_100_drugstore_recepciones_y_arrastre_entre_dias(client, sqlite_e
     assert c1["caja_general_esperada"] == 107000
     assert c1["caja_general_real"] == 106800
     assert c1["diferencia_caja_general"] == -200
+    assert c1["saldo_digital_anterior"] == 17500.5
+    assert c1["saldo_digital_esperado"] == 40000
     assert c1["diferencia_transferencias"] == 0
     assert c1["diferencia_total"] == -200
     assert c1["responsable"] == "Alan"
@@ -780,6 +783,8 @@ def test_arqueo_100_drugstore_recepciones_y_arrastre_entre_dias(client, sqlite_e
     assert a2["tiene_cierre_anterior"] is True
     assert a2["cambio_inicial"] == 15000  # cambio_dejado_cajon Día 1
     assert a2["caja_general_anterior"] == 106800  # caja_general_real Día 1
+    assert a2["saldo_digital_anterior"] == 40000  # transferencias_reales Día 1
+    assert a2["saldo_digital_esperado"] == 40000  # 40000 + 0 neto digital Día 2
     assert a2["efectivo_esperado_cajon"] == 40000  # 15000 + 25000
 
     r_c2 = client.post(
@@ -789,7 +794,7 @@ def test_arqueo_100_drugstore_recepciones_y_arrastre_entre_dias(client, sqlite_e
             "efectivo_contado_cajon": 40000,
             "cambio_dejado_cajon": 12000,
             "caja_general_real": 134800,  # 106800 + 28000 pase
-            "transferencias_reales": 0,
+            "transferencias_reales": 40000,  # saldo en cuenta se mantiene en 40000
             "responsable": "Yilda",
             "observaciones": "Cierre Día 2 cuadrado",
         },
@@ -804,8 +809,154 @@ def test_arqueo_100_drugstore_recepciones_y_arrastre_entre_dias(client, sqlite_e
     assert len(hist) == 1
     assert hist[0]["fecha"] == "2026-12-21"
     assert hist[0]["responsable"] == "Yilda"
+    assert hist[0]["saldo_digital_anterior"] == 40000
+    assert hist[0]["saldo_digital_esperado"] == 40000
 
     r_hist_p2 = client.get("/api/expenses/cierres?limit=1&offset=1")
     assert r_hist_p2.status_code == 200
     assert r_hist_p2.json()[0]["fecha"] == "2026-12-20"
     assert r_hist_p2.json()[0]["responsable"] == "Alan"
+    assert r_hist_p2.json()[0]["saldo_digital_anterior"] == 17500.5
+    assert r_hist_p2.json()[0]["saldo_digital_esperado"] == 40000
+
+
+def test_arrastre_saldo_digital_61607_y_carga_directa_billetes_grandes_mas_cambio(
+    client, sqlite_expenses_conn
+):
+    """Verifica:
+    1. Arrastre de saldo_digital_anterior desde transferencias_reales del cierre v2 anterior ($61.607 del 29/12 -> 30/12).
+    2. Cálculo de saldo_digital_esperado = 61607 + ventas_transf - compras_transf - gastos_transf
+       y diferencia_transferencias = transferencias_reales - saldo_digital_esperado.
+    3. Envío de pase_caja_general (billetes grandes) + cambio_dejado_cajon calculando
+       efectivo_contado_cajon = pase + cambio y diferencia_cajon.
+    4. Recuperación derivada exacta de saldo_digital_anterior y saldo_digital_esperado en GET /api/expenses/cierres
+       sin columnas SQL adicionales (esquema v20 intacto).
+    """
+    # --- 29/12/2026: Cierre previo con saldo real en cuenta (Banco/MP) = $61.607 ---
+    sqlite_expenses_conn.execute(
+        """
+        INSERT INTO tickets (id, fecha_hora_utc, total_venta, monto_efectivo, monto_transferencia, metodo_pago, anulado)
+        VALUES ('T-2912-1', '2026-12-29 14:00:00', 50000, 30000, 20000, 'MIXTO', 0)
+        """
+    )
+    sqlite_expenses_conn.commit()
+
+    res_c29 = client.post(
+        "/api/expenses/cierre",
+        json={
+            "fecha": "2026-12-29",
+            "cambio_inicial_manual": 8000,
+            "caja_general_anterior_manual": 50000,
+            "saldo_digital_anterior_manual": 41607,
+            "pase_caja_general": 29000,
+            "cambio_dejado_cajon": 9000,
+            "caja_general_real": 79000,
+            "transferencias_reales": 61607,
+            "responsable": "Alan",
+            "observaciones": "Cierre 29/12 con saldo digital real $61.607",
+        },
+    )
+    assert res_c29.status_code == 201
+    c29 = res_c29.json()
+    assert c29["pase_caja_general"] == 29000
+    assert c29["cambio_dejado_cajon"] == 9000
+    assert c29["efectivo_contado_cajon"] == 38000  # 29000 + 9000
+    assert c29["efectivo_esperado_cajon"] == 38000  # 8000 + 30000
+    assert c29["diferencia_cajon"] == 0
+    assert c29["saldo_digital_anterior"] == 41607
+    assert c29["neto_digital_dia"] == 20000
+    assert c29["saldo_digital_esperado"] == 61607
+    assert c29["diferencia_transferencias"] == 0
+
+    # --- 30/12/2026: Operaciones del día siguiente ---
+    # Ventas: Efvo $45.000, Transf $32.500
+    # Compras Transf: $12.000, Compras Efvo: $10.000
+    # Gastos Transf: $4.100, Gastos Caja Diaria: $1.500
+    sqlite_expenses_conn.execute(
+        """
+        INSERT INTO tickets (id, fecha_hora_utc, total_venta, monto_efectivo, monto_transferencia, metodo_pago, anulado)
+        VALUES ('T-3012-1', '2026-12-30 15:00:00', 77500, 45000, 32500, 'MIXTO', 0)
+        """
+    )
+    sqlite_expenses_conn.execute(
+        """
+        INSERT INTO compras_recepciones (fecha_recepcion, preventista, condicion_pago, total_final)
+        VALUES
+            ('2026-12-30', 'Preventista Efvo', 'Efectivo', 10000),
+            ('2026-12-30', 'Preventista Transf', 'Transferencia', 12000)
+        """
+    )
+    sqlite_expenses_conn.execute(
+        """
+        INSERT INTO gastos_retiros (fecha_hora_utc, tipo, detalle, monto_salida, origen_fondos, metodo_pago, anulado)
+        VALUES
+            ('2026-12-30 16:00:00', 'Limpieza', 'Rollo cocina', 1500, 'Caja diaria', 'EFECTIVO', 0),
+            ('2026-12-30 17:00:00', 'Servicios', 'Comisión/Pago MP', 4100, 'Banco / Transferencia', 'TRANSFERENCIA', 0)
+        """
+    )
+    sqlite_expenses_conn.commit()
+
+    # Consultar GET /api/expenses/arqueo?fecha=2026-12-30
+    res_arq30 = client.get("/api/expenses/arqueo?fecha=2026-12-30")
+    assert res_arq30.status_code == 200
+    arq30 = res_arq30.json()
+    assert arq30["tiene_cierre_anterior"] is True
+    assert arq30["fecha_cierre_anterior"] == "2026-12-29"
+    assert arq30["cambio_inicial"] == 9000
+    assert arq30["caja_general_anterior"] == 79000
+    assert arq30["saldo_digital_anterior"] == 61607
+    # neto_digital_dia = 32500 - 12000 - 4100 = 16400
+    assert arq30["neto_digital_dia"] == 16400
+    # saldo_digital_esperado = 61607 + 16400 = 78007
+    assert arq30["saldo_digital_esperado"] == 78007
+    # efectivo_esperado_cajon = 9000 + 45000 - 1500 = 52500
+    assert arq30["efectivo_esperado_cajon"] == 52500
+
+    # Guardar cierre del 30/12 enviando pase_caja_general (billetes grandes = $44.000) + cambio_dejado_cajon ($8.300)
+    # -> efectivo_contado_cajon = 52300 -> diferencia_cajon = 52300 - 52500 = -200
+    # -> caja_general_esperada = 79000 + 44000 - 10000 - 0 = 113000 -> real = 113000 (dif 0)
+    # -> transferencias_reales = 78107 -> diferencia_transferencias = 78107 - 78007 = +100
+    res_c30 = client.post(
+        "/api/expenses/cierre",
+        json={
+            "fecha": "2026-12-30",
+            "pase_caja_general": 44000,
+            "cambio_dejado_cajon": 8300,
+            "caja_general_real": 113000,
+            "transferencias_reales": 78107,
+            "responsable": "Alan",
+            "observaciones": "Cierre 30/12 con billetes grandes + cambio chico",
+        },
+    )
+    assert res_c30.status_code == 201
+    c30 = res_c30.json()
+    assert c30["pase_caja_general"] == 44000
+    assert c30["cambio_dejado_cajon"] == 8300
+    assert c30["efectivo_contado_cajon"] == 52300
+    assert c30["diferencia_cajon"] == -200
+    assert c30["caja_general_esperada"] == 113000
+    assert c30["diferencia_caja_general"] == 0
+    assert c30["saldo_digital_anterior"] == 61607
+    assert c30["neto_digital_dia"] == 16400
+    assert c30["saldo_digital_esperado"] == 78007
+    assert c30["transferencias_reales"] == 78107
+    assert c30["diferencia_transferencias"] == 100
+    assert c30["diferencia_total"] == -100  # -200 + 0 + 100
+
+    # Verificar recuperación exacta en GET /api/expenses/cierres
+    res_list = client.get("/api/expenses/cierres?limit=10&offset=0")
+    assert res_list.status_code == 200
+    cierres = res_list.json()
+    assert len(cierres) == 2
+
+    fila_30 = cierres[0]
+    assert fila_30["fecha"] == "2026-12-30"
+    assert fila_30["saldo_digital_esperado"] == 78007
+    assert fila_30["saldo_digital_anterior"] == 61607
+    assert fila_30["efectivo_contado_cajon"] == 52300
+    assert fila_30["pase_caja_general"] == 44000
+
+    fila_29 = cierres[1]
+    assert fila_29["fecha"] == "2026-12-29"
+    assert fila_29["saldo_digital_esperado"] == 61607
+    assert fila_29["saldo_digital_anterior"] == 41607
